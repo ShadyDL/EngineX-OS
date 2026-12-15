@@ -15,7 +15,7 @@ import (
 func TestCommunityModDownload(t *testing.T) {
 	base := t.TempDir()
 	const id = "xdj-az-ui-theme"
-	const filename = id + "-2.0.1.tar.gz"
+	const filename = id + "-3.0.0.tar.gz"
 	archive, err := os.ReadFile("../../docs/mods/packages/" + filename)
 	if err != nil {
 		t.Fatal(err)
@@ -28,7 +28,7 @@ func TestCommunityModDownload(t *testing.T) {
 		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
 			t.Fatal("console credentials sent to the download host")
 		}
-		const upstream = "https://github.com/dinjay732-source/PRIME4-G2-XDJ-AZ-UI/releases/download/v2.0.1/" + filename
+		const upstream = "https://enginexdj.com/mods/packages/" + filename
 		if r.URL.String() != upstream && r.URL.String() != "https://release-assets.githubusercontent.com/package" {
 			t.Fatalf("unexpected request: %s", r.URL)
 		}
@@ -61,7 +61,7 @@ func TestCommunityModDownload(t *testing.T) {
 	found := false
 	for _, m := range v.Community {
 		if m.ID == id {
-			found = m.Compatibility == "EngineX OS 5.4.0.2" && strings.Contains(m.Models, "PRIME 4 G2")
+			found = m.Compatibility == "EngineX OS 5.4.0.3 r3" && strings.Contains(m.Models, "PRIME 4 G2")
 		}
 	}
 	if !found {
@@ -74,10 +74,9 @@ func TestCommunityModDownload(t *testing.T) {
 	if requests != 0 {
 		t.Fatal("unexpected download")
 	}
-	redirect = "https://release-assets.githubusercontent.com/package"
 	w := get(path+"?url=https://invalid.example/", true, 200)
-	if requests != 2 || !bytes.Equal(w.Body.Bytes(), archive) || !strings.Contains(w.Header().Get("Content-Disposition"), filename) {
-		t.Fatal("expected an intact download through the release redirect")
+	if requests != 1 || !bytes.Equal(w.Body.Bytes(), archive) || !strings.Contains(w.Header().Get("Content-Disposition"), filename) {
+		t.Fatal("expected an intact download from the catalog URL")
 	}
 	redirect = "https://invalid.example/"
 	get(path, true, 502)

@@ -131,19 +131,19 @@ MODS = [
 
 # Preserve the reviewed upstream archive exactly, including the author's checksum.
 THEME = dict(
-    id="xdj-az-ui-theme", version="2.0.1", category="ui", issueNumber=457,
+    id="xdj-az-ui-theme", version="3.0.0", category="ui", issueNumber=457,
     author="dinjay732-source", official=False, license="MIT", runtimeStatus="declarative-qml",
     name=tri("XDJ-AZ 界面主题", "XDJ-AZ 介面主題", "XDJ-AZ UI theme"),
     summary=tri("快速载入、歌单分层浏览与蓝色波形。", "快速載入、歌單分層瀏覽與藍色波形。",
                 "Quick load, nested playlist browsing and blue waveforms."),
-    description=tri("作者标明支持 EngineX OS 5.4.0.2。尚未验证 5.4.0.3。",
-                    "作者標明支援 EngineX OS 5.4.0.2。尚未驗證 5.4.0.3。",
-                    "The author lists EngineX OS 5.4.0.2. Compatibility with 5.4.0.3 is unverified."),
+    description=tri("作者标明支持 EngineX OS 5.4.0.3 r3。新增 Beat FX FX1/FX2 与 X-PAD 触控条、居中 Quick-Load、Rekordbox 文件夹层级浏览与纯黑 2/4-deck 视图。",
+                    "作者標明支援 EngineX OS 5.4.0.3 r3。新增 Beat FX FX1/FX2 與 X-PAD 觸控條、置中 Quick-Load、Rekordbox 資料夾階層瀏覽與純黑 2/4-deck 檢視。",
+                    "Compatible with EngineX OS 5.4.0.3 r3 (author-reported). Adds Beat FX FX1/FX2 unit selector and X-PAD touch strip, compact Quick-Load pop-up, Rekordbox folder hierarchy, and pure-black 2/4-deck views."),
     models="PRIME 4 G2 · PRIME 4 · PRIME 4+", supportedBoards=["jp24", "jc11", "jc11s"],
-    compatibility="EngineX OS 5.4.0.2", hardwareValidation="not-tested",
-    sourceUrl="https://github.com/dinjay732-source/PRIME4-G2-XDJ-AZ-UI/releases/tag/v2.0.1",
-    downloadUrl="mods/packages/xdj-az-ui-theme-2.0.1.tar.gz", size=139247,
-    sha256="9f4e887ebb272e6ac186e96c457a8776feae7b64c589778e2ef6df65b0c4fc76")
+    compatibility="EngineX OS 5.4.0.3 r3", hardwareValidation="not-tested",
+    sourceUrl="https://github.com/Cd1s/EngineX-OS/issues/457#issuecomment-7735076769",
+    downloadUrl="mods/packages/xdj-az-ui-theme-3.0.0.tar.gz", size=145005,
+    sha256="86daf895b50a80fbf7889c4d867300316e12dc8d83df185acacdfe1d3be8e589")
 
 
 def json_bytes(value):
