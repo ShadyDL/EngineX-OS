@@ -425,6 +425,38 @@ Een volgend eigen bundel moet 5.4.0.3.99 of hoger heten (bijvoorbeeld 5.4.0.3.10
 bundel weigert een oudere versie. Of het venster van Denon een vijfdelige versie toont als
 "Found ... on USB/SD" is niet gemeten.
 
+### Het bundel `fork 4cb4e1e6`, versie 5.4.0.3.100 (16-12-2026, niet geflasht)
+
+Map `out/fork/bundle/fork-4cb4e1e6/`.
+
+| bestand | bytes | sha256 |
+| --- | --- | --- |
+| `SCLIVE4-5.4.0.3.100-EngineX-OS-Denon-SC-LIVE-4-JP21-Update.img` | 15.938.486 | `ba6cbdaaaa109c73cc673dfdc504d3f7c5bcb5d0109ebbe60a3eef82cc4ef926` |
+| `SCLIVE4-5.4.0.3.100-EngineX-OS-Data-Bundle.tar.gz` | 15.938.358 | `cc938144f14d7a90d0c0fdfc000395209e62136b5c71d34502e69caec38e6f29` |
+
+5.4.0.3.100 telt als nieuwer dan 5.4.0.3.99 (gemeten met `release.Newer` en `release.Older`).
+De pack verschilt van `fork e49d0dee` in vier bestanden:
+
+- `RotateableSlipWaveform.qml`: de aftelling als blok rechtsboven op de grote waveform van het deck
+  (`EngineX_WaveformCueCountdown`): kleurbalk, naam van de cue en een groot getal, hooguit 44 px
+  hoog. Op een verticale waveform staat het onder het decklabel en zonder naam. De kleine capsule
+  in de deckkop blijft.
+- `WaveformOverview.qml`: een memory cue is een vlaggetje in de bovenste rij (paal van 2 px met een
+  vlak van 8 bij 6 rechts ervan, zwart erachter). Een hot cue is een lijn met driehoek en nummer
+  onderaan, dus op dezelfde positie blijven beide te zien.
+- `Waveform.qml`: per memory cue de eigen marker van Engine op de scrollende waveform, in de kleur
+  van de cue en met zijn naam. De vorm is die van Engine (driehoek boven en onder met label): de
+  scrollende laag tekent Engine zelf en neemt alleen zijn eigen markers aan.
+- `EmbeddedMain.qml`: bij elke trackload één regel in het journal:
+  `EngineX memory cues deck=1 status=200 cues=8 colored=0 path=file`.
+
+Kleur en naam komen uit de Pioneer-export (`memoryCuesOf`): de acht kleur-ID's van rekordbox of de
+eigen RGB van de cue; zonder kleur tekent de speler rood (`TestMemoryCueColorsAndNames`).
+
+Gemeten op de speler op 16-12 (alleen lezen): de packbestanden op de speler zijn byte-gelijk aan
+de gebouwde, het endpoint geeft voor een `file`-pad en voor beide `net://`-vormen dezelfde cues, en
+`/dev/fb0` is leeg (Engine tekent via de GPU), dus een schermafdruk kan zo niet.
+
 ### SSH op de speler (gelezen in de officiële image en in de code, niet op de speler gedaan)
 
 Er is al een mechanisme: de kaart "SSH access" in de webconsole (`GET/POST /api/ssh`). Het bundel
