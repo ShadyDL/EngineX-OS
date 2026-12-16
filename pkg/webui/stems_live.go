@@ -324,18 +324,34 @@ func (c *LiveStemsController) config(w http.ResponseWriter, r *http.Request) {
 		liveStemsReply(w, http.StatusBadRequest, liveStemsResult{Error: "enabled_required"})
 		return
 	}
+	switch err := c.SetEnabled(r.Context(), *req.Enabled); {
+	case err == nil:
+		liveStemsReply(w, http.StatusOK, liveStemsResult{OK: true})
+	case errors.Is(err, errLiveStemsExternalRequired):
+		liveStemsExternalRequired(w)
+	default:
+		liveStemsReply(w, http.StatusServiceUnavailable, liveStemsResult{Error: err.Error()})
+	}
+}
+
+var (
+	errLiveStemsExternalRequired = errors.New("external_compute_required")
+	errLiveStemsNoResolver       = errors.New("media_resolver_unavailable")
+	errLiveStemsNoSettings       = errors.New("settings_unavailable")
+)
+
+// SetEnabled switches Instant Stems for the console's route and for the deck's own
+// Settings row. The error text is the route's error code.
+func (c *LiveStemsController) SetEnabled(ctx context.Context, enable bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	enable := *req.Enabled
 	s := c.renderer()
 	ready := c.syncRenderer(s)
 	if enable && !ready {
-		liveStemsExternalRequired(w)
-		return
+		return errLiveStemsExternalRequired
 	}
 	if enable && c.opts.ResolveTrack == nil {
-		liveStemsReply(w, http.StatusServiceUnavailable, liveStemsResult{Error: "media_resolver_unavailable"})
-		return
+		return errLiveStemsNoResolver
 	}
 	// Stop playback processing immediately when turning it off, even if
 	// persisting the setting fails. Turning on requires a successful save.
@@ -343,19 +359,17 @@ func (c *LiveStemsController) config(w http.ResponseWriter, r *http.Request) {
 		c.enabled = false
 		c.syncRenderer(s)
 	}
-	if c.opts.StoreInstantStems == nil || c.opts.StoreInstantStems(r.Context(), enable) != nil {
-		liveStemsReply(w, http.StatusServiceUnavailable, liveStemsResult{Error: "settings_unavailable"})
-		return
+	if c.opts.StoreInstantStems == nil || c.opts.StoreInstantStems(ctx, enable) != nil {
+		return errLiveStemsNoSettings
 	}
 	c.enabled = enable
 	if enable && !c.syncRenderer(s) {
 		c.enabled = false
 		c.syncRenderer(s)
-		_ = c.opts.StoreInstantStems(r.Context(), false)
-		liveStemsExternalRequired(w)
-		return
+		_ = c.opts.StoreInstantStems(ctx, false)
+		return errLiveStemsExternalRequired
 	}
-	liveStemsReply(w, http.StatusOK, liveStemsResult{OK: true})
+	return nil
 }
 
 type liveStemsEvent struct {

@@ -7,11 +7,13 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -551,6 +553,52 @@ func TestLiveSchedulerSupersededOpenHandsOffBudget(t *testing.T) {
 			s.mu.Unlock()
 			if remaining != 0 {
 				t.Fatalf("stale reservation: %d", remaining)
+			}
+		})
+	}
+}
+
+// The 48 MiB budget is shared by all decks. A 44.1 kHz stereo slot is 4 s x 4 stems x
+// 2 channels x 2 bytes: sixteen slots (the default) take 45 MB, so only one deck fits.
+func TestLiveSchedulerDecksWithinSharedBudget(t *testing.T) {
+	for _, tc := range []struct{ slots, decks int }{{0, 1}, {8, 2}, {5, 3}, {4, 4}} {
+		t.Run(fmt.Sprintf("slots=%d", tc.slots), func(t *testing.T) {
+			const rate, total = 44100, 44100 * 60
+			o := schedulerOpts(t, total, func(_ context.Context, q LiveSegmentRequest) (*http.Response, error) { return schedulerResponse(q) })
+			o.NumSlots = tc.slots
+			o.OpenSliceReader = func(context.Context, string) (AudioSliceReader, int64, int, int, error) {
+				return schedulerPCM{rate, 2}, total, rate, 2, nil
+			}
+			s := NewLiveScheduler(o)
+			defer s.Close()
+			active, exhausted := 0, 0
+			for deck := 1; deck <= 4; deck++ {
+				err := s.OnTrackLoad(deck, TrackLoadSpec{TrackPath: fmt.Sprintf("/music/%d.wav", deck), TotalFrames: total, SampleRate: rate})
+				until := time.Now().Add(10 * time.Second)
+				for err == nil {
+					c := s.Coverage(deck)
+					if c.Active {
+						active++
+						break
+					}
+					if c.LastError != "" {
+						err = errors.New(c.LastError)
+						break
+					}
+					if time.Now().After(until) {
+						t.Fatalf("deck %d: neither active nor failed: %+v", deck, c)
+					}
+					time.Sleep(time.Millisecond)
+				}
+				if err != nil {
+					if !strings.Contains(err.Error(), "live shared memory budget exhausted") {
+						t.Fatalf("deck %d: %v", deck, err)
+					}
+					exhausted++
+				}
+			}
+			if active != tc.decks || exhausted != 4-tc.decks {
+				t.Fatalf("%d decks got a ring and %d ran out of budget, want %d and %d", active, exhausted, tc.decks, 4-tc.decks)
 			}
 		})
 	}

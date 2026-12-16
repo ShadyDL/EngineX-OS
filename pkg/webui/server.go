@@ -328,6 +328,7 @@ type Server struct {
 	scopeAtom            atomic.Value
 	libraryAnalysis      *libraryAnalysisManager
 	liveStems            *liveStemsService
+	instantStemsOn       atomic.Bool // the saved Instant Stems switch, for the settings view (no lock)
 }
 
 func New(cfg Config, jobs *Jobs) *Server {

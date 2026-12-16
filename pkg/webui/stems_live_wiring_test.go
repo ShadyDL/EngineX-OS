@@ -439,3 +439,75 @@ func TestIndexHTMLContainsInstantStemsControlAndRoutes(t *testing.T) {
 		}
 	}
 }
+
+// The deck's own Settings row: POST /v1/enginex/ui?instantStems=1 from loopback, without the
+// console code the live stems routes ask for. Off unless switched on; refused with no computer.
+func TestLiveStemsUISettingToggle(t *testing.T) {
+	stateDir, uiDir := t.TempDir(), t.TempDir()
+	s := New(Config{AccessToken: "secret-tok", UIDir: uiDir, StateDir: stateDir, MediaRoot: t.TempDir(),
+		LiveStemsIndexPath: filepath.Join(t.TempDir(), "live-stems-index")}, nil)
+	defer s.Close()
+	ui := func(method, query string) (int, bool) {
+		t.Helper()
+		r := httptest.NewRequest(method, "/v1/enginex/ui"+query, nil)
+		r.RemoteAddr = "127.0.0.1:40000"
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, r)
+		var v struct {
+			InstantStems *bool `json:"instantStems"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &v)
+		if rec.Code == http.StatusOK && v.InstantStems == nil {
+			t.Fatalf("%s %s: no instantStems in %s", method, query, rec.Body.String())
+		}
+		return rec.Code, v.InstantStems != nil && *v.InstantStems
+	}
+	if code, on := ui("GET", ""); code != 200 || on {
+		t.Fatalf("a fresh deck: %d instantStems=%v, want off", code, on)
+	}
+	// No computer online: refused, nothing saved.
+	if code, _ := ui("POST", "?instantStems=1"); code != http.StatusConflict {
+		t.Fatalf("on without a computer = %d, want 409", code)
+	}
+	if code, on := ui("GET", ""); code != 200 || on || s.loadInstantStemsSetting() {
+		t.Fatalf("after the refusal: %d instantStems=%v", code, on)
+	}
+	if code, _ := ui("POST", "?instantStems=maybe"); code != http.StatusBadRequest {
+		t.Fatalf("invalid value = %d, want 400", code)
+	}
+	lanJSON, _ := json.Marshal(stems.LANState{Endpoint: "http://192.168.1.50:17890", Backend: "htdemucs", Realtime: true,
+		RealtimeProtocol: 1, Online: true, Checked: time.Now().UTC()})
+	if err := os.WriteFile(filepath.Join(stateDir, stems.LANStateName), lanJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(uiDir, "settings.conf"), []byte("stems_target=lan\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, on := ui("POST", "?instantStems=1"); code != 200 || !on {
+		t.Fatalf("on with a LAN computer: %d instantStems=%v", code, on)
+	}
+	if !s.loadInstantStemsSetting() {
+		t.Fatal("not saved")
+	}
+	// The other settings of that request are untouched, and the switch survives a restart.
+	if b, _ := os.ReadFile(filepath.Join(uiDir, "settings.conf")); !strings.Contains(string(b), "stems_target=lan") || strings.Contains(string(b), "instant") {
+		t.Fatalf("settings.conf: %s", b)
+	}
+	s2 := New(Config{AccessToken: "secret-tok", UIDir: uiDir, StateDir: stateDir, MediaRoot: t.TempDir(),
+		LiveStemsIndexPath: filepath.Join(t.TempDir(), "live-stems-index-2")}, nil)
+	if !s2.instantStemsOn.Load() {
+		t.Error("a restarted suite reports the switch off")
+	}
+	s2.Close()
+	if code, on := ui("POST", "?instantStems=0"); code != 200 || on || s.loadInstantStemsSetting() {
+		t.Fatalf("off: %d instantStems=%v", code, on)
+	}
+	// The console code is still required on the live stems routes themselves.
+	r := httptest.NewRequest("POST", liveStemsRoutePrefix+"/config", strings.NewReader(`{"enabled":true}`))
+	r.RemoteAddr = "127.0.0.1:40000"
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, r)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("config without the console code = %d, want 401", rec.Code)
+	}
+}

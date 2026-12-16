@@ -424,7 +424,9 @@ type uiSettings struct {
 	ShadowMode         string   `json:"shadowMode"` // which path draws a shadow deck: auto = Engine loads every source whose file this player can have and stock components draw it (EngineX peer; CDJ playing from USB or SD), a CDJ without such a file goes to the display renderer, engine = Engine loads every source, cdj = display renderer for every source
 	ProlinkWaveform    bool     `json:"prolinkWaveform"`
 	BroadcastEnabled   bool     `json:"broadcastEnabled"`
-	UpfaderEcho        bool     `json:"upfaderEcho"`
+	// InstantStems is the saved switch of real-time Stems (instant-stems.json, not settings.conf).
+	InstantStems bool `json:"instantStems"`
+	UpfaderEcho  bool `json:"upfaderEcho"`
 	// CrossfaderReverse remembers the software mixer switch across Engine restarts.
 	CrossfaderReverse bool `json:"crossfaderReverse"`
 	// PairedView (#201): a standalone player in the 4-deck layout shows Engine's own
@@ -1523,6 +1525,7 @@ func (s *Server) uiStatus(w http.ResponseWriter, r *http.Request) {
 		v.TidalLoggedIn = s.tidal != nil && s.tidal.hasRealAuth()
 		v.TidalSynthetic = s.tidal != nil && s.tidal.isSyntheticAccountOnly()
 		v.BroadcastEnabled = s.BroadcastEnabled()
+		v.InstantStems = s.instantStemsOn.Load()
 		v.LoggedIn = []string{}
 		if s.tidal != nil {
 			for _, session := range s.tidal.sources() {
@@ -2291,6 +2294,16 @@ func (s *Server) uiUpdate(w http.ResponseWriter, r *http.Request) {
 		hasBroadcast = true
 		bcastOn = b
 	}
+	var hasInstantStems, instantStemsOn bool
+	if q.Has("instantStems") {
+		b, ok := parseBoolParam(q.Get("instantStems"))
+		if !ok {
+			s.uiMu.Unlock()
+			s.failUI(w, 400, errors.New("invalid setting"))
+			return
+		}
+		hasInstantStems, instantStemsOn = true, b
+	}
 	if q.Has("lang") {
 		v.Language = q.Get("lang")
 	}
@@ -2626,6 +2639,13 @@ func (s *Server) uiUpdate(w http.ResponseWriter, r *http.Request) {
 	if hasBroadcast {
 		if err := s.SetBroadcastEnabled(bcastOn); err != nil {
 			s.failUI(w, 400, err)
+			return
+		}
+	}
+	if hasInstantStems {
+		// After uiMu: the controller reads the Stems target under it.
+		if err := s.setInstantStems(r.Context(), instantStemsOn); err != nil {
+			s.failUI(w, http.StatusConflict, err)
 			return
 		}
 	}
