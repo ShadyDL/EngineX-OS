@@ -38,7 +38,8 @@ Onze kopie in `~/Development/Ik/dj-stick/firmware/engine/` heeft SHA-256
 | stock-QML (`qrc`) | `tools/ui-mod/extract_qrc.py --tree` uit de officiële image | middel: een container van 899 MB met `debugfs`, `qemu-arm` en een armhf-compiler; een minuut werk (gemeten) |
 | opstartscherm (`splash.png`) | `tools/splash/splash_tool.py` uit de stock-splash | niet nodig: zonder `--splash` neemt `build_packs.py` de vaste `docs/assets/boot-splash-enginex.png` (gelezen, regel 21087) |
 | `fsck.hfsplus`, `lklfuse`, `apfs-fuse` (HFS+- en APFS-sticks) | gebouwd uit bronnen in de container | zwaar, en **optioneel** voor het bundel (`build()` slaat ze over als ze ontbreken; alleen `build-release.sh` eist `--require-lklfuse`) |
-| `enginex-aacenc`, `enginex-avdec` (SHOUTcast-stream, extra decoders) | `tools/aacenc/build.sh`, `tools/avdec/build.sh`, armhf C | zwaar (container), optioneel |
+| `enginex-avdec` (decoder voor alles wat geen 16-bit WAV is; realtime stems leest er MP3, FLAC, AIFF en AAC mee) | `tools/avdec/build.sh`, armhf C | licht in de container die er al staat (gemeten, zie stap 4b); voor `build-data-bundle.py` optioneel, voor realtime stems nodig |
+| `enginex-aacenc` (SHOUTcast-stream) | `tools/aacenc/build.sh`, armhf C | zwaar (container), optioneel, niet gebouwd |
 | het bundel zelf | `tools/az01-packer/build-data-bundle.py` | licht (Python, seconden; gemeten) |
 | de installer voor de Mac | `go build ./cmd/enginex-installer` | licht (gemeten) |
 
@@ -218,6 +219,58 @@ doet vóór hij een speler aanraakt: de naam tegen het model leggen,
 `verifyLocal()`, en het bundel openen en het model eruit lezen. Uitkomst:
 geaccepteerd als SCLIVE4, met de waarschuwing "no signed SHA256SUMS.txt next to
 … so it cannot be verified; using it as you chose", en geweigerd voor SCLIVE2.
+
+### 4b. `enginex-avdec` bouwen en meten (gemeten, 16-12-2026)
+
+Het eerste bundel had geen `enginex-avdec`. Daardoor las realtime stems alleen
+16-bit WAV (`internal/stems/live_reader.go`). Het hulpje heeft zelf geen codec:
+het laadt op de speler de FFmpeg 4.4.3-bibliotheken uit de stock-firmware
+(`libavformat.so.58`, `libavcodec.so.58`, `libavutil.so.56`,
+`libswresample.so.3`). Voor het bouwen zijn alleen de headers nodig.
+
+`tools/avdec/build.sh` haalt daarvoor `ffmpeg-4.4.3.tar.xz` van `ffmpeg.org` en
+legt de SHA-256 ernaast. Het bestand is vooraf op de laptop gehaald en
+nagerekend: 9.566.020 bytes, `6c5b6c19…7006e`, gelijk aan de waarde in het
+script. De container heeft geen `curl`; het script vindt het bestand in
+`FFMPEG_HEADERS_CACHE` en rekent het zelf nog een keer na.
+
+```sh
+mkdir -p out/fork/cache && curl -fsSL -o out/fork/cache/ffmpeg-4.4.3.tar.xz \
+  https://ffmpeg.org/releases/ffmpeg-4.4.3.tar.xz
+shasum -a 256 out/fork/cache/ffmpeg-4.4.3.tar.xz   # moet 6c5b6c195e61…f947006e zijn
+docker run --rm --tmpfs /tmp:exec,size=5g -e HOME=/tmp \
+  -v "$PWD":/src:ro -v "$PWD/out/fork":/work -w /src enginex-fork-qrc sh -c \
+  'mkdir -p /tmp/cache && cp /work/cache/ffmpeg-4.4.3.tar.xz /tmp/cache/ &&
+   FFMPEG_HEADERS_CACHE=/tmp/cache OUT=/work/enginex-avdec sh tools/avdec/build.sh'
+```
+
+Uitkomst: `out/fork/enginex-avdec`, 21.948 bytes, ELF 32-bit ARM. Het gaat met
+`--avdec out/fork/enginex-avdec` het bundel in en landt op de speler in
+`/data/enginex/bin/`, een van de plekken waar `pkg/analyzer/avdec.go` zoekt.
+
+**Welke formaten.** Gemeten in dezelfde container: het hulpje draaide onder
+`qemu-arm` tegen de bibliotheken uit de officiële SC Live 4-image
+(`SCLIVE4-5.4.0-Update.img`, dezelfde route als stap 2). Per formaat een
+testbestand van 12 seconden, gemaakt met ffmpeg op de laptop. `--probe` is wat
+realtime stems vraagt bij het openen, `--slice` wat hij per segment vraagt.
+
+| formaat | `--probe` | `--slice` van 4 s |
+| --- | --- | --- |
+| WAV 16-bit | `pcm_s16le`, 44100 Hz, 2 kanalen | goed |
+| AIFF 16-bit | `pcm_s16be`, format `aiff` | goed |
+| AIFF 24-bit | `pcm_s24be`, format `aiff` | goed |
+| MP3 320 | `mp3` | goed |
+| FLAC | `flac` | goed |
+| AAC in .m4a | `aac` | goed |
+| ALAC in .m4a | `alac` | goed |
+| Ogg Vorbis | `vorbis`, format `ogg` | goed |
+| Ogg Opus | `opus`, 48000 Hz | goed |
+
+"Goed" is: 705.616 bytes terug, de kop van 16 bytes plus 176.400 frames stereo
+16-bit, precies wat gevraagd was. Dat is de decoder met de echte bibliotheken
+van de speler, maar op een geëmuleerde processor en met een sinustoon. Niet
+gemeten: een echt nummer van de stick, de snelheid op de speler zelf, en of de
+Spotify-bestanden in `/data/enginex/Stream` gewone Ogg-bestanden zijn.
 
 ### 5. De installer bouwen (licht, gemeten)
 
