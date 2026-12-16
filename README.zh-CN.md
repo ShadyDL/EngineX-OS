@@ -38,7 +38,7 @@
 <td width="50%" align="center" valign="top">
 <img src="./docs/assets/screenshots/zh-CN/01-deck-stems-official-pads.png" width="100%" alt="4 轨 Stems 分轨"><br>
 <b>实时 4 轨 Stems 分轨</b><br>
-<sub>任意曲目左滑即可拆出人声、旋律、贝斯与鼓组，直接用打击垫或 EQ 旋钮控制。</sub>
+<sub>任意曲目左滑即可拆出人声、旋律、贝斯与鼓组，直接用打击垫或 EQ 旋钮控制。搭配局域网电脑或服务器时，开启 `即时 Stems` 可在载入曲目时自动开始分轨。</sub>
 </td>
 <td width="50%" align="center" valign="top">
 <img src="./docs/assets/screenshots/zh-CN/03-sources-5-streaming-platforms.png" width="100%" alt="7 大流媒体与扫码登录"><br>

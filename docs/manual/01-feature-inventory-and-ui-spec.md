@@ -72,7 +72,7 @@
 |---|---|
 | `Settings → Device`（设置 → 设备） | `Language`、`Pad LED Brightness`、`Power → Turn Off`（插在 `Player #` 之前，`DeviceTabContent.qml`） |
 | `Settings → Mixer`（设置 → 混音台） | `Fader Echo`（插在 `Calibrate Crossfader` 之前）与放开的原厂 `Master Limiter` |
-| `Settings → Services`（设置 → 服务） | `Streaming` 7 个流媒体服务开关（隐藏原厂 TIDAL / SoundCloud / Beatport LINK 行）、`Streaming Quality`、`NetEase Download`、`Spotify Audio Source`、`Stems Processing`、`Live Stream`、`Pro DJ Link Library`、`Pro DJ Link Export to CDJ (Beta)` |
+| `Settings → Services`（设置 → 服务） | `Streaming` 7 个流媒体服务开关（隐藏原厂 TIDAL / SoundCloud / Beatport LINK 行）、`Streaming Quality`、`NetEase Download`、`Spotify Audio Source`、`Stems Processing`、`Instant Stems`（即时 Stems，仅在分轨方式为 `Auto` / `LAN Computer` / `Server` 时显示）、`Live Stream`、`Pro DJ Link Library`、`Pro DJ Link Export to CDJ (Beta)` |
 | `Settings → About / Update`（设置 → 关于 / 更新） | 版本行（含 Web 控制台地址与 8 位访问码 `XXXX-XXXX`）；在线更新改查 GitHub Releases |
 | `Profile → Display`（配置 → 显示） | `Waveform Style`（`Denon` / `RGB` / `3-Band`） |
 | `Profile → Playback`（配置 → 播放） | `Master Soft Clipper`、`Auto-Gain`、`Fader Echo`、`Stems EQ Mode`、`Color FX Button`（Color FX 触发按键 / Color FX 觸發按鍵）、`Global Color FX Style` 与各键 `Color FX: <键>`、`PX Delay Time Mode`、`PX Delay Time (ms)`，并放开 `Censor Button Behavior` 下的 `Silent Cue` |

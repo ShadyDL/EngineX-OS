@@ -76,11 +76,15 @@ func (s *Server) handleLiveStems(w http.ResponseWriter, r *http.Request) {
 	mux.ServeHTTP(w, r)
 }
 
-// liveStemsSlotsPerDeck: the scheduler's default of sixteen four-second slots takes 45 MB of
-// the 48 MiB that all decks share, so a second deck stayed without stems. Four slots (the
-// segment under the playhead and three ahead) let four 44.1 or 48 kHz stereo decks fit;
-// TestLiveSchedulerDecksWithinSharedBudget measures it.
-const liveStemsSlotsPerDeck = 4
+// liveStemsDecks is how many decks of this board may hold a track at once: the live
+// scheduler sizes each deck's ring so that all of them fit its shared memory budget.
+// An unknown board counts as four, which fits everywhere.
+func liveStemsDecks(board string) int {
+	if board == "" || fourDeckBoards[board] {
+		return 4
+	}
+	return 2
+}
 
 func (s *Server) ensureLiveStems() *http.ServeMux {
 	svc := s.liveStems
@@ -97,7 +101,7 @@ func (s *Server) ensureLiveStems() *http.ServeMux {
 	}
 	sched := stems.NewLiveScheduler(stems.LiveSchedulerOptions{
 		OpenSliceReader: stems.NewMultiFormatSliceOpener(analyzer.FindAVDecBinary()),
-		NumSlots:        liveStemsSlotsPerDeck,
+		NumSlots:        stems.LiveSlotsForDecks(liveStemsDecks(imagePrefix(deviceCompatible()))),
 		IndexPath:       s.cfg.LiveStemsIndexPath,
 	})
 	ctrl := NewLiveStemsController(LiveStemsControllerOptions{

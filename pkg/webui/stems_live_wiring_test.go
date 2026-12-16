@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -413,6 +414,31 @@ func TestLiveStemsDeckTelemetryFeedEndToEnd(t *testing.T) {
 		}
 	}
 
+	// Every deck of the board gets a ring: with the scheduler's default of sixteen slots the
+	// first track took the shared budget and decks 2 to 4 stayed without Stems.
+	postLoopback("/v1/enginex/decks", `[`+strings.Join(func() (decks []string) {
+		for d := 1; d <= 4; d++ {
+			decks = append(decks, fmt.Sprintf(`{"deck":%d,"playing":true,"scratch":false,"songLoading":false,"net":"net://unit/USB1/Music/deck-wav.wav","sampleRate":44100,"totalFrames":441000,"frame":0,"positionMs":0}`, d))
+		}
+		return
+	}(), ",")+`]`)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		decks, missing := fetchStatus(), 0
+		for d := 1; d <= 4; d++ {
+			if c := decks[d]; !c.Active || len(c.ReadyRanges) == 0 {
+				missing = d
+			}
+		}
+		if missing == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("four decks loaded, deck %d has no Stems: %+v", missing, decks[missing])
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
 	mu.Lock()
 	defer mu.Unlock()
 	if len(seen) < 2 {
@@ -509,5 +535,24 @@ func TestLiveStemsUISettingToggle(t *testing.T) {
 	s.ServeHTTP(rec, r)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("config without the console code = %d, want 401", rec.Code)
+	}
+}
+
+func TestLiveStemsDecksPerBoard(t *testing.T) {
+	if got := liveStemsDecks(""); got != 4 {
+		t.Errorf("an unknown board = %d decks, want 4", got)
+	}
+	for _, board := range imagePrefixes {
+		want := 2
+		if fourDeckBoards[board] {
+			want = 4
+		}
+		if got := liveStemsDecks(board); got != want {
+			t.Errorf("%s = %d decks, want %d", board, got, want)
+		}
+	}
+	// What the scheduler gets from it: all decks of the board fit the shared budget.
+	if four, two := stems.LiveSlotsForDecks(liveStemsDecks("SCLIVE4")), stems.LiveSlotsForDecks(liveStemsDecks("SCLIVE2")); four != 4 || two != 8 {
+		t.Errorf("slots per deck: SCLIVE4 %d, SCLIVE2 %d, want 4 and 8", four, two)
 	}
 }

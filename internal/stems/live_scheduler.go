@@ -28,8 +28,9 @@ type AudioSliceReader interface {
 
 // LiveSchedulerOptions defaults to sixteen four-second slots, one second
 // of context per side and a 100 ms scrub debounce. The shared 48 MiB budget
-// includes *all* decks on a scheduler. Use four slots per deck to admit four
-// concurrent stereo 48 kHz tracks. A load over budget stays in passthrough.
+// includes *all* decks on a scheduler, and sixteen slots take nearly all of it
+// for one stereo track: pass LiveSlotsForDecks to admit as many concurrent
+// tracks as the model has decks. A load over budget stays in passthrough.
 type LiveSchedulerOptions struct {
 	Enabled                              bool
 	Target                               string // resolved external route only: lan or server

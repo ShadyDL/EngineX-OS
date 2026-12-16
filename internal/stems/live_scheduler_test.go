@@ -558,47 +558,61 @@ func TestLiveSchedulerSupersededOpenHandsOffBudget(t *testing.T) {
 	}
 }
 
-// The 48 MiB budget is shared by all decks. A 44.1 kHz stereo slot is 4 s x 4 stems x
-// 2 channels x 2 bytes: sixteen slots (the default) take 45 MB, so only one deck fits.
-func TestLiveSchedulerDecksWithinSharedBudget(t *testing.T) {
-	for _, tc := range []struct{ slots, decks int }{{0, 1}, {8, 2}, {5, 3}, {4, 4}} {
-		t.Run(fmt.Sprintf("slots=%d", tc.slots), func(t *testing.T) {
-			const rate, total = 44100, 44100 * 60
-			o := schedulerOpts(t, total, func(_ context.Context, q LiveSegmentRequest) (*http.Response, error) { return schedulerResponse(q) })
-			o.NumSlots = tc.slots
-			o.OpenSliceReader = func(context.Context, string) (AudioSliceReader, int64, int, int, error) {
-				return schedulerPCM{rate, 2}, total, rate, 2, nil
-			}
-			s := NewLiveScheduler(o)
-			defer s.Close()
-			active, exhausted := 0, 0
-			for deck := 1; deck <= 4; deck++ {
-				err := s.OnTrackLoad(deck, TrackLoadSpec{TrackPath: fmt.Sprintf("/music/%d.wav", deck), TotalFrames: total, SampleRate: rate})
-				until := time.Now().Add(10 * time.Second)
-				for err == nil {
-					c := s.Coverage(deck)
-					if c.Active {
-						active++
-						break
-					}
-					if c.LastError != "" {
-						err = errors.New(c.LastError)
-						break
-					}
-					if time.Now().After(until) {
-						t.Fatalf("deck %d: neither active nor failed: %+v", deck, c)
-					}
-					time.Sleep(time.Millisecond)
+// The 48 MiB budget is shared by all decks, and the default of sixteen slots takes
+// nearly all of it for one stereo track: a second deck stayed in passthrough.
+// LiveSlotsForDecks sizes the ring so that every deck of the model gets one.
+func TestLiveSlotsForDecksAdmitThatManyDecks(t *testing.T) {
+	admitted := func(t *testing.T, rate, slots int) (active int) {
+		total := int64(rate * 60)
+		o := schedulerOpts(t, total, func(_ context.Context, q LiveSegmentRequest) (*http.Response, error) { return schedulerResponse(q) })
+		o.NumSlots = slots
+		o.OpenSliceReader = func(context.Context, string) (AudioSliceReader, int64, int, int, error) {
+			return schedulerPCM{rate, 2}, total, rate, 2, nil
+		}
+		s := NewLiveScheduler(o)
+		defer s.Close()
+		for deck := 1; deck <= liveDeckCount; deck++ {
+			err := s.OnTrackLoad(deck, TrackLoadSpec{TrackPath: fmt.Sprintf("/music/%d.wav", deck), TotalFrames: total, SampleRate: rate})
+			until := time.Now().Add(10 * time.Second)
+			for err == nil {
+				c := s.Coverage(deck)
+				if c.Active {
+					active++
+					break
 				}
-				if err != nil {
-					if !strings.Contains(err.Error(), "live shared memory budget exhausted") {
-						t.Fatalf("deck %d: %v", deck, err)
-					}
-					exhausted++
+				if c.LastError != "" {
+					err = errors.New(c.LastError)
+					break
+				}
+				if time.Now().After(until) {
+					t.Fatalf("deck %d: neither active nor failed: %+v", deck, c)
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if err != nil && !strings.Contains(err.Error(), "live shared memory budget exhausted") {
+				t.Fatalf("deck %d: %v", deck, err)
+			}
+		}
+		return active
+	}
+	for decks, want := range map[int]int{1: 16, 2: 8, 3: 5, 4: 4} {
+		if got := LiveSlotsForDecks(decks); got != want {
+			t.Errorf("LiveSlotsForDecks(%d) = %d, want %d", decks, got, want)
+		}
+	}
+	for _, rate := range []int{44100, 48000, 96000} {
+		t.Run(fmt.Sprint(rate), func(t *testing.T) {
+			if got := admitted(t, rate, 0); got != 1 {
+				t.Errorf("the default ring admitted %d decks, want 1", got)
+			}
+			for _, decks := range []int{2, 4} {
+				if got := admitted(t, rate, LiveSlotsForDecks(decks)); got < decks {
+					t.Errorf("%d decks: %d slots admitted %d", decks, LiveSlotsForDecks(decks), got)
 				}
 			}
-			if active != tc.decks || exhausted != 4-tc.decks {
-				t.Fatalf("%d decks got a ring and %d ran out of budget, want %d and %d", active, exhausted, tc.decks, 4-tc.decks)
+			// One slot more per deck no longer fits four decks.
+			if got := admitted(t, rate, LiveSlotsForDecks(4)+1); got >= 4 {
+				t.Errorf("%d slots admitted %d decks, want fewer than 4", LiveSlotsForDecks(4)+1, got)
 			}
 		})
 	}

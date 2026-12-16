@@ -38,7 +38,7 @@
 <td width="50%" align="center" valign="top">
 <img src="./docs/assets/screenshots/en/01-deck-stems-official-pads.png" width="100%" alt="4-Part Stems"><br>
 <b>Real-Time 4-Part Stems</b><br>
-<sub>Swipe left on any track to separate Vocals, Melody, Bass, and Drums for pad or EQ control.</sub>
+<sub>Swipe left on any track to separate Vocals, Melody, Bass, and Drums for pad or EQ control. With a LAN Computer or Server, turn on `Instant Stems` and they start by themselves when a track is loaded.</sub>
 </td>
 <td width="50%" align="center" valign="top">
 <img src="./docs/assets/screenshots/en/03-sources-5-streaming-platforms.png" width="100%" alt="7 Streaming Services"><br>

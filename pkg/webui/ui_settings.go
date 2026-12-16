@@ -424,9 +424,8 @@ type uiSettings struct {
 	ShadowMode         string   `json:"shadowMode"` // which path draws a shadow deck: auto = Engine loads every source whose file this player can have and stock components draw it (EngineX peer; CDJ playing from USB or SD), a CDJ without such a file goes to the display renderer, engine = Engine loads every source, cdj = display renderer for every source
 	ProlinkWaveform    bool     `json:"prolinkWaveform"`
 	BroadcastEnabled   bool     `json:"broadcastEnabled"`
-	// InstantStems is the saved switch of real-time Stems (instant-stems.json, not settings.conf).
-	InstantStems bool `json:"instantStems"`
-	UpfaderEcho  bool `json:"upfaderEcho"`
+	InstantStems       bool     `json:"instantStems"` // the saved switch of real-time Stems (#197): instant-stems.json, not settings.conf
+	UpfaderEcho        bool     `json:"upfaderEcho"`
 	// CrossfaderReverse remembers the software mixer switch across Engine restarts.
 	CrossfaderReverse bool `json:"crossfaderReverse"`
 	// PairedView (#201): a standalone player in the 4-deck layout shows Engine's own
@@ -2643,9 +2642,14 @@ func (s *Server) uiUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if hasInstantStems {
-		// After uiMu: the controller reads the Stems target under it.
+		// After uiMu: the controller reads the Stems target under it. The codes are
+		// those of the console's stems/live/config route.
 		if err := s.setInstantStems(r.Context(), instantStemsOn); err != nil {
-			s.failUI(w, http.StatusConflict, err)
+			status := http.StatusServiceUnavailable
+			if errors.Is(err, errLiveStemsExternalRequired) {
+				status = http.StatusConflict
+			}
+			s.failUI(w, status, err)
 			return
 		}
 	}

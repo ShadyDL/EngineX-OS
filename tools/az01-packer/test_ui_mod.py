@@ -660,7 +660,7 @@ class OnOffSwitchCompatibilityTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "Node is required for switch handlers")
     def test_both_bases_follow_external_state_after_clicks_in_all_languages(self):
         expected = {
-            "scBroadcastOn": "broadcast", "scProlinkShare": "prolinkShare",
+            "scBroadcastOn": "broadcast", "scProlinkShare": "prolinkShare", "scInstantStems": "instantStems",
             "scMasterLimiter": "masterLimiter",
             "scAutoGain": "autoGain", "scUpfaderEcho": "upfaderEcho",
             "scFxOffOnLoad": "fxOffOnLoad",
@@ -2348,6 +2348,7 @@ assert.strictEqual(vfx.enabled, false);
         # Two-state EngineX settings use Engine's own SwitchEntry, as stock does for its
         # two-state preferences, not an "Off" / "On" list.
         rows = {
+            "Instant Stems": ("scInstantStems", "instantStems", bp.SERVICES_ENTRIES),
             "Live Stream": ("scBroadcastOn", "broadcast", bp.SERVICES_ENTRIES),
             "Pro DJ Link": ("scProlinkShare", "prolinkShare", bp.SERVICES_ENTRIES),
             "Remote Load (LAN API)": ("scRemoteLoad", "remoteLoad", bp.SERVICES_ENTRIES),

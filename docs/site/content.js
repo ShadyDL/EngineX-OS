@@ -315,6 +315,11 @@
             [L("`本机分轨`", "`本機分軌`", "`On Deck`"), L("完全离线在碟机本地分轨（基础音质，无需电脑或网络）。", "完全離線在播放機本機分軌（基礎音質，無須電腦或網路）。", "Runs completely offline on the deck itself (basic quality, no computer needed).")],
           ],
         },
+        { k: "p", x: L(
+          "**即时 Stems**（默认关闭）：分轨方式为 `自动`、`局域网电脑` 或 `服务器` 时，在 `设置 → 服务 → 即时 Stems`（网页控制台也有同一项）开启后，载入曲目时自动开始分轨，由该电脑或服务器计算，不保存结果；它需要保持在线。",
+          "**即時 Stems**（預設關閉）：分軌方式為 `自動`、`區域網路電腦` 或 `伺服器` 時，在 `設定 → 服務 → 即時 Stems`（網頁主控台也有同一項）開啟後，載入曲目時自動開始分軌，由該電腦或伺服器計算，不儲存結果；它需要保持在線。",
+          "**Instant Stems** (off by default): with `Auto`, `LAN Computer` or `Server`, turn on `Settings → Services → Instant Stems` (also in the Web Console) and Stems start by themselves when a track is loaded, computed by that computer or server. Nothing is saved, and it has to stay online."
+        ) },
         { k: "h", id: "manager", x: L("在网页控制台批量管理", "在網頁主控台批次管理", "Manage Stems in the Web Console") },
         { k: "p", x: L(
           "在网页控制台打开 **曲库 → Stems 管理**，可以筛选驱动器或生成来源，勾选曲目一键重新分析或清理不需要的 Stems。",

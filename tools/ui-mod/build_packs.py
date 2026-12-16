@@ -10263,14 +10263,14 @@ STAGELINQ_TIMEOUT_ENTRY = """
 		},
 """
 
-# Settings -> Services: streaming, live stream and Pro DJ Link. The gate probe looks
-# for objectName ControlCenter_LiveStream (it was a Control Center tile up to #50).
 # Real-time Stems (#197): off unless the DJ turns it on. The row only shows with a route that
 # can compute them; stream-sync refuses the switch while no such computer is online, and the
-# next settings read puts the row back to what was saved.
+# next settings read puts the row back to what was saved (as for Live Stream).
 INSTANT_STEMS_ENTRY = switch_entry("Instant Stems", "scInstantStems", "instantStems",
     '\t\t\tvisible: ["lan", "server", "auto"].indexOf(root.scStemsTarget) >= 0\n')
 
+# Settings -> Services: streaming, live stream and Pro DJ Link. The gate probe looks
+# for objectName ControlCenter_LiveStream (it was a Control Center tile up to #50).
 SERVICES_ENTRIES = (QUALITY_ENTRY + INSTANT_STEMS_ENTRY
     + switch_entry("Live Stream", "scBroadcastOn", "broadcast", '\t\t\tobjectName: "ControlCenter_LiveStream"\n\t\t\tvisible: !root.scOff("dsp-guards")\n')
     + switch_entry("Pro DJ Link", "scProlinkShare", "prolinkShare", '\t\t\tvisible: !root.scOff("rb-bridge")\n')
