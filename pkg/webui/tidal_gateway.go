@@ -623,6 +623,7 @@ func newTidalGateway(s *Server) *tidalGateway {
 	g.mux.HandleFunc("GET /v1/enginex/art/gen", g.artGenGet)
 	g.mux.HandleFunc("GET /v1/enginex/hotcues", s.handleHotCues)
 	g.mux.HandleFunc("POST /v1/enginex/hotcues", s.handleHotCues)
+	g.mux.HandleFunc("GET /v1/enginex/memory-cues", s.handleMemoryCues)
 	g.mux.HandleFunc("POST /v1/enginex/track-metadata", s.handleTrackMetadata)
 	g.mux.HandleFunc("GET /v1/enginex/bluetooth", s.handleBluetooth)
 	g.mux.HandleFunc("POST /v1/enginex/bluetooth", s.handleBluetooth)

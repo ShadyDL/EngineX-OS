@@ -759,6 +759,10 @@ func encodeSingleBeatGrid(b0 rekordbox.Beat, trackBPM float64, sr int, samples, 
 	return QCompress(b.Bytes())
 }
 
+// CueColor is the color the import gives c in Engine (A,R,G,B): its own RGB, its
+// rekordbox color ID, or the default for a cue or loop without either.
+func CueColor(c rekordbox.Cue) [4]byte { return cueColor(c) }
+
 // Older PCOB entries have implicit Pioneer pad colors, not transparent pads.
 // Explicit PCP2 RGB (including opaque black) takes precedence over the palette.
 func cueColor(c rekordbox.Cue) [4]byte {
