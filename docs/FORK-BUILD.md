@@ -403,6 +403,84 @@ voor de 64-bit modellen. Welke hij op een stock SC Live 4 kiest blijkt bij het
 draaien; de README zegt dat een stock speler van de tweede generatie één keer
 over USB ontgrendeld moet worden.
 
+### Het bundel van 16-12-2026 avond: `fork e49d0dee`, versie 5.4.0.3.99
+
+Map `out/fork/bundle/fork-e49d0dee/`. Gebouwd met het recept van stap 1, 3, 4 en 4b.
+
+| bestand | bytes | sha256 |
+| --- | --- | --- |
+| `SCLIVE4-5.4.0.3.99-EngineX-OS-Denon-SC-LIVE-4-JP21-Update.img` | 15.935.532 | `aa1669ffc07ec13dc9544e3ff5b5c11741460e645fd71141484338ebf242c1d3` |
+| `SCLIVE4-5.4.0.3.99-EngineX-OS-Data-Bundle.tar.gz` | 15.935.404 | `a53c57d707af0fe74ed88d362fe5ca4f944f675ed25590b818884e54d06fe703` |
+
+Erbij sinds `fork 9b046137`: het foutenlog, de oorzaak bij een mislukte stream, de schakelaar
+Instant Stems (console en speler) en vier slots per deck. Gebleven en nagekeken in het bundel:
+`enginex-avdec` (byte-gelijk), memory cues (1 marker, 23 keer `scMemoryCue`) en de countdown (7 en 3).
+De pack verschilt van de vorige alleen in `EmbeddedMain.qml` en `ServicesTabContent.qml`.
+
+**Waarom 5.4.0.3.99 en niet 5.4.0.3.1.** Gemeten met `release.Newer`: een vijfde getal is nieuwer
+dan 5.4.0.3, dus het bundel zelf neemt het aan. Maar de maker hernoemt zijn releases als
+`v5.4.0.3-r4`, en dat telt als 5.4.0.3.4: tegenover 5.4.0.3.1 zou de speler die online release
+blijven aanbieden. Tegenover 5.4.0.3.99 niet meer (ook `-r99` niet); een echte 5.4.0.4 wel.
+Een volgend eigen bundel moet 5.4.0.3.99 of hoger heten (bijvoorbeeld 5.4.0.3.100), want het
+bundel weigert een oudere versie. Of het venster van Denon een vijfdelige versie toont als
+"Found ... on USB/SD" is niet gemeten.
+
+### SSH op de speler (gelezen in de officiële image en in de code, niet op de speler gedaan)
+
+Er is al een mechanisme: de kaart "SSH access" in de webconsole (`GET/POST /api/ssh`). Het bundel
+voegt daar niets aan toe.
+
+- Wat het openzet: de stock `sshd` van Denon, poort 22 (instelbaar), gebruiker `root`, op alle
+  interfaces van de speler (er staat geen `ListenAddress` in de config). `PasswordAuthentication no`
+  en `PermitRootLogin prohibit-password` in `/etc/ssh/sshd_config.d/10-az0x.conf`: alleen een
+  sleutel. Een wachtwoord gaat alleen aan als je er in de kaart een zet; doe dat niet.
+- Zonder sleutel start `sshd` niet. Dat is waarom poort 22 nu weigert.
+- Blijft na een herstart: de sleutel staat in `/data/enginex/authorized_keys`, de stand in
+  `ssh-config.json`, en `boot-activate.sh` zet beide bij elke start terug, ook de poort.
+- Uit: de schakelaar in dezelfde kaart, of `POST /api/ssh` met `{"enabled":false}`.
+
+`~/.ssh/id_ed25519.pub` bestaat niet op deze laptop. De eerste `~/.ssh/id_*.pub` is
+`id_ed25519_gitlab_sereni.pub`. Een eigen sleutel voor de speler is netter:
+`ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_sclive4`. Plak daarna de inhoud van het `.pub`-bestand
+in de kaart "SSH access" en zet de schakelaar aan. Dat is eenmalig.
+
+### Bijwerken over wifi (gelezen, niet tegen de speler gedraaid)
+
+Er is geen uploadroute voor een bundel in de webconsole, en `GET /api/update` haalt alleen de
+release van de maker. De lichtste weg is dezelfde stap die de stick-update doet, over SSH:
+
+```sh
+ssh -i ~/.ssh/id_ed25519_sclive4 root@192.168.2.21 'set -e; d=/data/enginex; w=$(mktemp -d "$d/.ota-img.XXXXXX"); trap "rm -rf $w" 0; tar -xzf - -C "$w"; "$d/bundle/bin/enginex-suite" leave install "$w"/*; systemctl reboot' \
+  < out/fork/bundle/fork-<sha>/SCLIVE4-<versie>-EngineX-OS-Data-Bundle.tar.gz
+```
+
+Het pakt het bundel uit naast de installatie en roept `leave install` aan, precies wat de hook
+`az01_apply_image` na een stick-update doet; daarna herstart de speler. `leave` weigert een
+oudere versie. Niet doen tijdens het draaien.
+
+**`enginex-installer` modus A werkt niet op deze speler.** Hij neemt ons bundel wel aan
+(`TestForkBundleAccepted`), maar hij vergelijkt het model uit StageLinQ met de device tree. Passief
+gemeten op UDP 51337: de SC Live 4 meldt zich als `JP20`, terwijl de device tree jp21 is. De
+installer stopt dan met "LAN model mismatch with device tree; nothing flashed". Dat `jp20` komt
+dus van Engine zelf en niet van de fork. Niet aangepast; kan later met een uitzondering voor
+jp20 tegenover jp21 in `modeA`.
+
+### Het foutenlog
+
+- De suite bewaart elke waarschuwing en fout (laatste 300) in het geheugen en in
+  `/data/enginex/state/error-log.txt` op de speler: hooguit 256 KB plus één oudere generatie, nooit
+  op de stick. Tokens, cookies, wachtwoorden, mailadressen en sleutels in URL's worden gemaskeerd
+  voor het opslaan (`TestErrorLogMasksCredentials`).
+- Bij een mislukte stream staat nu de echte oorzaak per geprobeerde bron:
+  `spotify track=... source=deezer step=match result=failed cause="..."`.
+- Zien: webconsole, kaart "Recent errors" boven "SSH access". Ververst elke 10 seconden zolang
+  hij open staat en toont ook wat van voor de laatste herstart is.
+- Zelfde gegevens als JSON: `GET /api/logs?recent=1&since=<seq>`, achter de inlog van de console.
+  De knop "Download logs" begint nu met de fouten van eerdere starts.
+- Doorsturen naar de laptop is niet gebouwd. Het kan later met een scriptje op de laptop dat die
+  route elke minuut met `since` opvraagt en de regels in een bestand zet; daarvoor is de inlogcode
+  van de console nodig.
+
 ## Ondertekenen zonder de sleutel van de maker
 
 Er zijn drie controles, en geen ervan houdt een eigen build tegen.

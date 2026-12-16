@@ -177,6 +177,23 @@ De decoder leest Ogg Vorbis, maar of de bestanden in de Spotify-cache gewone
 Ogg-bestanden zijn en of de speler ze aan realtime stems geeft, is niet
 nagegaan.
 
+## De schakelaar Instant Stems (bundel `fork e49d0dee`)
+
+Staat standaard uit en blijft bewaard in `instant-stems.json` zodra hij één keer aan is gezet.
+
+- Webconsole: de rij "Instant Stems" onder "Stems Processing". Weigert de speler omdat er geen
+  rekencomputer online is, dan springt het vinkje terug en staat de reden eronder.
+- Speler: Settings, Services, "Instant Stems", alleen zichtbaar als Stems Processing op Auto, LAN
+  Computer of Server staat. De rij schrijft `instantStems=0|1` naar de instellingenroute.
+  Weigert de speler, dan springt de rij bij de volgende keer lezen terug; een melding is er daar niet.
+- De POST uit stap b hierboven is niet meer nodig.
+
+**Hoeveel decks.** Het gedeelde geheugen is 48 MiB. Met de oude 16 slots per deck paste er één
+deck in; het tweede kreeg "live shared memory budget exhausted". Gemeten met
+`TestLiveSchedulerDecksWithinSharedBudget` op 44,1 kHz stereo: 16 slots 1 deck, 8 slots 2, 5 slots
+3, 4 slots 4. Het bundel gebruikt 4 slots: vier decks passen, en de prijs is dat er per deck drie
+segmenten vooruit klaar staan (ongeveer 16 seconden) in plaats van vijftien (ongeveer 64).
+
 ## Niet gecontroleerd
 
 - Alles op de speler: of hij de laptop vindt, of gewone stems via het LAN
