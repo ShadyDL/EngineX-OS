@@ -13,9 +13,10 @@ laptop gedraaid), **gelezen** (uit de code) of **niet gecontroleerd**.
 - **Realtime stems heeft geen knop**, niet op de speler en niet in de
   webconsole van deze commit. Het gaat aan met één POST vanuit de ingelogde
   browser.
-- **Realtime stems werkt met het huidige bundel alleen voor WAV-bestanden.**
-  Voor MP3, FLAC en AAC heeft de speler `enginex-avdec` nodig, en dat hulpje
-  zit niet in ons bundel. Zie "Wat er nog ontbreekt".
+- **Realtime stems werkt met het eerste bundel (`fork ccda8266`) alleen voor
+  16-bit WAV.** Het tweede bundel (`fork 9b046137`) heeft `enginex-avdec` en
+  leest ook AIFF, MP3, FLAC, AAC, ALAC en Ogg. Het staat klaar maar is nog niet
+  op de speler gezet. Zie "Het bundel met `enginex-avdec`".
 
 ## Wat er draait
 
@@ -151,35 +152,39 @@ een rij `instantStemsRow`, maar die staat er niet; die test is op de basis
 `0a60b5eb` al rood. Op het scherm van de speler is er ook geen schakelaar
 (niets in `tools/ui-mod/build_packs.py`).
 
-## Wat er nog ontbreekt
+## Het bundel met `enginex-avdec`
 
-**`enginex-avdec` zit niet in ons bundel.** De speler leest voor realtime
-stems zelf stukjes audio uit het bestand. Voor PCM16-WAV kan hij dat zonder
-hulp; voor elk ander formaat roept hij `enginex-avdec` aan, en vindt hij dat
-niet, dan zoekt hij `ffprobe` en `ffmpeg`, die de speler niet heeft
-(`internal/stems/live_reader.go`, `NewMultiFormatSliceOpener`). In
-`docs/FORK-BUILD.md` staat `enginex-avdec` als optioneel en is het weggelaten.
-Voor realtime stems op MP3 is het dus niet optioneel.
+De speler leest voor realtime stems zelf stukjes audio uit het bestand. Voor
+PCM16-WAV kan hij dat zonder hulp; voor elk ander formaat roept hij
+`enginex-avdec` aan, en vindt hij dat niet, dan zoekt hij `ffprobe` en
+`ffmpeg`, die de speler niet heeft (`internal/stems/live_reader.go`,
+`NewMultiFormatSliceOpener`). In het eerste bundel ontbrak het hulpje.
 
-Te verwachten gedrag nu: bij een WAV werkt het, bij een MP3 blijft het deck in
-`/api/stems/live/status` zonder segmenten en met een `lastError`. Dat is
-gelezen, niet gemeten.
+Het tweede bundel heeft het: `out/fork/bundle/fork-9b046137/`
+`SCLIVE4-5.4.0.3-EngineX-OS-Denon-SC-LIVE-4-JP21-Update.img`, 15.922.899 bytes,
+SHA-256 `1e8e9b13780a46da76e9a69555dbec5ea08eaeadc1e58f9c30050e2652d73b60`.
+Hoe het gebouwd is staat in `FORK-BUILD.md` stap 4b en 4, hoe het op de speler
+komt onder "Bijwerken vanaf een stick".
 
-Oplossen vraagt een nieuw bundel met `enginex-avdec` erin, en dat opnieuw op
-de speler zetten via een USB-stick (Settings, About / Update, Update; dat wist
-niets). Bouwen is licht: `tools/avdec/build.sh` in de container uit
-`FORK-BUILD.md` stap 2, met `curl` erbij. Het script haalt daarvoor
-`ffmpeg-4.4.3.tar.xz` van `ffmpeg.org` (alleen de headers worden gebruikt, met
-een vaste SHA-256 in het script). Dat is een nieuwe downloadbron en is daarom
-niet gedaan. `enginex-aacenc` (SHOUTcast) is voor stems niet nodig.
+Formaten, gemeten met de bibliotheken uit de officiële SC Live 4-image onder
+`qemu-arm` (probe en een slice van 4 s, zoals realtime stems ze vraagt): WAV,
+AIFF 16-bit, AIFF 24-bit, MP3, FLAC, AAC in .m4a, ALAC in .m4a, Ogg Vorbis en
+Ogg Opus. Alle negen goed. Gelezen en niet gemeten: dat de speler het hulpje
+in `/data/enginex/bin/` vindt (`pkg/analyzer/avdec.go`).
+
+Niet vastgesteld is of realtime stems een Spotify-nummer überhaupt aanbiedt.
+De decoder leest Ogg Vorbis, maar of de bestanden in de Spotify-cache gewone
+Ogg-bestanden zijn en of de speler ze aan realtime stems geeft, is niet
+nagegaan.
 
 ## Niet gecontroleerd
 
 - Alles op de speler: of hij de laptop vindt, of gewone stems via het LAN
   renderen, of realtime aangaat en of je het hoort. De webconsole vraagt de
   code van de eigenaar en die is niet gebruikt.
-- Of gewone stems via de laptop iets missen zonder `enginex-avdec` of
-  `enginex-aacenc`. De laptop codeert het resultaat zelf (PyAV is
+- Realtime stems op een echt AIFF- of MP3-nummer op de speler. De decoder is
+  gemeten op een geëmuleerde processor met een testtoon.
+- Of gewone stems via de laptop iets missen zonder `enginex-aacenc`. De laptop codeert het resultaat zelf (PyAV is
   geïnstalleerd, `/healthz` meldt `aac2`).
 - De snelheid van een segment over wifi.
 - mDNS vanaf een ander apparaat.

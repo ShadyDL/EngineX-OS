@@ -211,6 +211,46 @@ door ze uit het bundel te lezen). Er zitten geen `fsck.hfsplus`, `lklfuse`,
 en APFS-sticks, geen SHOUTcast-stream en geen extra decoders. Het officiële
 bundel van de maker heeft die wel.
 
+**Tweede build, met `enginex-avdec` (gemeten, 16-12-2026).** Zelfde commando
+met de suite van commit `9b046137`, een opnieuw gebouwde pack en
+`--avdec out/fork/enginex-avdec` (stap 4b), naar een eigen map zodat het eerste
+bundel blijft staan:
+
+```sh
+python3 tools/az01-packer/build-data-bundle.py 5.4.0.3 --prefix SCLIVE4 \
+  --suite out/fork/enginex-suite \
+  --hook rootfs-overlay/etc/enginex/libengine-ui-hook.so \
+  --edisksd-hook rootfs-overlay/etc/enginex/libedisksd-hook.so \
+  --ui-packs out/fork/packs-9b046137.tar.gz --avdec out/fork/enginex-avdec \
+  --out out/fork/bundle/fork-9b046137
+```
+
+Uitkomst in `out/fork/bundle/fork-9b046137/`, 28 bestanden in het bundel:
+
+| bestand | bytes | SHA-256 |
+| --- | --- | --- |
+| `SCLIVE4-5.4.0.3-EngineX-OS-Denon-SC-LIVE-4-JP21-Update.img` | 15.922.899 | `1e8e9b13780a46da76e9a69555dbec5ea08eaeadc1e58f9c30050e2652d73b60` |
+| `SCLIVE4-5.4.0.3-EngineX-OS-Data-Bundle.tar.gz` | 15.922.771 | `75bdfa663452dd9453802b952d668e1f0166648c10c16e1be3aa1abac5d590a6` |
+
+De bestandsnaam is gelijk aan die van het eerste bundel, want de speler en de
+installer lezen het model en de versie uit de naam. De map en de build-tag
+`fork 9b046137` onderscheiden ze. Nagekeken door het bundel uit te pakken:
+
+- de kop noemt `75bdfa66…` en dat is de SHA-256 van de rest van het bestand;
+- `bin/enginex-avdec` zit erin, 21.948 bytes, byte voor byte het bestand uit
+  stap 4b;
+- de suite draagt `fork 9b046137` en de route `v1/enginex/memory-cues`;
+- de UI pack in dit bundel is gelijk aan die in het eerste, op één regel per
+  taal na: `scPackBuildTag` in `EmbeddedMain.qml`. De markers
+  (`Deck_WaveformOverview_MemoryCueMarker`), de 23 verwijzingen naar
+  `scMemoryCue`, `scCueCountBars`, `scCueBeatBars` en de capsule
+  `EngineX_CueCountdown` staan er dus ongewijzigd in. De pack bouwde opnieuw
+  zonder één ankermelding;
+- de installer accepteert beide bestanden als SCLIVE4 (dezelfde wegwerptest
+  als hieronder).
+
+Nog steeds niet erin: `fsck.hfsplus`, `lklfuse`, `apfs-fuse`, `enginex-aacenc`.
+
 **De installer accepteert het als eigen build.** Gemeten zonder speler en
 zonder netwerk: een wegwerptest riep `obtainBundle()` uit
 `cmd/enginex-installer/main.go` aan op beide bestanden (via `go test -overlay`,
@@ -314,10 +354,45 @@ welke daarvan de SC Live 4-route echt aanroept is onbekend).
    ja zegt.
 6. Na de herstart: kijk in Settings, About of er EngineX OS staat en of de
    build-tag `fork ccda8266` is.
-7. Latere builds gaan zonder computer en zonder wissen: het nieuwe
-   `…-Update.img` in de root van een FAT32/exFAT-stick, en op de speler
-   Settings, About / Update, Update. De hook schrijft dan alleen
-   `/data/enginex`.
+7. Latere builds gaan zonder computer en zonder wissen, vanaf een stick. Zie
+   "Bijwerken vanaf een stick" hieronder.
+
+### Bijwerken vanaf een stick (gelezen, niet op de speler gedaan)
+
+1. Zet `SCLIVE4-5.4.0.3-EngineX-OS-Denon-SC-LIVE-4-JP21-Update.img` uit
+   `out/fork/bundle/fork-9b046137/` in de root van een FAT32- of exFAT-stick,
+   zonder de naam te wijzigen. Eén `…-Update.img` op de stick, niet twee.
+2. Stick in de speler, netstroom aangesloten.
+3. Settings, About / Update, de regel **Firmware Update Mode**, knop
+   **Options**.
+4. Het venster "How do you want to update?" noemt "Found 5.4.0.3 on USB/SD".
+   Kies **USB/SD**. Niet PC.
+5. De speler pakt uit, installeert en herstart zelf.
+6. Daarna in Settings, About: build-tag `fork 9b046137`.
+
+**Niet de online release pakken.** Op hetzelfde scherm kan een regel staan
+"New release available: EngineX OS <versie>" met een eigen knop, en daarna een
+venster "Update Now" met de knop Update. Dat is de release van de maker van
+GitHub en die vervangt onze build. Het verschil: onze weg loopt via Firmware
+Update Mode en Options en noemt "on USB/SD"; de online weg noemt "New release
+available". Tik bij dat venster op Remind Later.
+
+**Wat het wist.** Niets van de eigenaar, voor zover gelezen. De hook vangt de
+update af en schrijft alleen `/data/enginex` (`tools/ui-mod/engine_ui_hook.c`,
+`az01_apply_image`). `install.sh` in het bundel zet de nieuwe versie ernaast en
+wisselt pas als alles staat; `state`, `Stream`, `tailscale` en
+`/data/StreamingAccounts.json` blijven, en hij gooit alleen de QML-cache weg.
+Wifi en de instellingen van Engine zelf staan buiten `/data/enginex` en worden
+niet aangeraakt. De stems-instelling (LAN) hoort bij `state` en blijft dus.
+Realtime stems moet na de herstart mogelijk opnieuw aan (de POST uit
+`FORK-STEMS.md`); of die stand een herstart overleeft is niet nagegaan.
+
+**Niet gemeten.** De versie is dezelfde als wat er draait (5.4.0.3). Het
+bundel zelf weigert alleen een oudere versie (`internal/leave/leave.go`), maar
+of het venster van Denon een bestand met dezelfde versie als "Found … on
+USB/SD" aanbiedt, blijkt pas op de speler. Biedt hij het niet aan, dan is de
+uitweg een build met versie `5.4.0.3.1` (de versieregel staat vijf delen toe);
+die is niet gebouwd.
 
 Terug naar stock: `./enginex-installer --uninstall` haalt het bundel over SSH
 van de speler (gelezen in de vlaggen; niet gedraaid).
