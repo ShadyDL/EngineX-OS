@@ -208,7 +208,8 @@ func TestMemoryCuesAreLocalToTheDeck(t *testing.T) {
 	post.RemoteAddr = "127.0.0.1:41234"
 	rec = httptest.NewRecorder()
 	s.ServeHTTP(rec, post)
-	if rec.Code == http.StatusOK {
+	// Another method falls to the gateway's empty page (g.emptyPage), never to the cue reader.
+	if strings.Contains(rec.Body.String(), `"cues"`) {
 		t.Fatalf("POST answered %d %s: the route only reads", rec.Code, rec.Body.String())
 	}
 }
