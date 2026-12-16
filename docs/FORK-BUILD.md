@@ -457,6 +457,66 @@ Gemeten op de speler op 16-12 (alleen lezen): de packbestanden op de speler zijn
 de gebouwde, het endpoint geeft voor een `file`-pad en voor beide `net://`-vormen dezelfde cues, en
 `/dev/fb0` is leeg (Engine tekent via de GPU), dus een schermafdruk kan zo niet.
 
+### Drie bundels van 17-12-2026 (geen van drie geflasht)
+
+| versie | tag | map onder `out/fork/bundle/` | sha256 van `Data-Bundle.tar.gz` |
+| --- | --- | --- | --- |
+| 5.4.0.3.101 | `fork e4777558` | `fork-e4777558` | `13859597476d4c3a9440a8cec22473604ef7d46ea27ab184b008c5168bf28ed7` |
+| 5.4.0.3.102 | `fork 248a3868` | `fork-248a3868` | `ed7496aa003658867242f60ae608faee049f098e97f81b0640bf2e681b397ec0` |
+| 5.4.0.3.103 | `fork f39464b9` | `fork-f39464b9` | `f67a7e5558a9edfe34c5bcc45f6136acddfa4bf7d858145842ccc0431b95bb10` |
+
+**101, het testbundel voor de upstream-PR.** De branch `instant-stems-switch` is in
+`memory-cues` gemerged (`c6ce162e`) en vervangt de eigen Instant Stems-versie. Van de
+21 bestanden die de PR raakt zijn er 18 gelijk aan de PR-branch. Drie wijken af, elk
+alleen door een ander onderdeel van de fork (gemeten met
+`git diff instant-stems-switch e4777558 -- <bestand>`):
+
+- `pkg/webui/index.html`, 10 regels erbij: het foutenpaneel.
+- `tools/az01-packer/test_stems_console_page.py`, 28 regels erbij: de test van dat paneel.
+- `tools/ui-mod/build_packs.py`: memory cues en de aftelling. Geen regel van het verschil
+  noemt Instant Stems. De pack van de PR-branch en die van het bundel verschillen in vier
+  QML-bestanden (`EmbeddedMain.qml`, `RotateableSlipWaveform.qml`, `Waveform.qml`,
+  `WaveformOverview.qml`); `ServicesTabContent.qml` met de schakelaar is gelijk.
+
+Buiten de PR-bestanden heeft het bundel wat de fork al had, plus één nieuwe regel in het
+log van de rekenservice op de laptop (`internal/stemsd/segmentlog.go`, zit niet in de
+speler-binary als gedrag: de speler vraagt, de laptop logt).
+
+Meten na het flashen, alleen-lezen op de speler:
+
+```sh
+sh tools/fork/measure-instant-stems.sh start   # voor het laden
+sh tools/fork/measure-instant-stems.sh stop    # na het laden: het verslag
+```
+
+Het script leest per deck het ringbestand in `/dev/shm`, de index die de audiohook leest
+(`enginex-live-stems-index`: actief, samplerate, lengte), de xrun-teller, de journaalregels
+van de memory cues en het foutenlog, en telt op de laptop de regels `segment:` in
+`~/.enginex-stems/stemsd.log`. Geen root en geen consolecode nodig. `/api/stems/live/status`
+vraagt de code; de index en `instant-stems.json` geven aan/uit en per deck actief zonder.
+
+De xrun-teller (`/run/enginex/audio-xruns`): de hook telt elke keer dat ALSA op de
+afspeelkant `-EPIPE` teruggeeft bij het schrijven van audio in het Engine-proces
+(`alsa_writei_recover` in `tools/ui-mod/engine_ui_hook.c`), dus elke underrun van de
+uitgang. De teller staat in het geheugen van Engine: een herstart van Engine (ander
+`pid=` in het bestand) begint weer bij nul, en het bestand zelf staat in `/run` en is na
+een reboot weg. Hij wordt alleen geschreven als de hookfunctie `dsp-guards` aan staat.
+Bij elke stijging staat er ook een regel `engine-ui-hook: audio xruns=` in het journal.
+
+**102, EQ op de waveform (snelle benadering).** Schakelaar "EQ on Waveform" in de
+view-instellingen, standaard uit. De zes bandkleuren van de scrollende waveform krijgen
+een alpha die de EQ-knop volgt (onder het midden, in achtsten). De laag vervaagt; hij
+krimpt niet. Journaal: `EngineX band feedback raw= steps= min= max=`, één regel per
+seconde zolang er iets wijzigt (`raw` is hoe vaak een knop zich meldde, `steps` hoe vaak
+een kleur werd gezet, `min`/`max` het bereik van de knop).
+
+**103, Output Waveform op de overview.** Schakelaar "Output Waveform", standaard uit. De
+speler haalt per geladen nummer de drie banden uit de Engine-bibliotheek van de stick
+(`GET /v1/enginex/band-peaks?path=`, alleen loopback) en tekent de overview zelf; de
+hoogte per band volgt de EQ-knop. Journaal: `EngineX output waveform deck= status= bins=`
+per geladen nummer en `EngineX output waveform paints= ms_avg= ms_max=` per seconde
+tekenen. Bevat ook 102.
+
 ### SSH op de speler (gelezen in de officiële image en in de code, niet op de speler gedaan)
 
 Er is al een mechanisme: de kaart "SSH access" in de webconsole (`GET/POST /api/ssh`). Het bundel

@@ -188,11 +188,16 @@ Staat standaard uit en blijft bewaard in `instant-stems.json` zodra hij één ke
   Weigert de speler, dan springt de rij bij de volgende keer lezen terug; een melding is er daar niet.
 - De POST uit stap b hierboven is niet meer nodig.
 
-**Hoeveel decks.** Het gedeelde geheugen is 48 MiB. Met de oude 16 slots per deck paste er één
-deck in; het tweede kreeg "live shared memory budget exhausted". Gemeten met
-`TestLiveSchedulerDecksWithinSharedBudget` op 44,1 kHz stereo: 16 slots 1 deck, 8 slots 2, 5 slots
-3, 4 slots 4. Het bundel gebruikt 4 slots: vier decks passen, en de prijs is dat er per deck drie
-segmenten vooruit klaar staan (ongeveer 16 seconden) in plaats van vijftien (ongeveer 64).
+**Hoeveel decks.** Het gedeelde geheugen is 48 MiB. Met 16 slots per deck past er één deck
+in; het tweede krijgt "live shared memory budget exhausted". Sinds bundel 5.4.0.3.101 komt
+de code uit de upstream-PR (#197): `stems.LiveSlotsForDecks` kiest de grootste ring waarmee
+elk deck van het model er een krijgt. Een speler met vier decks (ook de SC Live 4) krijgt 4
+slots per deck, een speler met twee decks 8. De prijs bij vier decks is dat er per deck drie
+segmenten vooruit klaar staan (ongeveer 16 seconden) in plaats van vijftien.
+
+**Aanvragen tellen op de laptop.** `enginex-stemsd` schrijft per realtime-aanvraag een regel
+`segment: n= from= status= bytes= ms=` in `~/.enginex-stems/stemsd.log`.
+`tools/fork/measure-instant-stems.sh` telt ze.
 
 ## Niet gecontroleerd
 
