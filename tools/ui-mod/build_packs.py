@@ -1858,9 +1858,9 @@ SERVICES_MAIN = """
 		if (!best) return null
 		const beats = m.beats || []
 		const totalBeats = scCueBeatsLeft(scShadowBeatAt(beats, pos), scShadowBeatAt(beats, best.ms))
-		if (!(totalBeats >= 0 && totalBeats <= 2048)) return null
+		if (!(totalBeats >= 0 && totalBeats <= (root.scCueCountBars > 0 ? root.scCueCountBars * 4 : 2048))) return null
 		const bars = Math.floor(totalBeats / 4)
-		return {text: String(bars) + "." + ((Math.floor(totalBeats) % 4) + 1),
+		return {text: root.scCueBeatBars > 0 && bars >= root.scCueBeatBars ? String(bars) : String(bars) + "." + ((Math.floor(totalBeats) % 4) + 1),
 			label: String(best.n || "").slice(0, 32), color: best.c || "#26a6ff", urgent: bars < 4}
 	}
 	function scShadowCuesFor(d, s) {
@@ -2397,14 +2397,18 @@ SERVICES_MAIN = """
 		return t
 	}
 	// #151: CDJ-style BARS.BEATS countdown to the next hot cue ahead of the playhead, driven by Engine's own beat. Per deck:
-	//   scCueTable<d>  the deck's hot cues (position, label, colour) and its resolved Engine properties: a binding on the track and its
-	//                  cues only, so it is worked out once per load or edit. null (switched off, no track, no hot cue, a shadow
-	//                  deck): nothing below is connected.
+	//   scCueTable<d>  the deck's hot cues and memory cues (position, label, colour) and its resolved Engine properties: a binding on
+	//                  the track and its cues only, so it is worked out once per load or edit. null (switched off, no track, no cue,
+	//                  a shadow deck): nothing below is connected.
 	//   scCueStep(d)   runs on each notification of Engine's beat counter: two reads and a few compares, no lookup, no allocation.
 	//   scCueInfo<d>   the count, worked out when a step says it can have changed (once per beat): scCueShown<d>, one object per deck
 	//                  for good, or null. A new count writes its fields, so a view that is shown re-evaluates the text that changed
 	//                  and nothing else; a hidden view is not bound to it at all.
 	// No Timer and no binding on the playhead: the count runs in change handlers, which subscribe to nothing they read.
+	// The count appears this many bars before the cue (a CDJ: 64) and names the beat in the last scCueBeatBars of them; further
+	// off it is whole bars. The range is this one number: the views show whatever count there is.
+	readonly property int scCueCountBars: 64
+	readonly property int scCueBeatBars: 8
 	property int scCueProbe: 0
 	function scProbeCueClocks() {
 		if (!root.scCueCountdown) return
@@ -2448,6 +2452,13 @@ SERVICES_MAIN = """
 			if (!cue.exists.state) continue
 			t.pos.push(cue.position.value)
 			t.label.push((cue.name.string || "").slice(0, 32)); t.color.push(String(cue.color.color || "#26a6ff"))
+		}
+		// The memory cues of the track's rekordbox export (MEMORY_CUES_MAIN) count as hot cues do: the count runs to the next
+		// cue ahead, whichever kind. Their list is read here only, so it costs a new table when it arrives and nothing per beat.
+		const memory = root.scMemoryCuesOf ? root.scMemoryCuesOf(d) : null
+		if (memory) for (let i = 0; i < memory.length; i++) {
+			t.pos.push(memory[i].timeMs * t.sr / 1000)
+			t.label.push(String(memory[i].name || "").slice(0, 32)); t.color.push(memory[i].color || "#ff3b30")
 		}
 		return t.pos.length ? t : null
 	}
@@ -2540,8 +2551,9 @@ SERVICES_MAIN = """
 		scCueInfoCache[d] = info
 		return info
 	}
-	// "bars.beat" for a whole number of beats, built once each.
+	// "bars.beat" for a whole number of beats and "bars" for a whole number of bars, built once each.
 	property var scCueTexts: []
+	property var scCueBarTexts: []
 	// #151: the beats left to the next hot cue, counted on Engine's beat grid: the lines between the playhead's beat (Engine's
 	// BeatNumber, its place in the bar) and the cue's nearest line, so the count steps exactly where Engine's beat does and a cue
 	// set off the grid counts on its line. Engine's QML has no beat index for a cue (Track/FirstDownbeatSamplePosition reads
@@ -2576,8 +2588,10 @@ SERVICES_MAIN = """
 		const n = Math.floor(totalBeats)
 		// No beat position (no grid): the count is a distance, and the next step is where it crosses a whole beat.
 		if (!(beat >= 0)) { t.hi = Math.min(t.hi, pos + (totalBeats - n) / t.perSample); t.lo = Math.max(t.lo, pos - (n + 1 - totalBeats) / t.perSample) }
-		if (!(totalBeats <= 2048)) return null
-		const text = scCueTexts[n] || (scCueTexts[n] = Math.floor(n / 4) + "." + (n % 4 + 1))
+		if (!(totalBeats <= (root.scCueCountBars > 0 ? root.scCueCountBars * 4 : 2048))) return null
+		const bars = Math.floor(n / 4)
+		const text = root.scCueBeatBars > 0 && bars >= root.scCueBeatBars ? scCueBarTexts[bars] || (scCueBarTexts[bars] = String(bars))
+			: scCueTexts[n] || (scCueTexts[n] = bars + "." + (n % 4 + 1))
 		const o = shown || {}
 		o.text = text; o.label = t.label[best]; o.color = t.color[best]; o.urgent = n < 16
 		return o

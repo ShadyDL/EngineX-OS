@@ -141,5 +141,135 @@ assert.equal(scMemoryCueCanJump(1), false);
         self.assertEqual(res.returncode, 0, f"memory cue functions failed:\n{res.stderr}\n{res.stdout}")
 
 
+def _services_functions(*names: str) -> str:
+    """Named functions of SERVICES_MAIN as plain JavaScript."""
+    funcs = []
+    for name in names:
+        m = re.search(r"(?m)^\tfunction " + name + r"\([^\n]*\) \{", bp.SERVICES_MAIN)
+        if not m:
+            raise AssertionError(f"missing function {name} in SERVICES_MAIN")
+        funcs.append(bp.SERVICES_MAIN[m.start() : bp.SERVICES_MAIN.index("\n\t}", m.end()) + 3])
+    return "\n".join(funcs)
+
+
+@unittest.skipUnless(shutil.which("node"), "node required for the countdown checks")
+class MemoryCueCountdownTest(unittest.TestCase):
+    """The BARS.BEATS countdown (#151) counts to the next memory cue as it does to the next hot cue."""
+
+    # Engine's deck 1 as a model: the tempo at the playhead, the beat position in the bar (below 0 without a grid), eight
+    # hot cue slots. The grid has a line every 60 / bpm s from `first`. count() is a table made now and the count on it.
+    PRELUDE = r"""
+const assert = require('node:assert/strict');
+const sr = 44100;
+const eng = {pos: 0, bpm: 120, first: 0, grid: true, hot: {}};
+const tr = {
+    '/Engine/Deck1/Track/SongLoaded': {state: true},
+    '/Engine/Deck1/Track/TrackPosition': {get unnormalized() { return eng.pos * sr; }},
+    '/Engine/Deck1/Track/SampleRate': {value: sr},
+    '/Engine/Deck1/OriginalBPM': {get unnormalized() { return eng.bpm; }},
+    '/Engine/Deck1/Track/CurrentBPM': {get unnormalized() { return eng.bpm; }},
+    '/Engine/Deck1/BeatNumber': {get unnormalized() { return eng.grid ? (((eng.bpm / 60 * (eng.pos - eng.first)) % 4) + 4) % 4 : -1; }},
+    '/Engine/Deck1/PlayState': {state: true},
+};
+for (let i = 1; i <= 8; i++) {
+    const k = '/Engine/Deck1/Track/QuickCue' + i;
+    tr[k + 'Exists'] = {get state() { return eng.hot[i] !== undefined; }};
+    tr[k + 'Position'] = {get value() { return (eng.hot[i] || 0) * sr; }};
+    tr[k + 'Name'] = {string: 'C' + i};
+    tr[k + 'Color'] = {color: '#26a6ff'};
+}
+const root = globalThis;
+globalThis.scTr = path => tr[path] || null;
+globalThis.scCueCountdown = true;
+globalThis.scCueProbe = 0;
+var scCuePropCache = {}, scCueTexts = [], scCueBarTexts = [], scMemoryCues = {}, scMemoryCueRequests = {};
+const scShadowEmptyArray = [];
+const scShadowVisible = d => false, scCueFeedLine = d => null;
+"""
+
+    CHECKS = r"""
+globalThis.scMemoryCuesOf = scMemoryCuesOf;
+const memory = cues => { scMemoryCues = cues ? {1: {path: '/media/STICK/a.mp3', cues: cues}} : {}; };
+const count = at => { eng.pos = at; return scCueCount(scCueTableOf(1)); };
+const text = at => { const i = count(at); return i ? i.text : null; };
+
+assert.deepEqual([scCueCountBars, scCueBeatBars], [64, 8]);
+// 120 BPM: a beat is 0.5 s, a bar 2 s. Memory cues at 32 s and 64 s, no hot cue.
+memory([{timeMs: 32000, name: 'Drop', color: '#00ff00'}, {timeMs: 64000}]);
+// Far off the count is whole bars; in the last eight it names the beat.
+assert.equal(text(0), '16');
+assert.deepEqual([count(0).label, count(0).color, count(0).urgent], ['Drop', '#00ff00', false]);
+assert.equal(text(0.6), '15'); // 62 beats and a part: 15 whole bars
+assert.equal(text(16), '8');
+assert.equal(text(16.1), '7.4');
+assert.equal(text(24), '4.1');
+assert.equal(count(24.1).urgent, true); // under four bars
+assert.equal(text(30), '1.1');
+assert.equal(text(31.6), '0.1'); // the last beat before the cue
+// Exactly on a cue: it is reached, the count runs to the one after it.
+assert.equal(text(32), '16');
+assert.deepEqual([count(32).label, count(32).color], ['', '#ff3b30']);
+// After the last cue, and on a track without cues: nothing.
+assert.equal(count(64.5), null);
+memory(null);
+assert.equal(scCueTableOf(1), null);
+
+// The count steps on Engine's grid lines: a cue set 0.4 beat past line 64 counts on that line.
+memory([{timeMs: 32200}]);
+assert.equal(text(28), '2.1');
+assert.equal(text(28.49), '1.4'); // just before the next line: 7 whole beats and a part
+assert.equal(text(28.51), '1.3'); // the line is crossed: the count steps there, not 0.4 beat later
+
+// The tempo is the grid's at the playhead (OriginalBPM): another tempo there is another count.
+memory([{timeMs: 32000}]);
+eng.bpm = 60;
+assert.equal(text(0), '8');
+assert.equal(text(4), '7.1');
+eng.bpm = 120;
+
+// A track without a grid has no beat position: the count is the distance in beats of the track's tempo, and without a tempo nothing.
+eng.grid = false;
+assert.equal(text(0), '16');
+assert.equal(text(20.3), '5.4');
+eng.bpm = 0;
+assert.equal(count(0), null);
+eng.bpm = 120; eng.grid = true;
+
+// The count appears 64 bars before the cue, not earlier.
+memory([{timeMs: 200000}]);
+assert.equal(count(71.9), null);
+assert.equal(text(72), '64');
+assert.equal(text(72.6), '63');
+// Without the constants (the #151 tests run these functions bare) the range and the text are as they were.
+scCueCountBars = 0; scCueBeatBars = 0;
+assert.equal(text(0), '100.1');
+scCueCountBars = 64; scCueBeatBars = 8;
+
+// Hot cues and memory cues together: the next one ahead, whichever kind.
+memory([{timeMs: 32000, name: 'Drop'}]);
+eng.hot[1] = 10;
+assert.deepEqual([count(0).text, count(0).label], ['5.1', 'C1']);
+assert.deepEqual([count(10.1).text, count(10.1).label], ['10', 'Drop']);
+eng.hot[1] = 40;
+assert.deepEqual([count(0).text, count(0).label], ['16', 'Drop']);
+assert.deepEqual([count(33).text, count(33).label], ['3.3', 'C1']);
+"""
+
+    def test_countdown_to_the_next_memory_cue_on_engines_grid(self):
+        # The range and where the beat joins are the pack's own two constants.
+        consts = "".join(
+            "var %s = %s;\n" % (name, re.search(r"(?m)^\treadonly property int " + name + r": (\d+)$", bp.SERVICES_MAIN).group(1))
+            for name in ("scCueCountBars", "scCueBeatBars"))
+        script = (self.PRELUDE + consts + _main_functions() + "\n"
+                  + _services_functions("scCueProps", "scCueTableOf", "scCuePlayhead", "scCueCount") + self.CHECKS)
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"memory cue countdown failed:\n{res.stderr}\n{res.stdout}")
+
+    def test_table_reads_the_memory_cues_through_the_root(self):
+        table = _services_functions("scCueTableOf")
+        # The #151 tests run this function without MEMORY_CUES_MAIN: the list is optional there.
+        self.assertIn("root.scMemoryCuesOf ? root.scMemoryCuesOf(d) : null", table)
+
+
 if __name__ == "__main__":
     unittest.main()
