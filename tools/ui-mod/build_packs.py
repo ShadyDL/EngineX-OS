@@ -6650,6 +6650,7 @@ SERVICES_MAIN = """
 			else if (key === "tracklistWaveform") scTracklistWaveform = on
 			else if (key === "omniSource") scOmniSource = on
 			else if (key === "cueCountdown") scCueCountdown = on
+			else if (key === "bandFeedback") scBandFeedback = on
 			else if (key === "driveProtect") scDriveProtect = on
 			else if (key === "uiScale") scUIScale = parseInt(val) || 100
 			else if (key === "sdHighSpeed") scSdHighSpeed = on
@@ -7202,6 +7203,7 @@ SERVICES_MAIN = """
 		}
 		if (typeof v === "string") scParseSettingsConf(v)
 		else if (v) {
+			scBandFeedback = !!v.bandFeedback
 			if (v.cueCountdown !== undefined) scCueCountdown = !!v.cueCountdown
 			else if (v.cue_countdown !== undefined) scCueCountdown = v.cue_countdown !== "0" && v.cue_countdown !== 0 && v.cue_countdown !== false
 			if (v.driveProtect !== undefined) scDriveProtect = !!v.driveProtect
@@ -7348,6 +7350,7 @@ SERVICES_MAIN = """
 	function scParseSettingsConf(text) {
 		let fxMode = "beats", fxMs = 500
 		scCueCountdown = true // default on: only an explicit cue_countdown=0 turns it off
+		scBandFeedback = false
 		root.scDriveProtect = true // default on: only an explicit drive_protect=0 turns it off
 		scBpmDecimals = 2
 		scTracklistWaveform = true
@@ -7382,6 +7385,7 @@ SERVICES_MAIN = """
 			else if (key === "analysis_engine" && (val === "beatgridx" || val === "engine")) root.scAnalyzer = val
 			else if (key === "rb_library_view") root.scRbLibraryView = (val === "folders" || val === "merged" || val === "device" || val === "onelibrary") ? val : "folders"
 			else if (key === "cue_countdown") root.scCueCountdown = val !== "0"
+			else if (key === "band_feedback") root.scBandFeedback = val === "1"
 			else if (key === "drive_protect") root.scDriveProtect = val !== "0" && val !== "false"
 			else if (key === "transition_hints") root.scTransitionHints = val !== "0"
 			else if (key === "hint_seconds") root.scHintSeconds = root.scHintSecondsOf(val)
@@ -10604,6 +10608,8 @@ ANALYZER_ENTRY = """
 LIBRARY_ENTRIES = switch_entry("OmniSource (Drives in Streaming)", "scOmniSource", "omniSource") + TRACKLIST_WAVEFORM_ENTRY + RB_LIBRARY_VIEW_ENTRY + ANALYZER_ENTRY
 
 CUE_COUNTDOWN_ENTRY = switch_entry("Cue Countdown", "scCueCountdown", "cueCountdown")
+# EQ on Waveform (BAND_FEEDBACK_MAIN): off unless the DJ turns it on.
+BAND_FEEDBACK_ENTRY = switch_entry("EQ on Waveform", "scBandFeedback", "bandFeedback")
 
 UI_SCALE_ENTRY = """
 		EntryBase.ListEntry {
@@ -10894,7 +10900,7 @@ VIEW_ENTRIES = """
 		@HEADLINE@ {
 			text: "ENGINEX VIEW PRESET"
 		},
-""" + CUE_COUNTDOWN_ENTRY + UI_SCALE_ENTRY + DUAL_COLUMN_ENTRY + BEAT_JUMP_ENTRIES + FOUR_DECK_ENTRIES + CONSOLE_LINE_ENTRIES + CONSOLE_DECKS_ENTRIES + SHARE_DECKS_ENTRIES
+""" + CUE_COUNTDOWN_ENTRY + BAND_FEEDBACK_ENTRY + UI_SCALE_ENTRY + DUAL_COLUMN_ENTRY + BEAT_JUMP_ENTRIES + FOUR_DECK_ENTRIES + CONSOLE_LINE_ENTRIES + CONSOLE_DECKS_ENTRIES + SHARE_DECKS_ENTRIES
 
 # #453: the Layout page's view buttons (View 1-5, Save View, Reset Current View).
 # Stock's LayoutViewTab is one RowLayout; the Layout page's column takes the width of its widest child, so a row wider than the
@@ -11566,6 +11572,72 @@ SMART_SYNC_MAIN = """
 # Memory cues as in rekordbox: the cues of a Pioneer export that have no pad. The import
 # keeps only the earliest one (Engine's main CUE); stream-sync reads the others from the
 # track's ANLZ files on the drive (GET /v1/enginex/memory-cues, pkg/webui/memorycues.go).
+# EQ on Waveform: the scrolling waveform shows what the channel EQ lets through. Engine's
+# waveform draws three stacked layers (low, mid, high) and its shader takes each layer's
+# opacity from the alpha of that band's colour, so the knob position goes into the alpha:
+# no hook, nothing on the audio thread. In the RGB style the shader forces alpha to 1 and
+# only the tint shifts. Off unless the DJ turns it on.
+BAND_FEEDBACK_MAIN = """
+	// EQ on Waveform. scBandGain(d, i) is how much of band i (0 high, 1 mid, 2 low, the order
+	// of ChannelStrip/Level0..2) channel d lets through: 1 from the centre of the knob up,
+	// falling to 0 at the bottom, in eighths so a turning knob redraws the waveform at most
+	// eight times on the way down. In stems mode the same knobs are Vocal, Melody+Bass and
+	// Drums, which are not frequency bands: the gain stays 1.
+	property bool scBandFeedback: false
+	property var scBandStat: ({raw: 0, steps: 0, min: 1, max: 0})
+	function scBandGain(d, i) {
+		const m = scTr("/Engine/Mixer/Channel" + d + "/ChannelStrip/Mode")
+		if (m && m.index === 1) return 1
+		const t = scTr("/Engine/Mixer/Channel" + d + "/ChannelStrip/Level" + i)
+		const v = t ? Number(t.value) : 0.5
+		if (!(v >= 0)) return 1
+		const st = scBandStat
+		st.raw++
+		if (v < st.min) st.min = v
+		if (v > st.max) st.max = v
+		return v >= 0.5 ? 1 : Math.round(v * 16) / 8
+	}
+	// One journal line per second while the picture changes: how often a knob reported
+	// (raw), how often a band's colour was written (steps) and the range the knob gave.
+	function scBandStep() {
+		scBandStat.steps++
+		if (!scBandLog.running) scBandLog.start()
+	}
+	function scBandLine(st) {
+		return "EngineX band feedback raw=" + st.raw + " steps=" + st.steps + " min=" + st.min.toFixed(3) + " max=" + st.max.toFixed(3)
+	}
+	Timer {
+		id: scBandLog
+		interval: 1000
+		onTriggered: {
+			const st = root.scBandStat // reset in place: assigning would re-run every gain binding
+			console.warn(root.scBandLine(st))
+			st.raw = 0; st.steps = 0; st.min = 1; st.max = 0
+		}
+	}
+"""
+
+
+def band_feedback_waveform():
+    """The six band colours of Views/Common/Waveform/Waveform.qml, each with its alpha times
+    the band's gain. A Binding per colour that is active only below full gain: with every
+    knob at the centre or above, the stock bindings are untouched. The base colours are the
+    ones the style patch in edits() writes."""
+    out = ['    readonly property bool scBandOn: typeof root !== "undefined" && root && !!root.scBandFeedback && !!root.scBandGain && visible && !isRemoteDeck\n']
+    for i, band in enumerate(("High", "Mid", "Low")):
+        bases = {"height": f'rgbMode ? "{RGB_COLORS[band]}" : ' + three_band(f"waveform{band}FadeColor", band, BAND_FADE),
+                 "color": three_band(f"waveform{band}Color", band)}
+        out.append(f"    readonly property real scBandGain{band}: scBandOn ? root.scBandGain(deckIndex, {i}) : 1\n"
+                   f"    onScBandGain{band}Changed: if (scBandOn) root.scBandStep()\n")
+        for kind, base in bases.items():
+            name = f"scBand{kind.capitalize()}{band}"
+            out.append(f"    readonly property color {name}: {base}\n"
+                       f'    Binding {{ target: waveformView; property: "{kind}{band}Color"; when: waveformView.scBandGain{band} < 1; '
+                       f"value: Qt.rgba(waveformView.{name}.r, waveformView.{name}.g, waveformView.{name}.b, waveformView.{name}.a * waveformView.scBandGain{band}); "
+                       "restoreMode: Binding.RestoreBinding }\n")
+    return "".join(out)
+
+
 MEMORY_CUES_MAIN = """
 	// Memory cues of each deck's track, fetched once per load and kept per deck:
 	// {path, cues: [{timeMs, endMs, loop, name, color}]}, the cues ordered by time on
@@ -14972,7 +15044,7 @@ def edits(dev: bool):
                      .replace("@TIDAL_LOGIN_PENDING@", "\tproperty bool scTidalLoginPending: false")
                      .replace("@SERVER_INPUT@", SERVER_INPUT))
     services = (services_main + FX_CONTROLLER + SETTINGS_COPY_MAIN).replace("@ICONS@", "Skins/UIKit/Icons") \
-        .replace("@ART_PLACEHOLDER@", ART_PLACEHOLDER_53) + SMART_SYNC_MAIN + MEMORY_CUES_MAIN
+        .replace("@ART_PLACEHOLDER@", ART_PLACEHOLDER_53) + SMART_SYNC_MAIN + MEMORY_CUES_MAIN + BAND_FEEDBACK_MAIN
     out = PatchDict({
         # #339: BluetoothDeckInfo leaves /Engine/Bluetooth/DeckNumber assigned after the
         # touchscreen X closes the playback view. Clear the assignment before forwarding
@@ -18259,6 +18331,9 @@ def edits(dev: bool):
             "        ? (scSampleRate > 0 ? scHead.loopStatus : 0)\n"
             "        : waveformView.deckData ? waveformView.deckData.loopRegions.currentLoopStatus : 0\n",
         ),
+        # EQ on Waveform (BAND_FEEDBACK_MAIN): the six band colours follow the channel EQ.
+        ("    readonly property var deckData: deckView && deckView.deckData\n",
+         "    readonly property var deckData: deckView && deckView.deckData\n\n" + band_feedback_waveform()),
         # Memory cues on the scrolling waveform: Engine's own marker item (the waveform places and
         # scrolls it), one per memory cue, in the cue's colour and with its name. The anchor is the
         # loop patch's output above.

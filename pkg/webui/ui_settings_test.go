@@ -2633,3 +2633,51 @@ func TestAppleMusicNativeFallbackStatus(t *testing.T) {
 		}
 	}
 }
+
+// "EQ on Waveform" is off until asked for, takes only a boolean, and survives a restart
+// as band_feedback=1 in settings.conf (an absent line stays off).
+func TestUISettingsBandFeedback(t *testing.T) {
+	dir := t.TempDir()
+	token := "secret-code"
+	cfg := Config{AccessToken: token, UIDir: dir, StateDir: t.TempDir()}
+	srv := httptest.NewServer(New(cfg, nil))
+	defer srv.Close()
+	call := func(method, query string) (int, uiSettings) {
+		t.Helper()
+		req, _ := http.NewRequest(method, srv.URL+"/api/ui"+query, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var v uiSettings
+		json.NewDecoder(resp.Body).Decode(&v)
+		return resp.StatusCode, v
+	}
+	if code, v := call("GET", ""); code != 200 || v.BandFeedback {
+		t.Fatalf("default: %d %v, want off", code, v.BandFeedback)
+	}
+	if code, _ := call("POST", "?bandFeedback=maybe"); code != 400 {
+		t.Fatalf("bandFeedback=maybe: %d, want 400", code)
+	}
+	if code, v := call("POST", "?bandFeedback=1"); code != 200 || !v.BandFeedback {
+		t.Fatalf("bandFeedback=1: %d %v", code, v.BandFeedback)
+	}
+	conf, err := os.ReadFile(filepath.Join(dir, "settings.conf"))
+	if err != nil || !strings.Contains(string(conf), "band_feedback=1\n") {
+		t.Fatalf("settings.conf: %q %v", conf, err)
+	}
+	again := httptest.NewServer(New(cfg, nil))
+	defer again.Close()
+	srv = again
+	if code, v := call("GET", ""); code != 200 || !v.BandFeedback {
+		t.Fatalf("after restart: %d %v, want on", code, v.BandFeedback)
+	}
+	if code, v := call("POST", "?bandFeedback=0"); code != 200 || v.BandFeedback {
+		t.Fatalf("bandFeedback=0: %d %v", code, v.BandFeedback)
+	}
+	if conf, _ := os.ReadFile(filepath.Join(dir, "settings.conf")); strings.Contains(string(conf), "band_feedback") {
+		t.Fatalf("off must leave no line: %q", conf)
+	}
+}
