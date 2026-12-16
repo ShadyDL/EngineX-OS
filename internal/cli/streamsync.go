@@ -140,6 +140,7 @@ func StreamSync(args []string) error {
 	// importing into an Engine library needs one.
 	var importer webui.Importer
 	var internalCache int64
+	webui.StartErrorLog(*state)
 	if library, err := analyzer.OpenLibrary(*dbPath); err != nil {
 		log.Printf("stream-sync: library import disabled: %v", err)
 		if *downloads == defaultDownloads {

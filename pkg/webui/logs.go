@@ -205,6 +205,10 @@ func journalUnitsText(src io.Reader, accessCode string, units []string, limit in
 }
 
 func (s *Server) downloadLogs(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("recent") != "" {
+		s.recentErrors(w, r) // the console's panel; no journalctl
+		return
+	}
 	if !s.logsMu.TryLock() {
 		fail(w, http.StatusTooManyRequests, errors.New("log download already in progress"))
 		return
@@ -213,6 +217,8 @@ func (s *Server) downloadLogs(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	header := []byte(formatAudioXrunsHeader(readAudioXruns()))
+	// The journal below is of this boot only; what the suite logged before it comes first.
+	header = append(header, previousErrorsText(s.cfg.AccessToken, 128<<10)...)
 	storageLimit := logStorageLimit
 	if rem := logDownloadLimit - len(header); storageLimit > rem {
 		storageLimit = rem

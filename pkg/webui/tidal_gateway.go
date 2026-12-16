@@ -3456,7 +3456,7 @@ func (g *tidalGateway) stream(w http.ResponseWriter, r *http.Request) {
 		}
 		p, err := g.s.jobs.StreamAppleMusic(r.Context(), ref.session, ref.track, ref.guest, ref.gen, write, flush)
 		if err != nil {
-			log.Printf("stream-sync: load track=%d provider=%s step=stream result=failed elapsed=%s canceled=%t error_type=%T", id, ref.track.Provider, time.Since(started).Round(time.Millisecond), r.Context().Err() != nil, err)
+			log.Printf("stream-sync: load track=%d provider=%s step=stream result=failed elapsed=%s canceled=%t error_type=%T cause=%q", id, ref.track.Provider, time.Since(started).Round(time.Millisecond), r.Context().Err() != nil, err, logCause(err))
 			if wrote {
 				return
 			}
@@ -3479,7 +3479,7 @@ func (g *tidalGateway) stream(w http.ResponseWriter, r *http.Request) {
 	}
 	p, err := g.s.jobs.FetchAt(r.Context(), ref.session, ref.track, ref.guest, ref.gen)
 	if err != nil {
-		log.Printf("stream-sync: load track=%d provider=%s step=stream result=failed elapsed=%s canceled=%t error_type=%T", id, ref.track.Provider, time.Since(started).Round(time.Millisecond), r.Context().Err() != nil, err)
+		log.Printf("stream-sync: load track=%d provider=%s step=stream result=failed elapsed=%s canceled=%t error_type=%T cause=%q", id, ref.track.Provider, time.Since(started).Round(time.Millisecond), r.Context().Err() != nil, err, logCause(err))
 		fail(w, fetchFailStatus(err), err)
 		return
 	}

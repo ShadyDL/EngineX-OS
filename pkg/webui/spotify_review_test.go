@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -158,6 +159,22 @@ func TestSpotifyReviewScopedSettingsAndSources(t *testing.T) {
 		_, _, err := j.acquire(context.Background(), "review", tr, false, nil)
 		if err == nil || !strings.Contains(err.Error(), "not logged in") {
 			t.Fatalf("logged out %s: %v", source, err)
+		}
+	}
+	// With "auto" the caller only gets the fixed hint; the log names every service that was
+	// tried and why it did not deliver.
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	j.spotifySource = func() string { return "auto" }
+	tr.ID = "loggedoutauto"
+	if _, _, err := j.acquire(context.Background(), "review", tr, false, nil); err == nil || err.Error() != spotifyPlaybackHint {
+		t.Fatalf("auto, nothing logged in: %v", err)
+	}
+	for _, source := range []string{"deezer", "netease", "beatport", "applemusic", "soundcloud"} {
+		want := "spotify track=loggedoutauto source=" + source + " step=match result=failed cause=\""
+		if !strings.Contains(logged.String(), want) {
+			t.Errorf("no cause logged for %s:\n%s", source, logged.String())
 		}
 	}
 }

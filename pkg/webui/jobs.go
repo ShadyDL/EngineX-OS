@@ -1156,6 +1156,9 @@ func (j *Jobs) acquireSpotify(ctx context.Context, session string, t providers.T
 			return dl, nil
 		}
 		failure = err
+		// With "auto" the caller only gets spotifyPlaybackHint: the log is the one place
+		// that says why each service did not deliver.
+		log.Printf("stream-sync: spotify track=%s source=%s step=match result=failed cause=%q", t.ID, service, logCause(err))
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
