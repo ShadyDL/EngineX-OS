@@ -10872,6 +10872,34 @@ root.scHasMixer=true;
 scClearLoadedFx(2); assert(!fx.state);
 fx.state=true; scClearLoadedFx(2); assert(!fx.state);
 root.scTr=()=>null; scClearLoadedFx(2);
+
+// #481: global-button boards (JP11/JP11S/JP20/JP21) must clear every channel in the shared
+// FX group (including channelNames[0] used by DJFxActivate LED) iff the loaded deck is assigned.
+const boards = {
+    JP11: ['Channel1', 'Channel2'],
+    JP11S: ['Channel1', 'Channel2'],
+    JP20: ['Channel1', 'Channel2', 'Main'],
+    JP21: ['Channel1', 'Channel2', 'Channel3', 'Channel4', 'Main'],
+};
+for (const [board, targets] of Object.entries(boards)) {
+    root.scBoard = board;
+    const props = {};
+    for (const t of targets) {
+        props['/Engine/Mixer/' + t + '/DJFx/Active'] = {state: true};
+        props['/Engine/Mixer/' + t + '/DJFx/Assigned'] = {state: false};
+    }
+    root.scTr = path => props[path] || null;
+    // Unassigned deck (e.g. Main or another channel is assigned): keep all Active states untouched.
+    props['/Engine/Mixer/' + targets[targets.length - 1] + '/DJFx/Assigned'].state = true;
+    scClearLoadedFx(1);
+    for (const t of targets) assert.equal(props['/Engine/Mixer/' + t + '/DJFx/Active'].state, true, board + ' unassigned ' + t);
+
+    // Assigned deck: clear Active on every target in the global group so the LED turns off in sync.
+    props['/Engine/Mixer/' + targets[targets.length - 1] + '/DJFx/Assigned'].state = false;
+    props['/Engine/Mixer/Channel1/DJFx/Assigned'].state = true;
+    scClearLoadedFx(1);
+    for (const t of targets) assert.equal(props['/Engine/Mixer/' + t + '/DJFx/Active'].state, false, board + ' assigned ' + t);
+}
 """], check=True)
 
 

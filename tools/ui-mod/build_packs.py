@@ -4932,6 +4932,24 @@ SERVICES_MAIN = """
 	function scClearLoadedFx(deck) {
 		if (!root.scFxOffOnLoad || !root.scUiLoaded || !root.scHasMixer) return
 		// #468: never touch a shared send unit, assignment or Main FX.
+		// #481: boards with one global FX ON button/LED (JP11/JP11S/JP20/JP21) toggle all
+		// channels together and read channelNames[0] for the LED, so only clear when this
+		// channel is assigned and clear every channel in that global group together.
+		const globalTargets = ({
+			"JP11": ["Channel1", "Channel2"],
+			"JP11S": ["Channel1", "Channel2"],
+			"JP20": ["Channel1", "Channel2", "Main"],
+			"JP21": ["Channel1", "Channel2", "Channel3", "Channel4", "Main"]
+		})[root.scBoard]
+		if (globalTargets) {
+			const assigned = root.scTr("/Engine/Mixer/Channel" + deck + "/DJFx/Assigned")
+			if (!assigned || !assigned.state) return
+			for (let i = 0; i < globalTargets.length; i++) {
+				const active = root.scTr("/Engine/Mixer/" + globalTargets[i] + "/DJFx/Active")
+				if (active && active.state) active.state = false
+			}
+			return
+		}
 		const active = root.scTr("/Engine/Mixer/Channel" + deck + "/DJFx/Active")
 		if (active && active.state) active.state = false
 	}
