@@ -34,12 +34,12 @@ Onze kopie in `~/Development/Ik/dj-stick/firmware/engine/` heeft SHA-256
 | `enginex-suite` (alle Go-helpers in één binary, met het memory cue-endpoint) | `go build ./cmd/enginex-suite` voor linux/arm v7 | licht, op de laptop (gemeten) |
 | `libengine-ui-hook.so` (de hook in C die in Engine geladen wordt) | staat al gebouwd in de repo: `rootfs-overlay/etc/enginex/libengine-ui-hook.so` | licht zolang we de C niet wijzigen; anders zwaar (armhf GCC 14.2 uit de buildhost-container) |
 | `libedisksd-hook.so` (de mount-hook: rekordbox-sticks omzetten) | staat al gebouwd in de repo: `rootfs-overlay/etc/enginex/libedisksd-hook.so` | idem |
-| UI pack (`packs.tar.gz`, met de memory cue-markers en de countdown) | `tools/ui-mod/build_packs.py --qrc <stock-QML>` | het bouwen zelf is licht (Python); de stock-QML eruit halen is zwaar, zie hieronder |
-| stock-QML (`qrc`) | `tools/ui-mod/extract_qrc.py` uit een officiële image | zwaar: vraagt `debugfs`, `qemu-arm` en een armhf-compiler, dus de container |
+| UI pack (`packs.tar.gz`, met de memory cue-markers en de countdown) | `tools/ui-mod/build_packs.py --qrc <stock-QML>` | licht (Python, seconden; gemeten) |
+| stock-QML (`qrc`) | `tools/ui-mod/extract_qrc.py --tree` uit de officiële image | middel: een container van 899 MB met `debugfs`, `qemu-arm` en een armhf-compiler; een minuut werk (gemeten) |
 | opstartscherm (`splash.png`) | `tools/splash/splash_tool.py` uit de stock-splash | niet nodig: zonder `--splash` neemt `build_packs.py` de vaste `docs/assets/boot-splash-enginex.png` (gelezen, regel 21087) |
 | `fsck.hfsplus`, `lklfuse`, `apfs-fuse` (HFS+- en APFS-sticks) | gebouwd uit bronnen in de container | zwaar, en **optioneel** voor het bundel (`build()` slaat ze over als ze ontbreken; alleen `build-release.sh` eist `--require-lklfuse`) |
 | `enginex-aacenc`, `enginex-avdec` (SHOUTcast-stream, extra decoders) | `tools/aacenc/build.sh`, `tools/avdec/build.sh`, armhf C | zwaar (container), optioneel |
-| het bundel zelf | `tools/az01-packer/build-data-bundle.py` | licht (Python, een paar seconden volgens de opzet; niet gedraaid) |
+| het bundel zelf | `tools/az01-packer/build-data-bundle.py` | licht (Python, seconden; gemeten) |
 | de installer voor de Mac | `go build ./cmd/enginex-installer` | licht (gemeten) |
 
 Onze sticks zijn exFAT/FAT met een Pioneer- en een Engine-export. De drie
@@ -65,74 +65,165 @@ eerste keer.
 weglaten beter: dan zie je op de speler welke commit er draait. (Gelezen:
 `pkg/webui/ui_settings.go`, `currentBuildTag()`.)
 
-### 2. De stock-QML uit de officiële image halen (zwaar, niet gedaan)
+### 2. De stock-QML uit de officiële image halen (gemeten, 16-12-2026)
 
-```sh
-sh tools/buildhost/run.sh 'arm-linux-gnueabihf-gcc -O2 -shared -fPIC \
-    -o /work/qrc_dump.so tools/ui-mod/qrc_dump.c -ldl && \
-  python3 -I tools/ui-mod/extract_qrc.py --image /work/fw/SCLIVE4-5.4.0-Update.img \
-    --preload /work/qrc_dump.so --out /work/qrc'
+Niet de hele buildhost-container, maar een uittreksel ervan: dezelfde
+`debian:trixie` met alleen `gcc-arm-linux-gnueabihf`, `libc6:armhf`,
+`libc6-dev:armhf`, `e2fsprogs`, `util-linux`, `qemu-user`, `zstd` en `python3`.
+Die image is 899 MB in plaats van enkele GB.
+
+```dockerfile
+FROM --platform=linux/arm64 debian:trixie
+ENV DEBIAN_FRONTEND=noninteractive
+RUN dpkg --add-architecture armhf \
+    && apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates xz-utils zstd file python3 \
+        gcc-arm-linux-gnueabihf libc6:armhf libc6-dev:armhf \
+        e2fsprogs util-linux qemu-user \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
 ```
 
-`extract_qrc.py` start het echte Engine-programma uit de image onder
-`qemu-arm` met een preload die elke `qRegisterResourceData` afvangt. Daarvoor
-is de container van `tools/buildhost/` nodig (Debian trixie arm64, armhf GCC,
-`debugfs`, `qemu-user`). `run.sh` bouwt die image bij de eerste aanroep en
-start hem `--privileged`. De officiële image moet eerst in het volume `/work`
-gezet worden; `fetch-lab.sh` haalt hem anders van de CDN van inMusic, samen
-met ongeveer 14 GB aan andere images die wij niet nodig hebben. Gebruik dus
-niet `fetch-lab.sh` maar kopieer onze ene image.
-
-Onbekend, pas te meten bij het draaien:
-- hoe groot de container-image wordt (de Dockerfile installeert twee
-  kruiscompilers, cmake, meson, Node, NumPy en SciPy; reken op enkele GB);
-- of de QML uit de SCLIVE4-image dezelfde boom geeft als die uit de
-  SC5000-image. De maker haalt de QML altijd uit `SC5000-<basis>-Update.img`
-  en gebruikt die voor alle modellen (`build-release.sh`, `fetch-lab.sh` regel
-  118). Die image hebben wij niet. Wijkt de boom af, dan meldt `build_packs.py`
-  dat een anker niet precies één keer voorkomt, en dan halen we de SC5000-image
-  op bij de CDN (`public.inmusiccdn.com`, de URL staat in `fetch-lab.sh`).
-
-Dit is een eenmalige stap: de uitgepakte `qrc` verandert pas bij een nieuwe
-Engine-versie. Bewaar hem buiten de worktree.
-
-### 3. De UI pack bouwen (licht zodra stap 2 er is, niet gedaan)
+`extract_qrc.py --image` werkt niet op de SCLIVE4-image: het roept
+`az01_packer.py unpack` aan en die weigert een image van de tweede generatie
+("AZ0x is a signed container"). De weg eromheen staat al in de repo, in
+`rootfs_of()` van `tools/buildhost/fetch-lab.sh`: de kop lezen met
+`az0x_packer.parse_header`, het record `rootfs` eruit knippen en uitpakken, en
+dan `extract_qrc.py --tree` gebruiken. Het script dat hier draaide:
 
 ```sh
-python3 tools/ui-mod/build_packs.py --qrc <qrc> --out <uit>/packs
+# in de container; /src = de worktree (alleen-lezen), /fw = de map met de image (alleen-lezen), /work = out/fork
+set -eu
+arm-linux-gnueabihf-gcc -O2 -shared -fPIC -o /tmp/qrc_dump.so tools/ui-mod/qrc_dump.c -ldl
+python3 -I - /src /fw/SCLIVE4-5.4.0-Update.img /tmp/rootfs.ext2 <<'PY'
+import gzip, importlib.util, lzma, sys
+from pathlib import Path
+repo, image, out = map(Path, sys.argv[1:])
+b = image.read_bytes()
+spec = importlib.util.spec_from_file_location('az0x', repo/'tools/az01-packer/az0x_packer.py')
+az0x = importlib.util.module_from_spec(spec); spec.loader.exec_module(az0x)
+r = next(r for r in az0x.parse_header(b)['records'] if r['name'] == 'rootfs')
+payload = b[r['offset']:r['offset'] + r['size']]
+out.write_bytes((lzma.decompress if payload.startswith(b'\xfd7zXZ\0') else gzip.decompress)(payload))
+PY
+mkdir /tmp/tree
+debugfs -R 'rdump / /tmp/tree' /tmp/rootfs.ext2 >/dev/null 2>&1
+rm /tmp/rootfs.ext2
+chmod -R a+rX /tmp/tree
+python3 -I tools/ui-mod/extract_qrc.py --tree /tmp/tree --preload /tmp/qrc_dump.so --out /work/qrc
 ```
 
-Dit is de stap waar alle aannames over de stock-QML uit de memory cue-patch
-voor het eerst getoetst worden: elk anker moet precies één keer voorkomen,
-anders stopt de build met het bestand en het anker erbij. `build-release.sh`
-geeft ook `--release --splash <png>` mee. Beide kunnen weg: zonder `--splash`
-neemt de pack het vaste plaatje uit `docs/assets/`, en zonder `--release` staat
-de build-tag in de UI.
+gestart met:
 
-### 4. Het bundel maken (licht, niet gedaan)
+```sh
+docker run --rm --tmpfs /tmp:exec,size=5g -e TMPDIR=/tmp \
+  -v "$PWD":/src:ro -v "$PWD/out/fork":/work \
+  -v ~/Development/Ik/dj-stick/firmware/engine:/fw:ro \
+  -w /src enginex-fork-qrc sh /work/extract.sh
+```
+
+Niet privileged: `debugfs rdump` leest het bestandssysteem zonder het te
+mounten. `/tmp` is een tmpfs omdat een 32-bit programma onder `qemu-arm` op
+overlayfs vastloopt op directory-offsets (README van de buildhost).
+
+Uitkomst: het record `rootfs` is 447,7 MB, uitgepakt een ext2 van 805,7 MB en
+een boom van 1,2 GB (in het geheugen van de container, niet op schijf). Engine
+is `ELF 32-bit ARM`. Eruit kwamen 2687 bestanden, waarvan 1621 QML, samen 20 MB
+in `out/fork/qrc`. Duur: ongeveer een minuut.
+
+**Afwijking van de maker:** hij haalt de QML uit `SC5000-5.4.0-Update.img`
+(eerste generatie) en gebruikt die voor alle zestien modellen. Wij haalden hem
+uit de SCLIVE4-image. Stap 3 laat zien dat dat voor de pack geen verschil
+maakt: alle ankers passen. Of de twee bomen byte voor byte gelijk zijn is niet
+gemeten, want de SC5000-image hebben we niet.
+
+### 3. De UI pack bouwen (gemeten, 16-12-2026)
+
+```sh
+python3 tools/ui-mod/build_packs.py --qrc out/fork/qrc --out out/fork/packs
+```
+
+Geslaagd zonder één melding: elk anker van elke patch, ook die van de memory
+cue-markers en de countdown, komt precies één keer voor in de echte stock-QML
+van de SC Live 4. Uit kwamen vier talen (`en` 511 bestanden, de andere drie
+518) en `out/fork/packs.tar.gz` van 3,05 MB. Duur: enkele seconden.
+
+`build-release.sh` geeft ook `--release --splash <png>` mee. Beide zijn
+weggelaten: zonder `--splash` neemt de pack het vaste plaatje uit
+`docs/assets/`, en zonder `--release` staat de build-tag in de UI.
+
+Nagelezen in de gebouwde pack:
+- De markers staan in
+  `Skins/Embedded/Views/Common/WaveformOverview/WaveformOverview.qml`, vóór de
+  looprechthoek. Alles waar het blok naar verwijst bestaat in dat bestand:
+  `trackLength` (regel 25), `scSampleRate` (regel 29, uit een bestaande
+  EngineX-patch) en `availableHeight` (regel 62). De x-formule is dezelfde als
+  die van de stock hot cue-marker. Accolades in balans.
+- De decks gebruiken `WaveformOverviewWithNeedleLock`, en dat is een
+  `WaveformOverview { … }` met een eigen aanraakvlak voor Needle Lock. Dat
+  vlak heeft geen `z` en de markers hebben `z: 3`, dus een tik op een marker
+  komt bij de marker aan.
+- De 23 verwijzingen naar `scMemoryCue…` en de twee constanten staan in
+  `Skins/Embedded/EmbeddedMain.qml`.
+- De countdown-capsule zit in zes bestanden onder
+  `Skins/EngineOS/UI/CompositeControls/`: `SplitMain`, `SplitMini`,
+  `GroupedMain` en `GroupedMini` van `DeckTrackData`, en
+  `DeckPerformanceDataContent` en `PortraitDeckPerformanceDataContent`.
+
+**Welke variant JP21 krijgt** staat niet in de pack. De QML noemt nergens een
+model: `DeckTrackData.qml` en `DeckPerformanceData.qml` kiezen tijdens het
+draaien tussen grouped, split en portrait, op de weergave-instelling en de
+stand van het scherm. De capsule zit in elke liggende variant, dus welke de SC
+Live 4 ook kiest, hij is er. Alleen in `PortraitDeckTrackDataContent` zit hij
+niet, en de SC Live 4 heeft een liggend scherm. Waar hij op het scherm precies
+staat, blijkt op de speler.
+
+### 4. Het bundel maken (gemeten, 16-12-2026)
 
 ```sh
 python3 tools/az01-packer/build-data-bundle.py 5.4.0.3 --prefix SCLIVE4 \
-  --suite <uit>/enginex-suite \
+  --suite out/fork/enginex-suite \
   --hook rootfs-overlay/etc/enginex/libengine-ui-hook.so \
   --edisksd-hook rootfs-overlay/etc/enginex/libedisksd-hook.so \
-  --ui-packs <uit>/packs.tar.gz --out <nieuwe map>
+  --ui-packs out/fork/packs.tar.gz --out out/fork/bundle
 ```
 
-De versie moet uit 3 tot 5 getallen met punten bestaan. Houd `5.4.0.3` aan
-zolang we op die basis zitten, zie "Updates" hieronder voor waarom niet hoger
-of lager. Uit komt de `.tar.gz`, de `…-Update.img`, een `SHA256SUMS.txt`
-zonder handtekening en drie host-scripts.
+De suite is voor het bundel gebouwd met de vlaggen van stap 1 plus
+`-X '…/pkg/webui.BuildTag=fork <commit>'`, zodat de speler laat zien welke
+commit er draait.
 
-Onbekend: of `build-data-bundle.py` de versie in de naam van de hook of de
-suite controleert tegen iets wat wij niet hebben. De functie `build()` leest
-ELF-koppen (armhf tegen arm64) en weigert een verkeerde architectuur.
+Uitkomst, 27 bestanden in het bundel:
+
+| bestand | bytes | SHA-256 |
+| --- | --- | --- |
+| `SCLIVE4-5.4.0.3-EngineX-OS-Denon-SC-LIVE-4-JP21-Update.img` | 15.909.439 | `08414c3495574564022e23817f33887fdf9b97096b0d159d70c9b15cd835b2ac` |
+| `SCLIVE4-5.4.0.3-EngineX-OS-Data-Bundle.tar.gz` | 15.909.311 | `54416de081d5137d929840387a011f727ed8e424b1059d3bb9c0fa7d763c0daf` |
+
+Deze hashes horen bij de build van commit `ccda8266`; een nieuwe build geeft
+andere. De `.img` is de `.tar.gz` met de kop van 128 bytes ervoor: de kop noemt
+`54416de0…` en dat is de SHA-256 van de rest van het bestand (nagerekend).
+
+In het bundel zitten de suite met de route `v1/enginex/memory-cues`, de twee
+hooks, en `ui-packs.tar` met de markers in `WaveformOverview.qml` (nagekeken
+door ze uit het bundel te lezen). Er zitten geen `fsck.hfsplus`, `lklfuse`,
+`apfs-fuse`, `enginex-aacenc` en `enginex-avdec` in. Dat betekent: geen HFS+-
+en APFS-sticks, geen SHOUTcast-stream en geen extra decoders. Het officiële
+bundel van de maker heeft die wel.
+
+**De installer accepteert het als eigen build.** Gemeten zonder speler en
+zonder netwerk: een wegwerptest riep `obtainBundle()` uit
+`cmd/enginex-installer/main.go` aan op beide bestanden (via `go test -overlay`,
+dus zonder iets aan de repo toe te voegen). Die functie doet wat de installer
+doet vóór hij een speler aanraakt: de naam tegen het model leggen,
+`verifyLocal()`, en het bundel openen en het model eruit lezen. Uitkomst:
+geaccepteerd als SCLIVE4, met de waarschuwing "no signed SHA256SUMS.txt next to
+… so it cannot be verified; using it as you chose", en geweigerd voor SCLIVE2.
 
 ### 5. De installer bouwen (licht, gemeten)
 
 ```sh
-CGO_ENABLED=0 go build -trimpath -ldflags "-X main.installerVersion=fork" \
-  -o <uit>/enginex-installer ./cmd/enginex-installer
+CGO_ENABLED=0 go build -trimpath -ldflags "-X main.installerVersion=5.4.0.3" \
+  -o out/fork/installer/enginex-installer ./cmd/enginex-installer
 ```
 
 Gebouwd op 16-12-2026 voor macOS arm64: 12,8 MB. Alleen gecompileerd, niet
@@ -145,23 +236,44 @@ welke daarvan de SC Live 4-route echt aanroept is onbekend).
 
 ### 6. Installeren (niet gedaan, hoort bij de eigenaar)
 
-Eerste keer, op een speler met officiële Engine OS 5.4.0:
+1. Zet de speler op officiële Engine OS 5.4.0 als hij dat nog niet is.
+2. Haal USB-sticks en SD-kaarten uit de speler.
+3. Zet wat je van de interne opslag wilt houden eerst veilig, terwijl de
+   speler gewoon aanstaat. De installer zegt het zelf voor hij schrijft: "This
+   flashes a brand-new … partition: ALL music, library and settings on the
+   deck's internal storage are erased (USB drives and SD cards are not). The
+   bootloader cannot read a backup; this tool cannot back up first."
+   (`main.go` regel 1361.) Dat geldt voor de eerste installatie over USB. Wat
+   er op een SC Live 4 precies onder valt (wifi, ingelogde diensten,
+   voorkeuren) is niet gemeten; reken op alles wat je ooit op de speler zelf
+   instelde.
+4. Sluit de speler met USB aan op de Mac en start in een terminal:
 
-```sh
-./enginex-installer --bundle <map>/SCLIVE4-5.4.0.3-EngineX-OS-…-Update.img
-```
+   ```sh
+   cd out/fork/installer
+   ./enginex-installer --bundle ../bundle/SCLIVE4-5.4.0.3-EngineX-OS-Denon-SC-LIVE-4-JP21-Update.img
+   ```
 
-De installer kent drie wegen (gelezen: kop van `cmd/enginex-installer/main.go`):
-SSH over het netwerk als dat openstaat, anders fastboot over USB (de speler in
-Firmware Update Mode, USB-id `15e4:d012` voor JP21), en een derde voor de
-64-bit modellen. Volgens de README **wist de eerste USB-ontgrendeling de
-interne opslag** van de speler. Wat dat op een SC Live 4 precies raakt
-(instellingen, wifi, ingelogde diensten) is onbekend en moet de eigenaar
-weten voor hij begint.
+   Vindt de installer de speler op het netwerk maar zonder SSH, dan vraagt hij
+   om op de speler Settings, About / Update, Firmware Update Mode (Reboot) te
+   kiezen en wacht hij op fastboot (USB-id `15e4:d012` voor JP21).
+5. Bevestig de vraag over het wissen. Zonder `--yes` schrijft hij niets voor je
+   ja zegt.
+6. Na de herstart: kijk in Settings, About of er EngineX OS staat en of de
+   build-tag `fork ccda8266` is.
+7. Latere builds gaan zonder computer en zonder wissen: het nieuwe
+   `…-Update.img` in de root van een FAT32/exFAT-stick, en op de speler
+   Settings, About / Update, Update. De hook schrijft dan alleen
+   `/data/enginex`.
 
-Daarna kan een nieuwe build vanaf een USB-stick: het `…-Update.img` in de root
-van een FAT32/exFAT-stick, en op de speler Instellingen, About / Update,
-Update. (Gelezen: README sectie 3.)
+Terug naar stock: `./enginex-installer --uninstall` haalt het bundel over SSH
+van de speler (gelezen in de vlaggen; niet gedraaid).
+
+De installer kent drie wegen (kop van `cmd/enginex-installer/main.go`): SSH
+over het netwerk als dat openstaat, anders fastboot over USB, en een derde
+voor de 64-bit modellen. Welke hij op een stock SC Live 4 kiest blijkt bij het
+draaien; de README zegt dat een stock speler van de tweede generatie één keer
+over USB ontgrendeld moet worden.
 
 ## Ondertekenen zonder de sleutel van de maker
 
@@ -221,13 +333,11 @@ hogere versie dan wat er draait.
   kale `golang:1.27-alpine`-container met de modulecache van de laptop erin
   gekoppeld; dat is licht. Het commando staat in het verslag van 16-12-2026 en
   hieronder.
-- **De buildhost-container** (`tools/buildhost/`) is nodig voor: de stock-QML
-  uitpakken, de hooks opnieuw bouwen na een wijziging in C, en de vijf
-  optionele hulpjes. Hij draait `--privileged` en gebruikt het volume
-  `enginex-buildhost-work`. Op Apple Silicon loopt armhf-code via `qemu-arm`;
-  de README van de buildhost noemt vier dingen die daardoor anders gaan
-  (directory-offsets, mount-id's, statische testbinaries, fscrypt). Geen ervan
-  raakt het uitpakken van de QML voor zover uit de tekst blijkt.
+- **De buildhost-container** (`tools/buildhost/`) is nodig voor: de hooks
+  opnieuw bouwen na een wijziging in C, de vijf optionele hulpjes, en de
+  sandboxtest die een eerste opstart naspeelt. Hij draait `--privileged` en
+  gebruikt het volume `enginex-buildhost-work`. Voor het uitpakken van de QML
+  volstaat het uittreksel uit stap 2.
 - **De volledige `build-release.sh`** bouwt alle zestien modellen en eist alle
   officiële images van één basisversie, te beginnen met de SC5000. Die route
   is voor ons niet nodig en niet haalbaar met alleen de SCLIVE4-image.
@@ -256,13 +366,15 @@ python3 tools/ui-mod/test_memory_cues.py
 
 ## Nog onbekend, in volgorde van belang
 
-1. Of de QML uit de SCLIVE4-image genoeg is voor `build_packs.py`, of dat de
-   SC5000-image nodig is.
-2. Of elk anker van de memory cue-patch precies één keer voorkomt in de echte
-   stock-QML. Blijkt bij stap 3.
-3. Wat de eerste installatie op de SC Live 4 wist.
-4. Hoe groot de buildhost-container wordt en hoe lang stap 2 duurt.
-5. Of de vooraf gebouwde hooks in de repo bij commit `0a60b5eb` horen. De
+1. Of de speler het bundel bij het opstarten activeert en Engine met de pack
+   start. De maker test dat in een sandbox met `test_sclive4_bootstrap.sh`
+   (vraagt de privileged buildhost-container); hier niet gedraaid.
+2. Wat de eerste installatie op de SC Live 4 precies wist.
+3. Waar de countdown-capsule en de markers op het scherm van de SC Live 4
+   staan en of ze leesbaar zijn.
+4. Of de vooraf gebouwde hooks in de repo bij commit `0a60b5eb` horen. De
    buildhost-README zegt dat de container ze byte voor byte namaakt en dat
    `tests/test_rootfs_overlay.sh` dat controleert; die test is hier niet
    gedraaid.
+5. Of de QML uit de SC5000-image byte voor byte gelijk is aan die uit de
+   SCLIVE4-image. Voor de pack maakt het niet uit: alle ankers passen.
