@@ -46,6 +46,7 @@ a{color:var(--accent)}label.chk{display:flex;align-items:center;gap:10px;cursor:
 @media(max-width:560px){header{padding:12px 14px 10px}.nav{padding:0 6px}.wrap{padding:0 12px 88px}.sec{padding-top:22px}.card{padding:14px}details.card>summary{padding:14px}details.card>.in{padding:0 14px 14px}.spacer{display:none}.langs{width:100%}.langs button{flex:1;padding:6px 4px}.setting{flex-wrap:wrap}.setting .txt{flex:1 1 60%}.setting .seg,.setting select,.setting>input:not([type=checkbox]){width:100%}.seg button{flex:1}.bar>input{min-width:55%}.bar>select{flex:1 1 100%}.row{flex-wrap:wrap}.row span{flex:1 1 200px}}
 @media(pointer:coarse){.langs button,.seg button{min-height:40px}}
 @media(prefers-reduced-motion:no-preference){html{scroll-behavior:smooth}}@media(prefers-reduced-motion:reduce){*,::after{transition:none!important}}
+#errorList{max-height:60vh;overflow:auto}.errline{font:12px/1.45 ui-monospace,Menlo,monospace;padding:5px 0;border-top:1px solid #8883;overflow-wrap:anywhere}.errline.error{color:#e5484d}
 </style>
 <header>
  <h1 class="brand"><svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"><circle cx="13" cy="13" r="11.5" fill="none" stroke="#2ee6d6" stroke-width="2"/><path d="M6 13h2l2-5 3 10 2-7 2 4h3" fill="none" stroke="#34d399" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>EngineX OS</h1>
@@ -198,6 +199,7 @@ a{color:var(--accent)}label.chk{display:flex;align-items:center;gap:10px;cursor:
   <h3><span data-i18n="deck"></span></h3>
   <div class="setting"><div class="txt"><b data-i18n="quality"></b><span class="sub" data-i18n="qualitySub"></span></div><div class="seg" data-seg="quality"><button data-v="flac">FLAC</button><button data-v="320k">320 kbps</button></div></div>
   <div class="setting"><div class="txt"><b data-i18n="stemsTarget"></b><span class="sub" data-i18n="stemsTargetHint"></span></div><select id="stemsTarget" data-i18n-aria="stemsTarget"><option value="official" data-i18n="stemsTargetOfficial"></option><option value="auto" data-i18n="stemsTargetAuto"></option><option value="lan" data-i18n="stemsTargetLan"></option><option value="server" data-i18n="stemsTargetServer"></option><option value="local" data-i18n="stemsTargetLocal"></option></select></div>
+  <div class="setting" id="instantStemsRow"><div class="txt"><b data-i18n="tInstantStems"></b><span class="sub" data-i18n="sInstantStems"></span><span class="sub" id="instantStemsHint" data-i18n="sInstantStemsNeedExt" hidden></span></div><label class="sw"><input type="checkbox" id="instantStems"><span></span></label></div>
   <div class="setting"><div class="txt"><b data-i18n="deckLang"></b><span class="sub" data-i18n="deckLangSub"></span></div><div class="seg" data-seg="lang"><button data-v="en">English</button><button data-v="zh-Hans">简体中文</button><button data-v="zh-Hant">繁體中文</button><button data-v="es">Español</button></div></div>
   <div class="setting"><div class="txt"><b data-i18n="tEcho"></b><span class="sub" data-i18n="sEcho"></span></div><label class="sw"><input type="checkbox" data-toggle="upfaderEcho"><span></span></label></div>
   <div class="setting"><div class="txt"><b data-i18n="tLimiter"></b><span class="sub" data-i18n="sLimiter"></span></div><label class="sw"><input type="checkbox" data-toggle="masterLimiter"><span></span></label></div>
@@ -265,6 +267,7 @@ a{color:var(--accent)}label.chk{display:flex;align-items:center;gap:10px;cursor:
 </div>
 <div class="col">
 <details class="card" id="relayCard"><summary><span data-i18n="relayTitle"></span></summary><div class="in"><small id="relayState"></small><div class="bar"><input id="relayUrl" data-i18n-ph="relayUrl" autocomplete="off"></div><div class="bar"><input id="relayPassword" type="password" data-i18n-ph="newPassword" autocomplete="off"></div><button class="btn" onclick="action(saveRelay)" data-i18n="save"></button></div></details>
+<details class="card" id="errorCard"><summary><span data-i18n="errTitle"></span></summary><div class="in"><small data-i18n="errHint"></small><small id="errorNone" data-i18n="errNone"></small><div id="errorList"></div></div></details>
 <details class="card"><summary><span data-i18n="sshTitle"></span></summary><div class="in"><small data-i18n="sshHint"></small><small id="sshState"></small><div class="setting"><div class="txt"><b data-i18n="sshEnabled"></b></div><label class="sw"><input type="checkbox" id="sshEnabled"><span></span></label></div><div class="bar"><input id="sshPort" type="number" min="1" max="65535" value="22" data-i18n-ph="sshPort" autocomplete="off"><input id="sshPass" type="password" data-i18n-ph="sshPass" autocomplete="new-password"></div><div class="bar"><input id="sshKey" data-i18n-ph="sshKey" autocomplete="off" spellcheck="false"></div><div class="bar"><button class="btn primary" id="sshSave" data-i18n="save"></button></div></div></details>
 </div>
 </div>
@@ -308,6 +311,9 @@ stemsTargetAuto:['Auto','自动','自動','Automático'],
 stemsTargetLan:['LAN Computer','局域网电脑','區域網路電腦','Ordenador LAN'],
 stemsTargetServer:['Server','服务器','伺服器','Servidor'],
 stemsTargetLocal:['On Deck','本机分轨','本機分軌','En reproductor'],
+tInstantStems:['Instant Stems','即时 Stems','即時 Stems','Stems instantáneos'],
+sInstantStems:['Stems start by themselves when a track is loaded, computed by the LAN computer or server. Nothing is saved.','载入曲目时自动开始分轨，由局域网电脑或服务器计算，不保存结果。','載入曲目時自動開始分軌，由區域網路電腦或伺服器計算，不儲存結果。','Los Stems empiezan solos al cargar una pista, calculados por el ordenador LAN o el servidor. No se guarda nada.'],
+sInstantStemsNeedExt:['Needs a LAN computer or server that is online, with Stems processing set to LAN Computer or Server.','需要在线的局域网电脑或服务器，并把 Stems 分轨方式设为局域网电脑或服务器。','需要在線的區域網路電腦或伺服器，並把 Stems 分軌方式設為區域網路電腦或伺服器。','Necesita un ordenador LAN o servidor en línea, con el procesamiento de Stems en Ordenador LAN o Servidor.'],
 stemsMgrTitle:['Stems Manager','Stems 管理','Stems 管理','Gestor de Stems'],
 stemsMgrHint:['Stems on the drives and the deck: made by EngineX, by the deck itself or by Engine DJ Desktop. Recalculate deletes a track\'s Stems and renders them again; Delete only deletes them. The deck does the work, and not for a track that is loaded on a deck.','驱动器和碟机上的 Stems：由 EngineX、碟机自身或 Engine DJ Desktop 生成。重新分析会删除曲目的 Stems 并重新生成；删除只删除。由碟机执行，已载入碟轨的曲目不会处理。','隨身碟和碟機上的 Stems：由 EngineX、碟機本身或 Engine DJ Desktop 產生。重新分析會刪除曲目的 Stems 並重新產生；刪除只刪除。由碟機執行，已載入碟軌的曲目不會處理。','Stems en las unidades y el deck: creados por EngineX, por el propio deck o por Engine DJ Desktop. Recalcular borra los Stems de una pista y los genera de nuevo; Eliminar solo los borra. Lo hace el deck, y no con una pista cargada en un deck.'],
 stemsMgrRefresh:['Scan / Refresh','扫描 / 刷新','掃描 / 重新整理','Escanear / Actualizar'],
@@ -783,6 +789,10 @@ gen2Off:['Locked: only the Data-Bundle is offered','未解锁：仅提供 Data-B
 gen2Uninstall:['Revert to Stock','卸载恢复原厂','解除安裝恢復原廠','Volver al firmware original'],
 gen2UninstallConfirm:['Uninstall EngineX OS and revert this deck to stock firmware? The deck will reboot.','确认卸载 EngineX OS 并恢复原厂系统？碟机将自动重启。','確認解除安裝 EngineX OS 並恢復原廠系統？碟機將自動重啟。','¿Desinstalar EngineX OS y volver al firmware original en este deck? El deck se reiniciará.'],
 gen2UninstallDone:['EngineX OS uninstalled. The deck is rebooting to stock firmware...','已卸载 EngineX OS，碟机正在重启回到原厂系统...','已解除安裝 EngineX OS，碟機正在重啟回到原廠系統...','EngineX OS desinstalado. El deck se está reiniciando con el firmware original…'],
+errTitle:['Recent warnings and errors','最近的警告和错误','最近的警告與錯誤','Avisos y errores recientes'],
+errHint:['What EngineX itself logged, newest first, also from before the last restart. Refreshes every 10 seconds while open.','EngineX 自身记录的内容，最新在前，包含上次重启之前的记录。展开时每 10 秒刷新。','EngineX 自身記錄的內容，最新在前，包含上次重新啟動之前的記錄。展開時每 10 秒重新整理。','Lo que registró EngineX, lo más reciente primero, también de antes del último reinicio. Se actualiza cada 10 segundos mientras está abierto.'],
+errNone:['Nothing logged.','没有记录。','沒有記錄。','Nada registrado.'],
+errPrev:['before restart','重启前','重新啟動前','antes del reinicio'],
 sshTitle:['SSH access','SSH 终端访问','SSH 終端存取','Acceso SSH'],
 sshHint:['Log in to the deck as root over SSH. On 2nd-gen decks the system is read-only, so the key is stored in /data/enginex and the port change lasts until reboot. Leave password empty to keep it.','通过 SSH 以 root 登录碟机。二代机系统分区只读，公钥保存在 /data/enginex，端口修改重启后需重新设置。密码留空则保持不变。','透過 SSH 以 root 登入碟機。二代機系統分區唯讀，公鑰儲存在 /data/enginex，連接埠修改重啟後需重新設定。密碼留空則維持不變。','Inicia sesión en el deck como root por SSH. En los decks de 2.ª generación el sistema es de solo lectura, así que la clave se guarda en /data/enginex y el cambio de puerto dura hasta el siguiente reinicio. Deja la contraseña vacía para no cambiarla.'],
 sshEnabled:['Enable SSH','启用 SSH','啟用 SSH','Activar SSH'],
@@ -912,6 +922,10 @@ function syncRelayPoll(){clearInterval(relayTimer);relayTimer=null;if(!$('relayC
 $('relayUrl').oninput=()=>{relayUrlDirty=true;relayUrlGen++};
 $('relayPassword').oninput=()=>{relayPwGen++};
 $('relayCard').ontoggle=syncRelayPoll;
+let errTimer=null,errSeq=0;
+async function showErrors(){const v=await api('logs?recent=1&since='+errSeq),box=$('errorList');for(const e of v.entries||[]){errSeq=Math.max(errSeq,e.seq);const d=document.createElement('div');d.className='errline '+(e.level==='error'?'error':'warning');d.textContent=new Date(e.time).toLocaleString()+' · '+e.component+(e.previousBoot?' · '+t('errPrev'):'')+' · '+e.message;box.prepend(d)}while(box.children.length>300)box.lastChild.remove();$('errorNone').hidden=box.children.length>0}
+function syncErrorPoll(){clearInterval(errTimer);errTimer=null;if(!$('errorCard').open)return;showErrors().catch(()=>{});errTimer=setInterval(()=>{if(!$('errorCard').open){clearInterval(errTimer);errTimer=null;return}showErrors().catch(()=>{})},10000)}
+$('errorCard').ontoggle=syncErrorPoll;
 async function showSpotify(){const v=await api('spotify');$('spState').textContent=v.set?t('spSet',v.clientId,v.redirectUri):t('spUnset',v.redirectUri)}
 async function saveSpotify(){await api('spotify',{method:'POST',body:JSON.stringify({clientId:$('spClient').value.trim()})});$('spClient').value='';await showSpotify()}
 function cloudFlag(on,env){return t(on?'set':'unset')+(env?' ('+t('cloudEnv')+')':'')}
@@ -926,6 +940,9 @@ $('amHelperQRBox').ontoggle=()=>{if($('amHelperQRBox').open){clearTimeout(amPoll
 async function saveAppleMusic(){await api('applemusic',{method:'POST',body:JSON.stringify({helperUrl:$('amUrl').value.trim(),helperLoginUrl:$('amLoginUrl').value.trim(),helperToken:$('amToken').value,clearToken:$('amClearToken').checked})});$('amToken').value='';$('amClearToken').checked=false;$('amHelperQR').removeAttribute('src');await showAppleMusic()}
 $('spotifySource').onchange=()=>action(async()=>{showUI(await api('ui?'+new URLSearchParams({spotifySource:$('spotifySource').value}),{method:'POST'}))});
 $('stemsTarget').onchange=()=>action(async()=>{showUI(await api('ui?'+new URLSearchParams({stemsTarget:$('stemsTarget').value}),{method:'POST'}))});
+async function showInstantStems(){try{const v=await api('stems/live/status');$('instantStems').checked=!!v.enabled;$('instantStemsHint').hidden=!!v.externalComputeOnline}catch(e){}}
+async function setInstantStems(on){try{await api('stems/live/config',{method:'POST',body:JSON.stringify({enabled:on})})}catch(e){$('instantStems').checked=!on;if(e.message==='external_compute_required'){$('instantStemsHint').hidden=false;return}throw e}await showInstantStems()}
+$('instantStems').onchange=()=>action(()=>setInstantStems($('instantStems').checked));
 $('analyzer').onchange=()=>action(async()=>{showUI(await api('ui?'+new URLSearchParams({analyzer:$('analyzer').value}),{method:'POST'}))});
 $('rbLibraryView').onchange=()=>action(async()=>{showUI(await api('ui?'+new URLSearchParams({rbLibraryView:$('rbLibraryView').value}),{method:'POST'}))});
 $('amLoginForm').onsubmit=e=>{e.preventDefault();action(async()=>{try{await api('applemusic/login',{method:'POST',body:JSON.stringify({username:$('amUsername').value.trim(),password:$('amPassword').value})})}finally{$('amPassword').value=''}await showAppleMusic()})};
@@ -1058,6 +1075,7 @@ function showUI(v){lastUI=v;
  setVal('analyzer',v.analyzer==='beatgridx'?'beatgridx':'engine');
  const caps=v.capabilities||{},off=Array.isArray(v.featuresOff)?v.featuresOff:[];
  $('stemsTarget').closest('.setting').hidden=caps.remoteStems===false;
+ $('instantStemsRow').hidden=caps.remoteStems===false;if(caps.remoteStems!==false)showInstantStems();
  tg('fxOffOnLoad').closest('.setting').hidden=caps.mixer===false||!!v.player;
  tg('upfaderEcho').closest('.setting').hidden=caps.mixer!==undefined?!caps.mixer:!!v.player; // #52: players have no channel faders
  const phonoPlayers=['SC5000','SC5000M','SC6000','SC6000M'];

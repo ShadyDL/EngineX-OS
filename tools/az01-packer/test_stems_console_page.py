@@ -855,5 +855,71 @@ console.log(JSON.stringify(out));process.exit(0)""")
         self.assertIn("audio_unreadable", codes)
 
 
+@unittest.skipUnless(NODE, "node not installed")
+class InstantStemsRow(unittest.TestCase):
+    """The Instant Stems switch (#197): on, off, and the refusal without an external computer."""
+
+    def test_row_is_under_stems_processing_and_hidden_without_remote_stems(self):
+        src = page_source()
+        row = src.index('id="instantStemsRow"')
+        self.assertLess(src.index('id="stemsTarget"'), row)
+        self.assertLess(row, src.index('data-seg="lang"'))
+        self.assertIn("$('instantStemsRow').hidden=caps.remoteStems===false;", src)
+        self.assertNotIn('id="instantStems" checked', src)  # off unless the owner turns it on
+
+    def test_on_off_and_refusal(self):
+        r = run_node(r"""
+const calls=[];const state={enabled:false,externalComputeOnline:true};let refuse=false;
+api=async(p,o)=>{calls.push([p,o?o.method:'GET',o?o.body:'']);if(p==='stems/live/config'){if(refuse)throw Error('external_compute_required');state.enabled=JSON.parse(o.body).enabled;return {ok:true}}return state};
+$('instantStems').checked=true;await setInstantStems(true);
+const on=[$('instantStems').checked,$('instantStemsHint').hidden];
+$('instantStems').checked=false;await setInstantStems(false);
+const off=[$('instantStems').checked,state.enabled];
+refuse=true;state.externalComputeOnline=false;$('instantStems').checked=true;await setInstantStems(true);
+const refused=[$('instantStems').checked,$('instantStemsHint').hidden,state.enabled];
+let other=null;api=async()=>{throw Error('settings_unavailable')};$('instantStems').checked=true;
+try{await setInstantStems(true)}catch(e){other=e.message}
+console.log(JSON.stringify({calls,on,off,refused,other,box:$('instantStems').checked}));
+""", extra_funcs=("showInstantStems", "setInstantStems"))
+        self.assertEqual(r["calls"][0], ["stems/live/config", "POST", '{"enabled":true}'])
+        self.assertEqual(r["calls"][1][0], "stems/live/status")
+        self.assertEqual(r["calls"][2], ["stems/live/config", "POST", '{"enabled":false}'])
+        self.assertEqual(r["on"], [True, True])
+        self.assertEqual(r["off"], [False, False])
+        # refused: the box goes back, the hint shows, nothing was switched on, and no error banner
+        self.assertEqual(r["refused"], [False, False, False])
+        # any other failure also puts the box back and reaches the page's notice
+        self.assertEqual(r["other"], "settings_unavailable")
+        self.assertFalse(r["box"])
+
+
+@unittest.skipUnless(NODE, "node not installed")
+class ErrorPanel(unittest.TestCase):
+    def test_panel_lists_newest_first_as_text_and_asks_only_for_new_entries(self):
+        r = run_node(r"""
+globalThis.errSeq=0;const asked=[];
+El.prototype.prepend=function(c){this.children.unshift(c)};
+Object.defineProperty(El.prototype,'lastChild',{get(){return this.children[this.children.length-1]}});
+El.prototype.remove=function(){};
+let batch=[{seq:4,time:'2026-12-16T20:00:00Z',level:'error',component:'spotify',message:'<b>beatport: login expired</b>',previousBoot:true},
+           {seq:5,time:'2026-12-16T20:01:00Z',level:'warning',component:'stems',message:'retry'}];
+api=async p=>{asked.push(p);const v={entries:batch};batch=[];return v};
+await showErrors();await showErrors();
+const rows=$('errorList').children.map(c=>[c.className,c.textContent]);
+console.log(JSON.stringify({asked,rows,none:$('errorNone').hidden,html:$('errorList').children.some(c=>'innerHTML' in c)}));
+""", extra_funcs=("showErrors",))
+        self.assertEqual(r["asked"], ["logs?recent=1&since=0", "logs?recent=1&since=5"])
+        self.assertEqual([c for c, _ in r["rows"]], ["errline warning", "errline error"])
+        self.assertIn("stems · retry", r["rows"][0][1])
+        self.assertIn("spotify · errPrev · <b>beatport: login expired</b>", r["rows"][1][1])
+        self.assertTrue(r["none"])
+        self.assertFalse(r["html"])
+
+    def test_page_has_the_card_and_its_texts(self):
+        src = page_source()
+        for want in ('id="errorCard"', 'id="errorList"', "$('errorCard').ontoggle=syncErrorPoll;", "errTitle:[", "errHint:[", "errNone:[", "errPrev:["):
+            self.assertIn(want, src)
+
+
 if __name__ == "__main__":
     unittest.main()
