@@ -78,7 +78,7 @@ func Main() {
 	}
 	b := &stems.Backend{Secret: secret, Worker: args, Slot: make(chan struct{}, max(1, *sessions)), Log: os.Stderr, Name: name,
 		MinFree: minFreeBytes(*minFree, name, runtime.GOOS)}
-	server := &http.Server{Addr: *listen, Handler: b, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384}
+	server := &http.Server{Addr: *listen, Handler: &segmentLog{next: b, out: os.Stderr}, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	server.BaseContext = func(net.Listener) context.Context { return ctx }
