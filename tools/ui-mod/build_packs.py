@@ -11540,6 +11540,93 @@ SMART_SYNC_MAIN = """
 	}
 """
 
+# Memory cues as in rekordbox: the cues of a Pioneer export that have no pad. The import
+# keeps only the earliest one (Engine's main CUE); stream-sync reads the others from the
+# track's ANLZ files on the drive (GET /v1/enginex/memory-cues, pkg/webui/memorycues.go).
+MEMORY_CUES_MAIN = """
+	// Memory cues of each deck's track, fetched once per load and kept per deck:
+	// {path, cues: [{timeMs, endMs, loop, name, color}]}, the cues ordered by time on
+	// Engine's timeline. scMemoryCuesOf(d) is the list the overview draws its markers
+	// from, and the one a previous/next control can step through.
+	property var scMemoryCues: ({})
+	property var scMemoryCueRequests: ({}) // per deck: the path asked for; a reply for another one is dropped
+	function scMemoryCuesOf(d) {
+		const m = scMemoryCues[d]
+		return m ? m.cues : scShadowEmptyArray
+	}
+	function scMemoryCueStore(d, path, cues) {
+		if (!scMemoryCues[d] && !(cues && cues.length)) return
+		const next = Object.assign({}, scMemoryCues)
+		if (cues && cues.length) next[d] = {path: path, cues: cues}
+		else delete next[d]
+		scMemoryCues = next
+	}
+	// The file of a deck's track for the gateway: the path of a local file's TrackUri,
+	// and else Engine's TrackNetworkPath (a local file can have no TrackUri).
+	function scMemoryCuePath(uri, net) {
+		if (uri && uri.indexOf("file:///media/") === 0) {
+			try { return decodeURIComponent(uri.slice(7)) } catch (e) { return uri.slice(7) }
+		}
+		return net && net.indexOf("net://") === 0 ? net : ""
+	}
+	function scMemoryCueLoad(d, path) {
+		if (scMemoryCueRequests[d] === path) return
+		scMemoryCueRequests[d] = path
+		scMemoryCueStore(d, "", null) // the last track's markers must not outlive it
+		if (!path) return
+		const x = new XMLHttpRequest()
+		x.open("GET", "http://127.0.0.1:8080/v1/enginex/memory-cues?path=" + encodeURIComponent(path))
+		x.onreadystatechange = function() {
+			if (x.readyState !== 4 || root.scMemoryCueRequests[d] !== path) return
+			try {
+				if (x.status !== 200) return
+				const cues = JSON.parse(x.responseText).cues
+				if (Array.isArray(cues)) root.scMemoryCueStore(d, path, cues.filter(c => c && isFinite(c.timeMs) && c.timeMs >= 0))
+			} catch (err) { console.warn("EngineX memory cues: " + err) }
+		}
+		x.send()
+	}
+	// A touch on a marker jumps only while the deck is stopped: on a playing deck it is
+	// left to stock's own handling of the overview, so a track on air is never moved by it.
+	function scMemoryCueCanJump(d) {
+		const play = root.scTr("/Engine/Deck" + d + "/PlayState")
+		return !(play && play.state)
+	}
+	// Jump to a memory cue through Engine's own deck properties, as scShadowSeek does:
+	// SetSongPosition takes the position as a fraction of the track, CuePosition is in
+	// track samples. The CUE point moves there too, as calling a memory cue does on a CDJ.
+	function scMemoryCueSeek(d, ms) {
+		const g = p => root.scTr("/Engine/Deck" + d + p)
+		const sr = g("/Track/SampleRate"), len = g("/Track/TrackLength"), pos = g("/Track/SetSongPosition")
+		if (!sr || !len || !pos) return false
+		const rate = sr.value, samples = len.unnormalized
+		if (!(rate > 0 && samples > 0) || !isFinite(ms) || ms < 0) return false
+		const at = Math.round(ms * rate / 1000)
+		if (at >= samples) return false
+		pos.value = at / samples
+		const cue = g("/Track/CuePosition")
+		if (cue) cue.value = at
+		return true
+	}
+	Instantiator {
+		model: root.scDeckList()
+		delegate: QtObject {
+			readonly property int deckIdx: parseInt(modelData)
+			readonly property QObjProperty pLoaded: Planck.getProperty("/Engine/Deck%1/Track/SongLoaded".arg(deckIdx))
+			readonly property QObjProperty pUri: Planck.getProperty("/Engine/Deck%1/Track/TrackUri".arg(deckIdx))
+			readonly property QObjProperty pNet: Planck.getProperty("/Engine/Deck%1/Track/TrackNetworkPath".arg(deckIdx))
+			readonly property bool songLoaded: !!(pLoaded && pLoaded.translator && pLoaded.translator.state)
+			readonly property string uri: (pUri && pUri.translator && pUri.translator.string) ? pUri.translator.string : ""
+			readonly property string net: (pNet && pNet.translator && pNet.translator.string) ? pNet.translator.string : ""
+			// An unloaded deck keeps its last path: no track, no markers.
+			readonly property string trackPath: songLoaded ? root.scMemoryCuePath(uri, net) : ""
+			onTrackPathChanged: root.scMemoryCueLoad(deckIdx, trackPath)
+			Component.onCompleted: root.scMemoryCueLoad(deckIdx, trackPath)
+			Component.onDestruction: root.scMemoryCueLoad(deckIdx, "")
+		}
+	}
+"""
+
 # Control Center: Engine's own Sync Mode preference (Bar / Beat /
 # Tempo) as a Control Center tile, next to SMART_SYNC_MAIN.
 SYNC_TILE = """
@@ -14800,7 +14887,7 @@ def edits(dev: bool):
                      .replace("@TIDAL_LOGIN_PENDING@", "\tproperty bool scTidalLoginPending: false")
                      .replace("@SERVER_INPUT@", SERVER_INPUT))
     services = (services_main + FX_CONTROLLER + SETTINGS_COPY_MAIN).replace("@ICONS@", "Skins/UIKit/Icons") \
-        .replace("@ART_PLACEHOLDER@", ART_PLACEHOLDER_53) + SMART_SYNC_MAIN
+        .replace("@ART_PLACEHOLDER@", ART_PLACEHOLDER_53) + SMART_SYNC_MAIN + MEMORY_CUES_MAIN
     out = PatchDict({
         # #339: BluetoothDeckInfo leaves /Engine/Bluetooth/DeckNumber assigned after the
         # touchscreen X closes the playback view. Clear the assignment before forwarding
@@ -18210,6 +18297,65 @@ def edits(dev: bool):
             "                    }\n"
             "                }\n"
             "            }\n",
+        ),
+        # Memory cues (MEMORY_CUES_MAIN): a second Repeater beside the hot cue markers, a small
+        # triangle above the overview per memory cue of the deck's track, and a touch area on
+        # it that jumps there. The anchor is the loop region patch's own output above, so it
+        # asks nothing more of the stock file. The markers come before the stock items in
+        # the container and are raised with z; nothing of the native view is moved or sized.
+        (
+            "        TrackEndFlashWarning {\n"
+            "            deckIndex: waveformOverview.deckIndex\n"
+            "        }\n"
+            "\n"
+            "        Rectangle {\n"
+            '            objectName: "Deck_WaveformOverview_ActiveLoop"\n',
+            "        TrackEndFlashWarning {\n"
+            "            deckIndex: waveformOverview.deckIndex\n"
+            "        }\n"
+            "\n"
+            "        Repeater {\n"
+            '            model: typeof root !== "undefined" && root && root.scMemoryCuesOf ? root.scMemoryCuesOf(waveformOverview.deckIndex) : []\n'
+            "\n"
+            "            Item {\n"
+            '                objectName: "Deck_WaveformOverview_MemoryCueMarker"\n'
+            "                x: trackLength > 0 ? Math.round((memoryCuePosition / trackLength) * parent.width) : 0\n"
+            "                z: 3\n"
+            "                width: 0\n"
+            "                height: 7\n"
+            "\n"
+            "                property real memoryCueTime: modelData.timeMs\n"
+            "                property real memoryCuePosition: memoryCueTime * waveformOverview.scSampleRate / 1000\n"
+            "                visible: trackLength > 0 && waveformOverview.scSampleRate > 0 && memoryCuePosition < trackLength\n"
+            '                property color markerColor: modelData.color ? modelData.color : "#ff3b30"\n'
+            "\n"
+            "                Repeater {\n"
+            "                    model: 7\n"
+            "\n"
+            "                    Rectangle {\n"
+            "                        x: index - 6\n"
+            "                        y: index\n"
+            "                        width: 13 - 2 * index\n"
+            "                        height: 1\n"
+            "                        color: parent ? parent.markerColor : \"#ff3b30\"\n"
+            "                    }\n"
+            "                }\n"
+            "\n"
+            "                MouseArea {\n"
+            '                    objectName: "Deck_WaveformOverview_MemoryCueTouch"\n'
+            "                    x: -16\n"
+            "                    width: 32\n"
+            "                    height: Math.min(28, availableHeight)\n"
+            "                    onPressed: mouse => {\n"
+            '                        mouse.accepted = typeof root !== "undefined" && !!root && !!root.scMemoryCueCanJump && root.scMemoryCueCanJump(waveformOverview.deckIndex)\n'
+            "                    }\n"
+            "                    onClicked: root.scMemoryCueSeek(waveformOverview.deckIndex, parent.memoryCueTime)\n"
+            "                }\n"
+            "            }\n"
+            "        }\n"
+            "\n"
+            "        Rectangle {\n"
+            '            objectName: "Deck_WaveformOverview_ActiveLoop"\n',
         ),
     ]
     scaled[ROOT + "Views/MainView/Components/JP07SyncIndicator.qml"] = [
