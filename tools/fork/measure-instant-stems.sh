@@ -89,6 +89,11 @@ j=$(deck "journalctl -b --no-pager ${since:+--since '$since'} 2>/dev/null | grep
 [ -n "$j" ] && echo "$j" || echo "none"
 
 echo
+echo "== waveform lines (journal): EQ on Waveform and Output Waveform, when switched on"
+j=$(deck "journalctl -b --no-pager ${since:+--since '$since'} 2>/dev/null | grep -e 'EngineX band feedback' -e 'EngineX output waveform' | sed 's/.*EngineX /EngineX /' | tail -n 20")
+[ -n "$j" ] && echo "$j" || echo "none"
+
+echo
 echo "== EngineX error log (/data/enginex/state/error-log.txt)"
 echo "lines: $errlines${since:+ (was $b_err)}"
 new=$((errlines - b_err))
