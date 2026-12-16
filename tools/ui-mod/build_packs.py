@@ -6651,6 +6651,7 @@ SERVICES_MAIN = """
 			else if (key === "omniSource") scOmniSource = on
 			else if (key === "cueCountdown") scCueCountdown = on
 			else if (key === "bandFeedback") scBandFeedback = on
+			else if (key === "outputWaveform") scOutputWave = on
 			else if (key === "driveProtect") scDriveProtect = on
 			else if (key === "uiScale") scUIScale = parseInt(val) || 100
 			else if (key === "sdHighSpeed") scSdHighSpeed = on
@@ -7204,6 +7205,7 @@ SERVICES_MAIN = """
 		if (typeof v === "string") scParseSettingsConf(v)
 		else if (v) {
 			scBandFeedback = !!v.bandFeedback
+			scOutputWave = !!v.outputWaveform
 			if (v.cueCountdown !== undefined) scCueCountdown = !!v.cueCountdown
 			else if (v.cue_countdown !== undefined) scCueCountdown = v.cue_countdown !== "0" && v.cue_countdown !== 0 && v.cue_countdown !== false
 			if (v.driveProtect !== undefined) scDriveProtect = !!v.driveProtect
@@ -7351,6 +7353,7 @@ SERVICES_MAIN = """
 		let fxMode = "beats", fxMs = 500
 		scCueCountdown = true // default on: only an explicit cue_countdown=0 turns it off
 		scBandFeedback = false
+		scOutputWave = false
 		root.scDriveProtect = true // default on: only an explicit drive_protect=0 turns it off
 		scBpmDecimals = 2
 		scTracklistWaveform = true
@@ -7386,6 +7389,7 @@ SERVICES_MAIN = """
 			else if (key === "rb_library_view") root.scRbLibraryView = (val === "folders" || val === "merged" || val === "device" || val === "onelibrary") ? val : "folders"
 			else if (key === "cue_countdown") root.scCueCountdown = val !== "0"
 			else if (key === "band_feedback") root.scBandFeedback = val === "1"
+			else if (key === "output_waveform") root.scOutputWave = val === "1"
 			else if (key === "drive_protect") root.scDriveProtect = val !== "0" && val !== "false"
 			else if (key === "transition_hints") root.scTransitionHints = val !== "0"
 			else if (key === "hint_seconds") root.scHintSeconds = root.scHintSecondsOf(val)
@@ -10610,6 +10614,8 @@ LIBRARY_ENTRIES = switch_entry("OmniSource (Drives in Streaming)", "scOmniSource
 CUE_COUNTDOWN_ENTRY = switch_entry("Cue Countdown", "scCueCountdown", "cueCountdown")
 # EQ on Waveform (BAND_FEEDBACK_MAIN): off unless the DJ turns it on.
 BAND_FEEDBACK_ENTRY = switch_entry("EQ on Waveform", "scBandFeedback", "bandFeedback")
+# Output Waveform (OUTPUT_WAVE_MAIN): off unless the DJ turns it on.
+OUTPUT_WAVE_ENTRY = switch_entry("Output Waveform", "scOutputWave", "outputWaveform")
 
 UI_SCALE_ENTRY = """
 		EntryBase.ListEntry {
@@ -10900,7 +10906,7 @@ VIEW_ENTRIES = """
 		@HEADLINE@ {
 			text: "ENGINEX VIEW PRESET"
 		},
-""" + CUE_COUNTDOWN_ENTRY + BAND_FEEDBACK_ENTRY + UI_SCALE_ENTRY + DUAL_COLUMN_ENTRY + BEAT_JUMP_ENTRIES + FOUR_DECK_ENTRIES + CONSOLE_LINE_ENTRIES + CONSOLE_DECKS_ENTRIES + SHARE_DECKS_ENTRIES
+""" + CUE_COUNTDOWN_ENTRY + BAND_FEEDBACK_ENTRY + OUTPUT_WAVE_ENTRY + UI_SCALE_ENTRY + DUAL_COLUMN_ENTRY + BEAT_JUMP_ENTRIES + FOUR_DECK_ENTRIES + CONSOLE_LINE_ENTRIES + CONSOLE_DECKS_ENTRIES + SHARE_DECKS_ENTRIES
 
 # #453: the Layout page's view buttons (View 1-5, Save View, Reset Current View).
 # Stock's LayoutViewTab is one RowLayout; the Layout page's column takes the width of its widest child, so a row wider than the
@@ -11572,6 +11578,167 @@ SMART_SYNC_MAIN = """
 # Memory cues as in rekordbox: the cues of a Pioneer export that have no pad. The import
 # keeps only the earliest one (Engine's main CUE); stream-sync reads the others from the
 # track's ANLZ files on the drive (GET /v1/enginex/memory-cues, pkg/webui/memorycues.go).
+# Output Waveform: the deck overview drawn by the pack from the track's three bands of
+# peaks (stream-sync reads them from the drive's Engine library), each band's height
+# scaled by what the channel EQ lets through: turn the low down and the low band shrinks,
+# for the whole track, played and to come. Engine's own overview stays in place and is
+# only made transparent while the layer has peaks to draw; without peaks, or with the
+# switch off, nothing changes. Off unless the DJ turns it on.
+OUTPUT_WAVE_MAIN = """
+	// Output Waveform. scBandPeaks holds per deck {path, bins, top, low, mid, high}: the
+	// lists are 0..255 per bin and top is the largest value in any band.
+	property bool scOutputWave: false
+	property var scBandPeaks: ({})
+	property var scBandPeakRequests: ({}) // per deck: the path asked for; a reply for another one is dropped
+	property var scBandPaint: ({paints: 0, ms: 0, max: 0})
+	function scBandPeaksOf(d) {
+		const m = scBandPeaks[d]
+		return m ? m : null
+	}
+	function scBandPeaksStore(d, entry) {
+		if (!scBandPeaks[d] && !entry) return
+		const next = Object.assign({}, scBandPeaks)
+		if (entry) next[d] = entry
+		else delete next[d]
+		scBandPeaks = next
+	}
+	function scBandPeaksLoad(d, path) {
+		if (scBandPeakRequests[d] === path) return
+		scBandPeakRequests[d] = path
+		scBandPeaksStore(d, null) // the last track's picture must not outlive it
+		if (!path || !scOutputWave) return
+		const x = new XMLHttpRequest()
+		x.open("GET", "http://127.0.0.1:8080/v1/enginex/band-peaks?path=" + encodeURIComponent(path))
+		x.onreadystatechange = function() {
+			if (x.readyState !== 4 || root.scBandPeakRequests[d] !== path) return
+			try {
+				const v = x.status === 200 ? JSON.parse(x.responseText) : null
+				const n = v && v.version === 1 && v.bins > 0 && v.low.length === v.bins && v.mid.length === v.bins && v.high.length === v.bins ? v.bins : 0
+				if (n) {
+					let top = 1
+					for (let i = 0; i < n; i++) top = Math.max(top, v.low[i], v.mid[i], v.high[i])
+					scBandPeaksStore(d, {path: path, bins: n, top: top, low: v.low, mid: v.mid, high: v.high})
+				}
+				// One line per track load (journal, category qml).
+				console.warn("EngineX output waveform deck=" + d + " status=" + x.status + " bins=" + n)
+			} catch (err) { console.warn("EngineX output waveform: " + err) }
+		}
+		x.send()
+	}
+	// Switching on fetches for the tracks that are already loaded; switching off drops the peaks.
+	function scOutputWaveSync() {
+		const paths = scOutputWavePaths
+		scBandPeakRequests = ({})
+		if (!scOutputWave) { scBandPeaks = ({}); return }
+		for (const d in paths) scBandPeaksLoad(parseInt(d), paths[d])
+	}
+	property var scOutputWavePaths: ({}) // per deck: the file of the loaded track
+	function scOutputWaveTrack(d, path) {
+		scOutputWavePaths[d] = path
+		scBandPeaksLoad(d, path)
+	}
+	onScOutputWaveChanged: scOutputWaveSync()
+	// How much of band i (0 high, 1 mid, 2 low: ChannelStrip/Level0..2) channel d lets
+	// through, as a factor on the band's height: 1 at the centre of the knob, 0 at the
+	// bottom along a square curve, up to 2 (+6 dB) at the top. The knob is read in 32
+	// steps, so a full turn repaints the layer at most 32 times. Engine's own EQ curve is
+	// inside the closed app; these numbers are an assumption until measured. In stems mode
+	// the knobs are stem levels, for which there are no peaks: the picture stays as it is.
+	function scBandAmp(d, i) {
+		const m = scTr("/Engine/Mixer/Channel" + d + "/ChannelStrip/Mode")
+		if (m && m.index === 1) return 1
+		const t = scTr("/Engine/Mixer/Channel" + d + "/ChannelStrip/Level" + i)
+		const v = t ? Number(t.value) : 0.5
+		if (!(v >= 0)) return 1
+		const q = Math.round(Math.min(1, v) * 32) / 32
+		return q <= 0.5 ? 4 * q * q : Math.pow(10, (q - 0.5) * 12 / 20)
+	}
+	// Paints one deck's layer into a 2D context of w by h: per pixel column the three
+	// bands over each other (low, then mid, then high), mirrored around the middle or
+	// standing on the bottom line, as Engine's own overview style is set.
+	function scBandDraw(ctx, w, h, p, amps, colors, mirrored) {
+		ctx.clearRect(0, 0, w, h)
+		if (!p || !(w > 0 && h > 0)) return
+		const bands = [p.low, p.mid, p.high]
+		for (let b = 0; b < 3; b++) {
+			const k = amps[b] * h / p.top, data = bands[b]
+			if (!(k > 0)) continue
+			ctx.fillStyle = colors[b]
+			for (let x = 0; x < w; x++) {
+				const bar = Math.min(h, Math.round(data[Math.floor(x * p.bins / w)] * k))
+				if (bar > 0) ctx.fillRect(x, mirrored ? (h - bar) / 2 : h - bar, 1, bar)
+			}
+		}
+	}
+	// One journal line per second while the layer repaints: how often, and what a paint cost.
+	function scBandPainted(ms) {
+		const st = scBandPaint
+		st.paints++
+		st.ms += ms
+		if (ms > st.max) st.max = ms
+		if (!scBandPaintLog.running) scBandPaintLog.start()
+	}
+	function scBandPaintLine(st) {
+		return "EngineX output waveform paints=" + st.paints + " ms_avg=" + (st.paints ? st.ms / st.paints : 0).toFixed(1) + " ms_max=" + st.max
+	}
+	Timer {
+		id: scBandPaintLog
+		interval: 1000
+		onTriggered: {
+			const st = root.scBandPaint // reset in place: assigning would notify every reader
+			console.warn(root.scBandPaintLine(st))
+			st.paints = 0; st.ms = 0; st.max = 0
+		}
+	}
+"""
+
+# The layer in Views/Common/WaveformOverview/WaveformOverview.qml: behind every other
+# item of the container (z -1) and over Engine's own view, which turns transparent while
+# the layer draws. Nothing of the native view is moved or sized.
+OUTPUT_WAVE_OVERVIEW = (
+    "        Canvas {\n"
+    "            id: scBandLayer\n"
+    '            objectName: "Deck_WaveformOverview_OutputWaveform"\n'
+    "            anchors.fill: overview\n"
+    "            z: -1\n"
+    '            readonly property var peaks: typeof root !== "undefined" && root && root.scOutputWave && root.scBandPeaksOf && overview.visible ? root.scBandPeaksOf(waveformOverview.deckIndex) : null\n'
+    "            readonly property real ampHigh: peaks ? root.scBandAmp(waveformOverview.deckIndex, 0) : 1\n"
+    "            readonly property real ampMid: peaks ? root.scBandAmp(waveformOverview.deckIndex, 1) : 1\n"
+    "            readonly property real ampLow: peaks ? root.scBandAmp(waveformOverview.deckIndex, 2) : 1\n"
+    "            readonly property bool mirrored: overview.displayType === WaveformOverviewView.Butterfly\n"
+    "            visible: peaks !== null\n"
+    "            onPeaksChanged: requestPaint()\n"
+    "            onAmpHighChanged: requestPaint()\n"
+    "            onAmpMidChanged: requestPaint()\n"
+    "            onAmpLowChanged: requestPaint()\n"
+    "            onMirroredChanged: requestPaint()\n"
+    "            onWidthChanged: requestPaint()\n"
+    "            onHeightChanged: requestPaint()\n"
+    "            onPaint: {\n"
+    "                if (!peaks) return\n"
+    "                const t0 = Date.now()\n"
+    '                root.scBandDraw(getContext("2d"), width, height, peaks, [ampLow, ampMid, ampHigh],\n'
+    "                    [overview.remainingLowColor, overview.remainingMidColor, overview.remainingHighColor], mirrored)\n"
+    "                root.scBandPainted(Date.now() - t0)\n"
+    "            }\n"
+    '            Binding { target: overview; property: "opacity"; value: 0; when: scBandLayer.visible; restoreMode: Binding.RestoreBindingOrValue }\n'
+    "        }\n"
+    "\n"
+    "        // The played part, darker, as Engine's own overview shows it.\n"
+    "        Rectangle {\n"
+    "            z: -1\n"
+    "            x: scBandLayer.x\n"
+    "            y: scBandLayer.y\n"
+    "            width: Math.max(0, Math.min(1, overview.songPosition)) * scBandLayer.width\n"
+    "            height: scBandLayer.height\n"
+    "            visible: scBandLayer.visible\n"
+    '            color: "#000000"\n'
+    "            opacity: 0.5\n"
+    "        }\n"
+    "\n"
+)
+
+
 # EQ on Waveform: the scrolling waveform shows what the channel EQ lets through. Engine's
 # waveform draws three stacked layers (low, mid, high) and its shader takes each layer's
 # opacity from the alpha of that band's colour, so the knob position goes into the alpha:
@@ -11717,9 +11884,9 @@ MEMORY_CUES_MAIN = """
 			readonly property string net: (pNet && pNet.translator && pNet.translator.string) ? pNet.translator.string : ""
 			// An unloaded deck keeps its last path: no track, no markers.
 			readonly property string trackPath: songLoaded ? root.scMemoryCuePath(uri, net) : ""
-			onTrackPathChanged: root.scMemoryCueLoad(deckIdx, trackPath)
-			Component.onCompleted: root.scMemoryCueLoad(deckIdx, trackPath)
-			Component.onDestruction: root.scMemoryCueLoad(deckIdx, "")
+			onTrackPathChanged: { root.scMemoryCueLoad(deckIdx, trackPath); root.scOutputWaveTrack(deckIdx, trackPath) }
+			Component.onCompleted: { root.scMemoryCueLoad(deckIdx, trackPath); root.scOutputWaveTrack(deckIdx, trackPath) }
+			Component.onDestruction: { root.scMemoryCueLoad(deckIdx, ""); root.scOutputWaveTrack(deckIdx, "") }
 		}
 	}
 """
@@ -15044,7 +15211,7 @@ def edits(dev: bool):
                      .replace("@TIDAL_LOGIN_PENDING@", "\tproperty bool scTidalLoginPending: false")
                      .replace("@SERVER_INPUT@", SERVER_INPUT))
     services = (services_main + FX_CONTROLLER + SETTINGS_COPY_MAIN).replace("@ICONS@", "Skins/UIKit/Icons") \
-        .replace("@ART_PLACEHOLDER@", ART_PLACEHOLDER_53) + SMART_SYNC_MAIN + MEMORY_CUES_MAIN + BAND_FEEDBACK_MAIN
+        .replace("@ART_PLACEHOLDER@", ART_PLACEHOLDER_53) + SMART_SYNC_MAIN + MEMORY_CUES_MAIN + BAND_FEEDBACK_MAIN + OUTPUT_WAVE_MAIN
     out = PatchDict({
         # #339: BluetoothDeckInfo leaves /Engine/Bluetooth/DeckNumber assigned after the
         # touchscreen X closes the playback view. Clear the assignment before forwarding
@@ -18533,6 +18700,15 @@ def edits(dev: bool):
             "\n"
             "        Rectangle {\n"
             '            objectName: "Deck_WaveformOverview_ActiveLoop"\n',
+        ),
+        # Output Waveform (OUTPUT_WAVE_MAIN): the layer goes before the memory cue markers. The
+        # anchor is the memory cue patch's own output below, so it runs after that patch.
+        (
+            "        Repeater {\n"
+            '            model: typeof root !== "undefined" && root && root.scMemoryCuesOf ? root.scMemoryCuesOf(waveformOverview.deckIndex) : []\n',
+            OUTPUT_WAVE_OVERVIEW
+            + "        Repeater {\n"
+            '            model: typeof root !== "undefined" && root && root.scMemoryCuesOf ? root.scMemoryCuesOf(waveformOverview.deckIndex) : []\n',
         ),
     ]
     scaled[ROOT + "Views/MainView/Components/JP07SyncIndicator.qml"] = [

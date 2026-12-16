@@ -670,7 +670,7 @@ class OnOffSwitchCompatibilityTest(unittest.TestCase):
             "scRollHideTriplets": "rollHideTriplets",
             "scSwapLoopOrder": "swapLoopOrder", "scDualColumn": "browserDualColumn",
             "scTracklistWaveform": "tracklistWaveform", "scOmniSource": "omniSource",
-            "scCueCountdown": "cueCountdown", "scBandFeedback": "bandFeedback", "scRemoteLoad": "remoteLoad",
+            "scCueCountdown": "cueCountdown", "scBandFeedback": "bandFeedback", "scOutputWave": "outputWaveform", "scRemoteLoad": "remoteLoad",
             "scTransitionHints": "transitionHints",
             "scSdHighSpeed": "sdHighSpeed", "scRemoteAccess": "remoteAccess",
             "scRestoreBpmOnUnsync": "restoreBpmOnUnsync",

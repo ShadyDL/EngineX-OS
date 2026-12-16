@@ -2681,3 +2681,50 @@ func TestUISettingsBandFeedback(t *testing.T) {
 		t.Fatalf("off must leave no line: %q", conf)
 	}
 }
+
+// "Output Waveform" is stored the same way, as output_waveform=1.
+func TestUISettingsOutputWaveform(t *testing.T) {
+	dir := t.TempDir()
+	token := "secret-code"
+	cfg := Config{AccessToken: token, UIDir: dir, StateDir: t.TempDir()}
+	srv := httptest.NewServer(New(cfg, nil))
+	defer srv.Close()
+	call := func(method, query string) (int, uiSettings) {
+		t.Helper()
+		req, _ := http.NewRequest(method, srv.URL+"/api/ui"+query, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var v uiSettings
+		json.NewDecoder(resp.Body).Decode(&v)
+		return resp.StatusCode, v
+	}
+	if code, v := call("GET", ""); code != 200 || v.OutputWaveform {
+		t.Fatalf("default: %d %v, want off", code, v.OutputWaveform)
+	}
+	if code, _ := call("POST", "?outputWaveform=maybe"); code != 400 {
+		t.Fatalf("outputWaveform=maybe: %d, want 400", code)
+	}
+	if code, v := call("POST", "?outputWaveform=1"); code != 200 || !v.OutputWaveform {
+		t.Fatalf("outputWaveform=1: %d %v", code, v.OutputWaveform)
+	}
+	conf, err := os.ReadFile(filepath.Join(dir, "settings.conf"))
+	if err != nil || !strings.Contains(string(conf), "output_waveform=1\n") {
+		t.Fatalf("settings.conf: %q %v", conf, err)
+	}
+	again := httptest.NewServer(New(cfg, nil))
+	defer again.Close()
+	srv = again
+	if code, v := call("GET", ""); code != 200 || !v.OutputWaveform {
+		t.Fatalf("after restart: %d %v, want on", code, v.OutputWaveform)
+	}
+	if code, v := call("POST", "?outputWaveform=0"); code != 200 || v.OutputWaveform {
+		t.Fatalf("outputWaveform=0: %d %v", code, v.OutputWaveform)
+	}
+	if conf, _ := os.ReadFile(filepath.Join(dir, "settings.conf")); strings.Contains(string(conf), "output_waveform") {
+		t.Fatalf("off must leave no line: %q", conf)
+	}
+}

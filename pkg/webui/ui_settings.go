@@ -460,6 +460,7 @@ type uiSettings struct {
 	RbLibraryView     string   `json:"rbLibraryView"`
 	CueCountdown      bool     `json:"cueCountdown"`
 	BandFeedback      bool     `json:"bandFeedback"`
+	OutputWaveform    bool     `json:"outputWaveform"`
 	DriveProtect      bool     `json:"driveProtect"`
 	BpmDecimals       int      `json:"bpmDecimals"`
 	SyncGuardPct      int      `json:"syncGuardPct"`
@@ -780,6 +781,8 @@ func (s *Server) loadUI() uiSettings {
 			v.CueCountdown = val != "0" && !strings.EqualFold(val, "false")
 		case "band_feedback":
 			v.BandFeedback = val == "1"
+		case "output_waveform":
+			v.OutputWaveform = val == "1"
 		case "drive_protect":
 			v.DriveProtect = val != "0" && !strings.EqualFold(val, "false")
 		case "transition_hints":
@@ -1129,6 +1132,9 @@ func (s *Server) saveUI(v uiSettings, exportRequested ...bool) (err error) {
 	}
 	if v.BandFeedback {
 		text += "band_feedback=1\n"
+	}
+	if v.OutputWaveform {
+		text += "output_waveform=1\n"
 	}
 	if !v.DriveProtect {
 		text += "drive_protect=0\n"
@@ -1932,6 +1938,15 @@ func (s *Server) uiUpdate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		v.BandFeedback = b
+	}
+	if q.Has("outputWaveform") {
+		b, ok := parseBoolParam(q.Get("outputWaveform"))
+		if !ok {
+			s.uiMu.Unlock()
+			s.failUI(w, 400, errors.New("invalid setting"))
+			return
+		}
+		v.OutputWaveform = b
 	}
 	if q.Has("driveProtect") {
 		b, ok := parseBoolParam(q.Get("driveProtect"))
