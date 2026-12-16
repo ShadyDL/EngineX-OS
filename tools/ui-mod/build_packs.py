@@ -11602,9 +11602,11 @@ MEMORY_CUES_MAIN = """
 		x.onreadystatechange = function() {
 			if (x.readyState !== 4 || root.scMemoryCueRequests[d] !== path) return
 			try {
-				if (x.status !== 200) return
-				const cues = JSON.parse(x.responseText).cues
+				let cues = null
+				if (x.status === 200) cues = JSON.parse(x.responseText).cues
 				if (Array.isArray(cues)) root.scMemoryCueStore(d, path, cues.filter(c => c && isFinite(c.timeMs) && c.timeMs >= 0))
+				// One line per track load (journal, category qml): what the deck asked for and what it got.
+				console.warn("EngineX memory cues deck=" + d + " status=" + x.status + " cues=" + scMemoryCuesOf(d).length + " colored=" + scMemoryCuesOf(d).filter(c => !!c.color).length + " path=" + (path.indexOf("net://") === 0 ? "net" : "file"))
 			} catch (err) { console.warn("EngineX memory cues: " + err) }
 		}
 		x.send()
@@ -13374,6 +13376,66 @@ def hint_host(text: str) -> str:
     if n != 1:
         raise ValueError("RotateableSlipWaveform has no slipWaveform")
     return new
+
+
+# The cue countdown (#151) on the deck's scrolling waveform, readable at arm's length: the cue's
+# colour, its name and the count (whole bars, with the beat in the last scCueBeatBars). It sits in
+# RotateableSlipWaveform, the unrotated box around the waveform Engine draws, in the top right
+# corner (under the deck label on a vertical waveform), and reads the same count as the header
+# capsule: nothing is worked out here. Hidden without a count.
+CUE_COUNT_WAVEFORM = """
+    Item {
+        id: scCueCountBox
+        objectName: "EngineX_WaveformCueCountdown"
+        readonly property var info: rotateableSlipWaveform.visible && typeof root !== "undefined" && root && root.scCueCountdown && root.scNextCueInfo ? root.scNextCueInfo(rotateableSlipWaveform.deckIndex, root.scCueTickFor(rotateableSlipWaveform.deckIndex)) : null
+        visible: info !== null
+        z: 5
+        height: rotateableSlipWaveform.rotate ? 44 : Math.max(24, Math.min(44, Math.round(rotateableSlipWaveform.height * 0.42)))
+        width: Math.min(rotateableSlipWaveform.width - 8, scCueCountRow.width + 22)
+        anchors.right: parent.right
+        anchors.rightMargin: 4
+        anchors.top: parent.top
+        anchors.topMargin: rotateableSlipWaveform.rotate && rotateableSlipWaveform.showIndicator ? 34 : 4
+        Rectangle { anchors.fill: parent; radius: 6; color: "#000000"; opacity: 0.78 }
+        Rectangle { x: 4; y: 4; width: 5; height: parent.height - 8; radius: 2; color: scCueCountBox.info ? scCueCountBox.info.color : "transparent" }
+        Row {
+            id: scCueCountRow
+            x: 15
+            height: parent.height
+            spacing: 8
+            Text {
+                objectName: "EngineX_WaveformCueCountdown_Name"
+                visible: text.length > 0 && !rotateableSlipWaveform.rotate
+                width: Math.min(implicitWidth, 160)
+                anchors.verticalCenter: parent.verticalCenter
+                elide: Text.ElideRight
+                textFormat: Text.PlainText
+                font.family: Style.fontH3.family
+                font.pixelSize: Math.round(scCueCountBox.height * 0.42)
+                color: "#ffffff"
+                text: scCueCountBox.info ? scCueCountBox.info.label : ""
+            }
+            Text {
+                objectName: "EngineX_WaveformCueCountdown_Count"
+                anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
+                font.family: Style.fontH3.family
+                font.pixelSize: Math.round(scCueCountBox.height * 0.8)
+                font.bold: true
+                color: scCueCountBox.info && scCueCountBox.info.urgent ? "#ff9f1c" : "#ffffff"
+                text: scCueCountBox.info ? scCueCountBox.info.text : ""
+            }
+        }
+    }
+"""
+
+
+def cue_count_host(text: str) -> str:
+    """Put the countdown box in RotateableSlipWaveform, before its states."""
+    anchor = "\n    states: [\n"
+    if text.count(anchor) != 1 or "id: rotateableSlipWaveform\n" not in text or "property bool rotate:" not in text or "property bool showIndicator:" not in text:
+        raise ValueError("RotateableSlipWaveform is not the expected stock file")
+    return text.replace(anchor, CUE_COUNT_WAVEFORM + anchor)
 
 
 def shadow_layer(text: str, kind: str, ring: bool = False) -> str:
@@ -18197,6 +18259,29 @@ def edits(dev: bool):
             "        ? (scSampleRate > 0 ? scHead.loopStatus : 0)\n"
             "        : waveformView.deckData ? waveformView.deckData.loopRegions.currentLoopStatus : 0\n",
         ),
+        # Memory cues on the scrolling waveform: Engine's own marker item (the waveform places and
+        # scrolls it), one per memory cue, in the cue's colour and with its name. The anchor is the
+        # loop patch's output above.
+        (
+            "    property real currentLoopInPosition: scHasShadowLoop\n",
+            "    Repeater {\n"
+            '        model: typeof root !== "undefined" && root && root.scMemoryCuesOf ? root.scMemoryCuesOf(waveformView.deckIndex) : []\n'
+            "\n"
+            "        QuickCueMarker {\n"
+            '            objectName: "Deck_Waveform_MemoryCueMarker"\n'
+            "            required property var modelData\n"
+            "            parent: waveformView\n"
+            "            height: Math.floor(waveformView.height)\n"
+            "            samplePosition: waveformView.scSampleRate > 0 ? Math.round(modelData.timeMs * waveformView.scSampleRate / 1000) : 0\n"
+            "            exists: waveformView.scSampleRate > 0\n"
+            '            name: waveformView.showCueAndLoopLabels && modelData.name ? modelData.name : ""\n'
+            '            color: modelData.color ? modelData.color : "#ff3b30"\n'
+            "            textSize: waveformView.cueMarkerTextSize\n"
+            "        }\n"
+            "    }\n"
+            "\n"
+            "    property real currentLoopInPosition: scHasShadowLoop\n",
+        ),
         (
             "    Loop {\n"
             "        id: activeLoop\n"
@@ -18345,24 +18430,18 @@ def edits(dev: bool):
             "                x: trackLength > 0 ? Math.round((memoryCuePosition / trackLength) * parent.width) : 0\n"
             "                z: 3\n"
             "                width: 0\n"
-            "                height: 7\n"
+            "                height: 10\n"
             "\n"
             "                property real memoryCueTime: modelData.timeMs\n"
             "                property real memoryCuePosition: memoryCueTime * waveformOverview.scSampleRate / 1000\n"
             "                visible: trackLength > 0 && waveformOverview.scSampleRate > 0 && memoryCuePosition < trackLength\n"
             '                property color markerColor: modelData.color ? modelData.color : "#ff3b30"\n'
             "\n"
-            "                Repeater {\n"
-            "                    model: 7\n"
-            "\n"
-            "                    Rectangle {\n"
-            "                        x: index - 6\n"
-            "                        y: index\n"
-            "                        width: 13 - 2 * index\n"
-            "                        height: 1\n"
-            "                        color: parent ? parent.markerColor : \"#ff3b30\"\n"
-            "                    }\n"
-            "                }\n"
+            "                // A flag to the right of its pole, in the top row: a hot cue is a line with its\n"
+            "                // triangle and number at the bottom, so both read apart on the same position.\n"
+            '                Rectangle { x: -1; width: 12; height: 10; color: "#000000" }\n'
+            "                Rectangle { x: 0; width: 2; height: 10; color: parent.markerColor }\n"
+            "                Rectangle { x: 2; y: 1; width: 8; height: 6; color: parent.markerColor }\n"
             "\n"
             "                MouseArea {\n"
             '                    objectName: "Deck_WaveformOverview_MemoryCueTouch"\n'
@@ -21070,7 +21149,7 @@ def main():
         base[rel] = hint_layer(text)
         rel = ROOT + "Views/Common/Waveform/RotateableSlipWaveform.qml"
         text = base.get(rel) or (a.qrc / rel).read_text(encoding="utf-8")
-        base[rel] = hint_host(text)
+        base[rel] = cue_count_host(hint_host(text))
     # A qrc path this base does not ship renders as a blank icon.
     for rel, text in base.items():
         for ref in re.findall(r'"qrc:/([^"$%{}+]+\.(?:png|svg|jpg|qml))"', text.replace("%20", " ")):

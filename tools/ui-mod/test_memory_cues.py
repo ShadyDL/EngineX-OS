@@ -40,6 +40,60 @@ class MemoryCueOverviewPatchTest(unittest.TestCase):
         self.assertIn("onClicked: root.scMemoryCueSeek(waveformOverview.deckIndex, parent.memoryCueTime)", ov)
         self.assertIn("root.scMemoryCueCanJump(waveformOverview.deckIndex)", ov)
 
+    def test_overview_marker_is_a_flag_in_the_top_row_apart_from_a_hot_cue(self):
+        ov = loops._apply_patches(OVERVIEW, loops.STOCK_WAVEFORM_OVERVIEW_QML)
+        block = ov[ov.index("Deck_WaveformOverview_MemoryCueMarker") : ov.index("Deck_WaveformOverview_MemoryCueTouch")]
+        # The flag hangs to the right of the cue's position, so a hot cue's line on the same sample does not cover it.
+        self.assertIn("Rectangle { x: 2; y: 1; width: 8; height: 6; color: parent.markerColor }", block)
+        self.assertIn("Rectangle { x: 0; width: 2; height: 10; color: parent.markerColor }", block)
+        self.assertIn('property color markerColor: modelData.color ? modelData.color : "#ff3b30"', block)
+        self.assertIn("z: 3", block)
+        self.assertNotIn("model: 7", block)
+
+    def test_scrolling_waveform_gets_engines_marker_per_memory_cue(self):
+        wf = loops._apply_patches("Skins/Embedded/Views/Common/Waveform/Waveform.qml", loops.STOCK_WAVEFORM_QML)
+        self.assertEqual(wf.count('objectName: "Deck_Waveform_MemoryCueMarker"'), 1)
+        self.assertEqual(wf.count("{"), wf.count("}"))
+        block = wf[wf.index("root.scMemoryCuesOf(waveformView.deckIndex)") : wf.index("property real currentLoopInPosition")]
+        for line in (
+            "QuickCueMarker {",
+            "required property var modelData",
+            "parent: waveformView",
+            "samplePosition: waveformView.scSampleRate > 0 ? Math.round(modelData.timeMs * waveformView.scSampleRate / 1000) : 0",
+            "exists: waveformView.scSampleRate > 0",
+            'color: modelData.color ? modelData.color : "#ff3b30"',
+            'name: waveformView.showCueAndLoopLabels && modelData.name ? modelData.name : ""',
+        ):
+            self.assertIn(line, block)
+        self.assertLess(wf.index("readonly property real scSampleRate"), wf.index("Deck_Waveform_MemoryCueMarker"))
+
+    def test_countdown_box_sits_on_the_deck_waveform(self):
+        stock = (
+            "Rectangle {\n    id: rotateableSlipWaveform\n    property bool showIndicator: true\n    property bool rotate: true\n"
+            "    SlipWaveform {\n        id: slipWaveform\n    }\n\n    states: [\n    ]\n}\n"
+        )
+        out = bp.cue_count_host(stock)
+        self.assertEqual(out.count('objectName: "EngineX_WaveformCueCountdown"'), 1)
+        self.assertLess(out.index("EngineX_WaveformCueCountdown"), out.index("    states: ["))
+        self.assertEqual(out.count("{"), out.count("}"))
+        box = bp.CUE_COUNT_WAVEFORM
+        # The same count as the header capsule, bound only while the waveform is on screen; hidden without a count.
+        self.assertIn("root.scNextCueInfo(rotateableSlipWaveform.deckIndex, root.scCueTickFor(rotateableSlipWaveform.deckIndex))", box)
+        self.assertIn("readonly property var info: rotateableSlipWaveform.visible && ", box)
+        self.assertIn("visible: info !== null", box)
+        self.assertIn("root.scCueCountdown", box)
+        # Large: the count is 80% of a box of up to 44 px; name and colour come with it.
+        self.assertIn("font.pixelSize: Math.round(scCueCountBox.height * 0.8)", box)
+        self.assertIn("scCueCountBox.info.color", box)
+        self.assertIn("scCueCountBox.info.label", box)
+        # Under the deck label on a vertical waveform. No timer, nothing rotated or clipped.
+        self.assertIn("rotateableSlipWaveform.rotate && rotateableSlipWaveform.showIndicator ? 34 : 4", box)
+        for banned in ("Timer", "transform", "clip:", "rotation"):
+            self.assertNotIn(banned, box)
+        for broken in (stock.replace("    states: [\n", ""), stock.replace("id: rotateableSlipWaveform", "id: other")):
+            with self.assertRaises(ValueError):
+                bp.cue_count_host(broken)
+
     def test_patch_anchor_is_the_loop_region_patch_output(self):
         old_root = bp.ROOT
         try:
@@ -98,8 +152,10 @@ assert.equal(calls.length, 0);
 scMemoryCueLoad(1, "/media/STICK/a b.mp3");
 scMemoryCueLoad(1, "/media/STICK/a b.mp3");
 assert.deepEqual(calls, ["GET http://127.0.0.1:8080/v1/enginex/memory-cues?path=%2Fmedia%2FSTICK%2Fa%20b.mp3"]);
+const warned = []; console.warn = m => warned.push(String(m));
 pending.shift().finish(200, reply);
 assert.deepEqual(scMemoryCuesOf(1).map(c => c.timeMs), [1000, 5000]);
+assert.deepEqual(warned, ["EngineX memory cues deck=1 status=200 cues=2 colored=1 path=file"]);
 assert.equal(scMemoryCuesOf(2), scShadowEmptyArray);
 
 // The next track clears the markers at once, and a reply for a track that is gone is dropped.

@@ -11,12 +11,14 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/Cd1s/EngineX-OS/internal/testfixture"
 	"github.com/Cd1s/EngineX-OS/pkg/bridge"
 	"github.com/Cd1s/EngineX-OS/pkg/rbstate"
+	"github.com/Cd1s/EngineX-OS/pkg/rekordbox"
 )
 
 const memoryCueANLZ = "PIONEER/USBANLZ/P001/ANLZ0000"
@@ -248,5 +250,36 @@ func TestMemoryCuesThroughBridgeSnapshot(t *testing.T) {
 	}
 	if got := memoryCueGet(t, s, file); !reflect.DeepEqual(got, first) {
 		t.Fatalf("without export.pdb: %+v, want %+v", got, first)
+	}
+}
+
+// A memory cue carries the colour rekordbox gives it: one of its eight colour IDs, or the
+// cue's own RGB. One without a colour has none (the deck draws its default), and a hot cue
+// on the same time is not in the list.
+func TestMemoryCueColorsAndNames(t *testing.T) {
+	a := &rekordbox.Analysis{Cues: []rekordbox.Cue{
+		{TimeMS: 8000, Name: "Outro", ColorID: 8},
+		{TimeMS: 1000, Name: "Intro", ColorID: 1},
+		{TimeMS: 2000, Name: "Up", ColorID: 2},
+		{TimeMS: 3000, Name: "Down", ColorID: 7},
+		{TimeMS: 4000, Name: "Chorus", ColorID: 5},
+		{TimeMS: 5000, Name: "Plain"},
+		{TimeMS: 6000, Name: "Own", Color: [4]byte{255, 0x12, 0x34, 0x56}, ColorID: 2},
+		{TimeMS: 7000, Name: "Out of range", ColorID: 9},
+		{TimeMS: 1000, Name: "Hot A", HotCue: 1, ColorID: 3},
+	}}
+	got := memoryCuesOf(a, 0)
+	want := []MemoryCue{
+		{TimeMS: 1000, Name: "Intro", Color: "#ff007f"},
+		{TimeMS: 2000, Name: "Up", Color: "#ff0000"},
+		{TimeMS: 3000, Name: "Down", Color: "#0000ff"},
+		{TimeMS: 4000, Name: "Chorus", Color: "#00ff00"},
+		{TimeMS: 5000, Name: "Plain"},
+		{TimeMS: 6000, Name: "Own", Color: "#123456"},
+		{TimeMS: 7000, Name: "Out of range"},
+		{TimeMS: 8000, Name: "Outro", Color: "#7f00ff"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("memory cues:\n got %+v\nwant %+v", got, want)
 	}
 }
