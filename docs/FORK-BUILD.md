@@ -517,6 +517,27 @@ hoogte per band volgt de EQ-knop. Journaal: `EngineX output waveform deck= statu
 per geladen nummer en `EngineX output waveform paints= ms_avg= ms_max=` per seconde
 tekenen. Bevat ook 102.
 
+### Het bundel `fork c1618874`, versie 5.4.0.3.104 (18-12-2026, niet geflasht)
+
+Map `out/fork/bundle/fork-c1618874/` in de worktree `EngineX-OS-load-errors` (branch
+`stream-load-errors`, op `memory-cues`). Zelfde recept als 103, met `--build-tag "fork c1618874"`
+voor de pack en dezelfde `enginex-avdec`.
+
+| bestand | bytes | sha256 |
+| --- | --- | --- |
+| `SCLIVE4-5.4.0.3.104-EngineX-OS-Denon-SC-LIVE-4-JP21-Update.img` | 15.968.474 | `7ef4a123db1f3a3efb498dbbd47205a4ab89081355bcc4ea58e5fd6842ab1317` |
+| `SCLIVE4-5.4.0.3.104-EngineX-OS-Data-Bundle.tar.gz` | 15.968.346 | `dde4e965741db00009b3fcc6447427ae34c06e58588f113aaae8f05b27cf774c` |
+
+**De melding bij een streamnummer dat niet laadt.** Engine toonde alleen "Failed to load track:
+File may be corrupt or format is unsupported." De oorzaak stond in het journal van stream-sync. Nu
+bewaart stream-sync de laatste mislukte load (`pkg/webui/load_notice.go`) en geeft hem een keer af
+op `POST /v1/enginex/load-notice/take`; de gepatchte `FileLoadErrorMessageBox.qml` haalt hem op voor
+hij de stock-prompt plaatst. Geen melding, 204 of geen antwoord binnen 1,5 s: de stocktekst.
+
+Journaal: `stream-sync: load track= provider= step=notice kind=` bij de fout, en
+`EngineX load notice deck= kind= track=` als het deck hem toont. Nagekeken in het bundel: de suite
+draagt `fork c1618874` en de route, de pack heeft de patch in alle vier de talen.
+
 ### SSH op de speler (gelezen in de officiële image en in de code, niet op de speler gedaan)
 
 Er is al een mechanisme: de kaart "SSH access" in de webconsole (`GET/POST /api/ssh`). Het bundel
