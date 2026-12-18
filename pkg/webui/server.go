@@ -328,7 +328,8 @@ type Server struct {
 	scopeAtom            atomic.Value
 	libraryAnalysis      *libraryAnalysisManager
 	liveStems            *liveStemsService
-	instantStemsOn       atomic.Bool // the saved Instant Stems switch, for the settings view (no lock)
+	instantStemsOn       atomic.Bool   // the saved Instant Stems switch, for the settings view (no lock)
+	loadNotices          loadNoticeBox // why the last streamed track did not load, for the deck (load_notice.go)
 }
 
 func New(cfg Config, jobs *Jobs) *Server {

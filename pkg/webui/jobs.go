@@ -646,11 +646,11 @@ func (j *Jobs) StreamAppleMusic(wait context.Context, session string, t provider
 	lookup = j.applemusic
 	j.mu.Unlock()
 	if lookup == nil {
-		return finish("", errors.New("applemusic: download helper is not configured"))
+		return finish("", errAppleMusicHelper)
 	}
 	am := lookup()
 	if am == nil {
-		return finish("", errors.New("applemusic: download helper is not configured"))
+		return finish("", errAppleMusicHelper)
 	}
 	stream, err := am.OpenDownload(ctx, t)
 	if err != nil {
@@ -966,7 +966,7 @@ func (j *Jobs) acquire(ctx context.Context, session string, t providers.Track, g
 			ready := j.deezerReady
 			j.mu.Unlock()
 			if ready != nil && !ready() {
-				return providers.Track{}, nil, errors.New("deezer: please scan QR code on the deck and enter your Deezer ARL first")
+				return providers.Track{}, nil, errDeezerLogin
 			}
 			return providers.Track{}, nil, err
 		}
@@ -1012,7 +1012,7 @@ func (j *Jobs) fromNeteaseMode(ctx context.Context, session string, t providers.
 	}
 	if n == nil {
 		if len(failures) == 0 {
-			return providers.Track{}, nil, errors.New("netease: log in to NetEase Cloud Music on the deck first")
+			return providers.Track{}, nil, errNeteaseLogin
 		}
 		return providers.Track{}, nil, errors.Join(failures...)
 	}
@@ -1038,7 +1038,7 @@ func (j *Jobs) fromAppleMusic(ctx context.Context, t providers.Track) (*deemixcl
 			return j.downloadAppleMusic(ctx, am, t, name)
 		}
 	}
-	return nil, errors.New("applemusic: download helper is not configured")
+	return nil, errAppleMusicHelper
 }
 
 func (j *Jobs) downloadAppleMusic(ctx context.Context, am *providers.AppleMusic, t providers.Track, name string) (*deemixclient.Download, error) {
@@ -1114,6 +1114,18 @@ func (j *Jobs) acquireSoundCloud(ctx context.Context, session string, t provider
 
 var errNoOtherService = errors.New("no other logged-in service has this track")
 
+// Causes the deck's load notice names (load_notice.go).
+var (
+	errDeezerLogin            = errors.New("deezer: please scan QR code on the deck and enter your Deezer ARL first")
+	errNeteaseLogin           = errors.New("netease: log in to NetEase Cloud Music on the deck first")
+	errAppleMusicHelper       = errors.New("applemusic: download helper is not configured")
+	errSoundCloudNotConnected = errors.New("soundcloud: not connected")
+	errBeatportNotConnected   = errors.New("beatport: not connected")
+	errDurationDiffers        = errors.New("download duration differs from matched recording by more than 15 seconds")
+	errDownloadQueueFull      = errors.New("download queue full")
+	errJobHistoryFull         = errors.New("job history full")
+)
+
 // fromLoggedInServices matches only services the user has connected, keeping
 // the requesting provider's cache identity.
 func (j *Jobs) fromLoggedInServices(ctx context.Context, session string, t providers.Track, guest bool, name string, progress func(deemixclient.QueueStatus)) (*deemixclient.Download, error) {
@@ -1150,12 +1162,14 @@ func (j *Jobs) acquireSpotify(ctx context.Context, session string, t providers.T
 		sources = []string{"deezer", "netease", "beatport", "applemusic", "soundcloud"}
 	}
 	var failure error
+	var failures []sourceFailure
 	for _, service := range sources {
 		dl, err := j.matchAudioSource(ctx, session, t, guest, name, service, progress)
 		if err == nil {
 			return dl, nil
 		}
 		failure = err
+		failures = append(failures, sourceFailure{Source: service, Err: err})
 		// With "auto" the caller only gets spotifyPlaybackHint: the log is the one place
 		// that says why each service did not deliver.
 		log.Printf("stream-sync: spotify track=%s source=%s step=match result=failed cause=%q", t.ID, service, logCause(err))
@@ -1164,9 +1178,10 @@ func (j *Jobs) acquireSpotify(ctx context.Context, session string, t providers.T
 		}
 	}
 	if source != "auto" {
-		return nil, fmt.Errorf("spotify: %s is not logged in or has no playable match / 所选音源 %s 未登录或没有可播放的匹配曲目: %w", source, source, failure)
+		return nil, &spotifyMatchError{Selected: source, Failures: failures, err: fmt.Errorf("spotify: %s is not logged in or has no playable match / 所选音源 %s 未登录或没有可播放的匹配曲目: %w", source, source, failure)}
 	}
-	return nil, errors.New(spotifyPlaybackHint)
+	// The text stays spotifyPlaybackHint; the deck's load notice reads the failures.
+	return nil, &spotifyMatchError{Failures: failures, err: errors.New(spotifyPlaybackHint)}
 }
 
 // matchAudioSource never falls back outside the selected service.
@@ -1398,7 +1413,7 @@ func (j *Jobs) fromSoundCloud(ctx context.Context, t providers.Track) (*deemixcl
 		if cached != nil {
 			return cached, nil
 		}
-		return nil, errors.New("soundcloud: not connected")
+		return nil, errSoundCloudNotConnected
 	}
 	media, err := s.Media(ctx, t.ID, lossless)
 	if err != nil {
@@ -1450,7 +1465,7 @@ func (j *Jobs) fromBeatport(ctx context.Context, t providers.Track) (*deemixclie
 		if cached != nil {
 			return cached, nil
 		}
-		return nil, errors.New("beatport: not connected")
+		return nil, errBeatportNotConnected
 	}
 	location, ext, err := b.Download(ctx, t.ID, lossless)
 	// AAC again would be no better than the file already on disk.
@@ -1746,7 +1761,7 @@ func (j *Jobs) submitLocked(session string, t providers.Track, playlist string, 
 		old := j.order[0]
 		s := j.items[old].State
 		if s != "done" && s != "error" {
-			return Job{}, errors.New("job history full")
+			return Job{}, errJobHistoryFull
 		}
 		delete(j.items, old)
 		delete(j.results, old)
@@ -1761,7 +1776,7 @@ func (j *Jobs) submitLocked(session string, t providers.Track, playlist string, 
 	default:
 		delete(j.items, job.ID)
 		j.order = j.order[:len(j.order)-1]
-		return Job{}, errors.New("download queue full")
+		return Job{}, errDownloadQueueFull
 	}
 }
 func (j *Jobs) List() []Job {
@@ -1858,7 +1873,7 @@ func (j *Jobs) run(ctx context.Context, v Job, t *resourceguard.Throttle) error 
 		return errors.New("download format changed after quality inspection")
 	}
 	if matched.DurationMS > 0 && math.Abs(res.Duration*1000-float64(matched.DurationMS)) > maxDurationGapMS {
-		return errors.New("download duration differs from matched recording by more than 15 seconds")
+		return errDurationDiffers
 	}
 	// What the deck measured replaces the preview shown in lists.
 	if j.bpm != nil {

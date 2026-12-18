@@ -9468,6 +9468,54 @@ SERVICES_MAIN = """
 	}
 """
 
+# A streamed track that does not load gets Engine's own warning, "File may be corrupt or
+# format is unsupported.", while stream-sync knows the real cause (18-12-2026: Spotify
+# over Beatport, no recording of the same length). The stock prompt stays the one
+# mechanism: before posting it, the deck takes stream-sync's last failure once
+# (POST /v1/enginex/load-notice/take, pkg/webui/load_notice.go) and shows that text.
+# 204 or no answer within 1.5 s: the stock text, as before.
+LOAD_NOTICE_FIELDS = """
+            id: scLoadBox
+            property var scLoadPrompt: null
+            property var scLoadAsk: null
+            // Posts the waiting prompt once: with stream-sync's text when there is one.
+            function scLoadPost(notice) {
+                const m = scLoadPrompt
+                if (!m) return
+                scLoadPrompt = null
+                scLoadWait.stop()
+                if (scLoadAsk) { scLoadAsk.onreadystatechange = null; scLoadAsk.abort(); scLoadAsk = null }
+                if (notice && typeof notice.message === "string" && notice.message !== "") {
+                    m.message = notice.message
+                    console.warn("EngineX load notice deck=" + modelData + " kind=" + notice.kind + " track=" + notice.track)
+                }
+                PlanckGUI.views.prompts.post(m)
+            }
+            function scLoadNotice(m) {
+                scLoadPost(null) // a prompt still waiting goes first, with the stock text
+                scLoadPrompt = m
+                const x = new XMLHttpRequest()
+                scLoadAsk = x
+                x.onreadystatechange = function() {
+                    if (x.readyState !== 4 || scLoadAsk !== x) return
+                    scLoadAsk = null
+                    let notice = null
+                    if (x.status === 200) {
+                        try { notice = JSON.parse(x.responseText) } catch (e) {}
+                    }
+                    scLoadPost(notice)
+                }
+                x.open("POST", "http://127.0.0.1:8080/v1/enginex/load-notice/take")
+                x.send()
+                scLoadWait.restart()
+            }
+            Timer {
+                id: scLoadWait
+                interval: 1500
+                onTriggered: scLoadBox.scLoadPost(null)
+            }
+"""
+
 USB_PREPARING_BANNER = """
 		// Like stock RetryingHint.qml: passive feedback. Modal prompts.post would
 		// steal live playback controls and focus (#142).
@@ -15252,6 +15300,12 @@ def edits(dev: bool):
             scSaveLighting(false)
         }''')],
         # The flag is still cleared, which is what pressing "Ok" would do.
+        ROOT + "Items/MessageBoxes/FileLoadErrorMessageBox.qml": [
+            ('                "/Engine/Deck%1/Track/ShowFileLoadError".arg(modelData)\n            )\n',
+             '                "/Engine/Deck%1/Track/ShowFileLoadError".arg(modelData)\n            )\n' + LOAD_NOTICE_FIELDS),
+            ("                    PlanckGUI.views.prompts.post(messageObject)\n",
+             "                    scLoadBox.scLoadNotice(messageObject)\n"),
+        ],
         ROOT + "Items/MessageBoxes/ImproperDeviceEjectMessageBox.qml": [(
             "      let messageObject = {", "      Planck.librarianController.deviceEjectedImproperly = false\n      return\n      let messageObject = {")],
         # The hook already admits every filesystem type (0x1897dcc / 0x1a28e04), yet an

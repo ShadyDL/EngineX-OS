@@ -625,6 +625,7 @@ func newTidalGateway(s *Server) *tidalGateway {
 	g.mux.HandleFunc("POST /v1/enginex/hotcues", s.handleHotCues)
 	g.mux.HandleFunc("GET /v1/enginex/memory-cues", s.handleMemoryCues)
 	g.mux.HandleFunc("GET /v1/enginex/band-peaks", s.handleBandPeaks)
+	g.mux.HandleFunc("POST /v1/enginex/load-notice/take", s.handleLoadNoticeTake)
 	g.mux.HandleFunc("POST /v1/enginex/track-metadata", s.handleTrackMetadata)
 	g.mux.HandleFunc("GET /v1/enginex/bluetooth", s.handleBluetooth)
 	g.mux.HandleFunc("POST /v1/enginex/bluetooth", s.handleBluetooth)
@@ -3458,6 +3459,7 @@ func (g *tidalGateway) stream(w http.ResponseWriter, r *http.Request) {
 		p, err := g.s.jobs.StreamAppleMusic(r.Context(), ref.session, ref.track, ref.guest, ref.gen, write, flush)
 		if err != nil {
 			log.Printf("stream-sync: load track=%d provider=%s step=stream result=failed elapsed=%s canceled=%t error_type=%T cause=%q", id, ref.track.Provider, time.Since(started).Round(time.Millisecond), r.Context().Err() != nil, err, logCause(err))
+			g.s.noteLoadFailure(id, ref.track.Provider, err, r.Context().Err() != nil)
 			if wrote {
 				return
 			}
@@ -3481,6 +3483,7 @@ func (g *tidalGateway) stream(w http.ResponseWriter, r *http.Request) {
 	p, err := g.s.jobs.FetchAt(r.Context(), ref.session, ref.track, ref.guest, ref.gen)
 	if err != nil {
 		log.Printf("stream-sync: load track=%d provider=%s step=stream result=failed elapsed=%s canceled=%t error_type=%T cause=%q", id, ref.track.Provider, time.Since(started).Round(time.Millisecond), r.Context().Err() != nil, err, logCause(err))
+		g.s.noteLoadFailure(id, ref.track.Provider, err, r.Context().Err() != nil)
 		fail(w, fetchFailStatus(err), err)
 		return
 	}
