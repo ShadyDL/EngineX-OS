@@ -90,8 +90,12 @@ func (s *steps) done(name, format string, args ...any) {
 	s.last = now
 }
 
+// windowNow is the clock the window's plans are made with. Tests set it forward to have a window with little time left
+// by the plan, while the work it does start still has all the time a busy test machine needs.
+var windowNow = time.Now
+
 func before(limit time.Time, d time.Duration) bool {
-	return limit.IsZero() || !time.Now().Add(d).After(limit)
+	return limit.IsZero() || !windowNow().Add(d).After(limit)
 }
 
 func (s *steps) must(d time.Duration) bool { return before(s.owed, d) }
@@ -136,7 +140,7 @@ func (w work) cost() time.Duration {
 
 // fits reports that the work ends spare before the kill. A run by hand has no kill.
 func (s *steps) fits(w work) bool {
-	return s.kill.IsZero() || !time.Now().Add(w.cost()).After(s.kill.Add(-spare))
+	return s.kill.IsZero() || !windowNow().Add(w.cost()).After(s.kill.Add(-spare))
 }
 
 // exportWork is the reading of these export files, the view of their tracks and the reading of a
@@ -267,26 +271,26 @@ func writableLibrary(mount string) bool {
 	return syscall.Statfs(filepath.Join(mount, "Engine Library"), &st) == nil && st.Flags&rdonly == 0
 }
 
-// libraryUUID reads Information.uuid of dir/m.db; "" when there is no library or a cut left a
-// journal beside it.
-func libraryUUID(dir string) string {
+// libraryLook reads Information.uuid of dir/m.db ("" when there is no library or a cut left a journal beside it), and whether
+// songs of an earlier import wait for their stars (stars.go).
+func libraryLook(dir string) (id string, bareStars bool) {
 	p := filepath.Join(dir, "m.db")
 	if st, err := os.Stat(p); err != nil || st.Size() == 0 {
-		return ""
+		return "", false
 	}
 	if st, err := os.Stat(p + "-journal"); err == nil && st.Size() > 0 {
-		return ""
+		return "", false
 	}
 	db, err := openRO(p, 2000)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	defer db.Close()
-	var id string
 	if db.QueryRow(`SELECT uuid FROM Information`).Scan(&id) != nil {
-		return ""
+		return "", false
 	}
-	return strings.TrimSpace(id)
+	_ = db.QueryRow(`SELECT EXISTS(SELECT 1 ` + enginedb.BareStars + `)`).Scan(&bareStars)
+	return strings.TrimSpace(id), bareStars
 }
 
 // ConvertAtMount is one window: it makes the stick's Engine library what its rekordbox libraries
@@ -374,6 +378,9 @@ func ConvertAtMount(ctx context.Context, mount string, o MountOptions) (res Moun
 	if !swapped && (swapDeadline || deadlineReached()) {
 		return stopAtDeadline()
 	}
+	// Before the work that can take the rest of the window, and in every window, whichever way it
+	// goes on from here (#505). The bridge takes such an edit like one made on the deck.
+	queuedEdits(ctx, mount, st)
 	if !swapped && st.more(applyReserve) {
 		n, e := applyANLZ(ctx, mount, dir, stamp, o.OnDemand)
 		if e != nil {
@@ -402,7 +409,36 @@ func ConvertAtMount(ctx context.Context, mount string, o MountOptions) (res Moun
 		}()
 	}
 	unchanged := headErr == nil && head.Stamp == stamp && head.Rules == rbstate.Rules && errors.Is(nextErr, os.ErrNotExist) &&
-		!o.Full && o.SmartMatch == 0 && libraryUUID(dir) == head.LibraryUUID
+		!o.Full && o.SmartMatch == 0
+	bareStars := false
+	if unchanged {
+		var id string
+		id, bareStars = libraryLook(dir)
+		unchanged = id == head.LibraryUUID
+	}
+	if unchanged && (head.CuesOwed || len(cuesOwedOn(dir, head.LibraryUUID)) > 0) {
+		unchanged = false
+		if head.Pending.None() && !swapped && st.fits(work{load: head.Tracks, commits: 1, tracks: head.Tracks}) {
+			if err = settleOwedAtMount(ctx, mount, dir, o, st, &res); err != nil {
+				if errors.Is(err, errWindowDeadline) || deadlineReached() {
+					return stopAtDeadline()
+				}
+				return res, err
+			}
+			head, headErr = rbstate.ReadHeader(dir)
+			unchanged = headErr == nil
+		}
+	} else if unchanged && bareStars && !swapped && st.fits(work{load: head.Tracks, commits: 2, tracks: head.Tracks}) {
+		// Without the time for it the stick is shown as it is, and the next insert does it.
+		if err = settleOwedAtMount(ctx, mount, dir, o, st, &res); err != nil {
+			if errors.Is(err, errWindowDeadline) || deadlineReached() {
+				return stopAtDeadline()
+			}
+			return res, err
+		}
+		head, headErr = rbstate.ReadHeader(dir)
+		unchanged = headErr == nil
+	}
 	st.done("stat", "%d export files, snapshot %v, unchanged %v", len(files), headErr == nil, unchanged)
 	onDemandPendingRepairOnly := o.OnDemand && !head.Pending.None() && head.Pending.Rows == 0 && !head.Pending.Lists && !head.Pending.Verify
 	if unchanged && (head.Pending.None() || onDemandPendingRepairOnly) {
@@ -426,7 +462,7 @@ func ConvertAtMount(ctx context.Context, mount string, o MountOptions) (res Moun
 		if unchanged && o.OnDemand && head.Pending.Perf > 0 && !deadlineReached() {
 			// Rows filled under other rules that a window had no time for (#318): the stock
 			// repair below would count them settled; a window gives them their stub back.
-			if snap, lerr := rbstate.Load(dir); lerr == nil && snap.LibraryUUID == head.LibraryUUID && staleRulesWork(snap) > 0 {
+			if snap, lerr := rbstate.Load(dir); lerr == nil && snap.LibraryUUID == head.LibraryUUID && (staleRulesWork(snap) > 0 || snapshotOwesCues(snap)) {
 				unchanged = false
 			}
 		}
@@ -452,7 +488,7 @@ func ConvertAtMount(ctx context.Context, mount string, o MountOptions) (res Moun
 					log.Printf("rb-bridge: silent ANLZ verification not started: %v", e)
 				}
 			}
-			res.Bypassed = res.Applied == 0
+			res.Bypassed = res.Applied == 0 && res.Updated == 0
 			return res, nil
 		}
 	}
@@ -600,8 +636,41 @@ func ConvertAtMount(ctx context.Context, mount string, o MountOptions) (res Moun
 
 var fixMP3Grids = enginedb.FixMP3Grids // a variable for the test of its budget
 
-// chores are the upkeep every mount does while it has time: the library edits the Web Console
-// queued while Engine had the library open, and the MP3 grids an early build wrote. The grid fix
+// queuedEdits applies the library edits the Web Console queued while Engine had the library open.
+// The DJ asked for them, so they are not optional work: they get the window's time up to its last
+// commit. They had half a second of what was left at the end of a quiet insertion, which a large
+// queue never fitted, and no time at all in the windows that import, swap or leave work to the job.
+func queuedEdits(ctx context.Context, mount string, st *steps) {
+	if !enginedb.HasPending(mount) {
+		return
+	}
+	ectx, cancel := ctx, context.CancelFunc(func() {})
+	if !st.owed.IsZero() {
+		ectx, cancel = context.WithDeadline(ctx, st.owed)
+	}
+	defer cancel()
+	r, err := enginedb.ApplyPendingEdits(ectx, mount)
+	if r.Left.Total() > 0 {
+		if e := enginedb.NotePending(ctx, mount, r.Why, r.Detail); e != nil {
+			log.Printf("rb-bridge: why queued edits wait was not noted on the drive: %v", e)
+		}
+	}
+	st.done("queued edits", "%d applied, %d left%s", r.Applied, r.Left.Total(), whyLeft(r, err))
+}
+
+func whyLeft(r enginedb.PendingResult, err error) string {
+	switch {
+	case err != nil:
+		return ": " + err.Error()
+	case r.Why == "":
+		return ""
+	case r.Detail != "":
+		return ": " + r.Why + ", " + r.Detail
+	}
+	return ": " + r.Why
+}
+
+// chores are the upkeep every mount does while it has time: the MP3 grids an early build wrote. The grid fix
 // reads every row of a library that has no stamp of it: on a cold stick that grows with the
 // library (1.6 s for 20,000 tracks, 6.5 s when the rows lie scattered) and its own budget does not
 // stop a statement. So it is stopped: after half a second in the insert of an unchanged stick,
@@ -621,17 +690,7 @@ func chores(ctx context.Context, mount string, st *steps, insert bool) {
 	if budget <= 0 {
 		return
 	}
-	pctx, pcancel := context.WithTimeout(ctx, budget)
-	if n, err := enginedb.ApplyPending(pctx, mount); err != nil && pctx.Err() == nil {
-		log.Printf("rb-bridge: queued library edits not applied: %v", err)
-	} else if n > 0 {
-		log.Printf("rb-bridge: applied %d queued library edits", n)
-	}
-	pcancel()
-	if !st.optional.IsZero() {
-		budget = min(budget, time.Until(st.optional))
-	}
-	if budget <= 0 || ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return
 	}
 	stop, cancel := context.WithTimeout(ctx, budget)

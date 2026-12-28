@@ -1,6 +1,6 @@
 /* Registry of all fourteen ColorFX processors: one include, one factory.
  *
- * union cfx_any is a slot big enough for any effect (static storage of a channel's current effect). Its size is the
+ * union cfx_any is a slot big enough for any effect (one bank of a channel, taken when it first plays a style). Its size is the
  * largest effect struct, so growing one effect grows every slot: keep delay lines no longer than the effect needs. */
 #ifndef CFX_ALL_H
 #define CFX_ALL_H

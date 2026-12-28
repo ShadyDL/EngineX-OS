@@ -394,7 +394,8 @@ func TestAppleMusicHeadStreamDoesNotStreamBody(t *testing.T) {
 
 // TestTidalRealAuthDecidesRoutingOfRegisteredGatewayTrack discriminates real-auth routing from the
 // unregistered-track case above: the same registered NetEase gateway row is served locally while the
-// deck holds no real TIDAL login, and is proxied upstream only once a real login is stored.
+// deck holds no real TIDAL login, and its number is proxied upstream only once a real login is stored and TIDAL has listed a track of its
+// own under it (#513: without that the row played TIDAL's song).
 func TestTidalRealAuthDecidesRoutingOfRegisteredGatewayTrack(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -403,9 +404,14 @@ func TestTidalRealAuthDecidesRoutingOfRegisteredGatewayTrack(t *testing.T) {
 	}{{"no real auth serves the gateway row locally", false, false}, {"real auth proxies upstream", true, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			var hits atomic.Int32
+			var id int64
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				hits.Add(1)
 				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/v1/playlists/mine/items" {
+					fmt.Fprintf(w, `{"items":[{"id":%d,"title":"TIDAL's own","trackNumber":1,"audioQuality":"LOSSLESS"}]}`, id)
+					return
+				}
+				hits.Add(1)
 				_, _ = w.Write([]byte(`{"upstream":true}`))
 			}))
 			defer upstream.Close()
@@ -420,11 +426,22 @@ func TestTidalRealAuthDecidesRoutingOfRegisteredGatewayTrack(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			id := s.tidal.addTrack(trackRef{track: providers.Track{ID: "1901371647", Title: "t", Artist: "a", Provider: "netease"}})
-			req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/v1/tracks/%d/playbackinfopostpaywall/v4?playbackmode=OFFLINE", id), nil)
-			req.Host, req.RemoteAddr = "127.0.0.1:8080", "127.0.0.1:41000"
-			w := httptest.NewRecorder()
-			s.ServeHTTP(w, req)
+			id = s.tidal.addTrack(trackRef{track: providers.Track{ID: "1901371647", Title: "t", Artist: "a", Provider: "netease"}})
+			ask := func(target string) *httptest.ResponseRecorder {
+				req := httptest.NewRequest(http.MethodGet, target, nil)
+				req.Host, req.RemoteAddr = "127.0.0.1:8080", "127.0.0.1:41000"
+				w := httptest.NewRecorder()
+				s.ServeHTTP(w, req)
+				return w
+			}
+			load := fmt.Sprintf("/v1/tracks/%d/playbackinfopostpaywall/v4?playbackmode=OFFLINE", id)
+			if tc.realLogin {
+				if w := ask(load); hits.Load() != 0 || w.Code != http.StatusOK {
+					t.Fatalf("the NetEase row played TIDAL's song: status=%d body=%s", w.Code, w.Body.String())
+				}
+				ask("/v1/playlists/mine/items")
+			}
+			w := ask(load)
 			if got := hits.Load() > 0; got != tc.wantProxy {
 				t.Fatalf("upstream hit=%v want %v (status=%d body=%s)", got, tc.wantProxy, w.Code, w.Body.String())
 			}

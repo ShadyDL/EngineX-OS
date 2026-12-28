@@ -78,12 +78,17 @@ func (s *Server) handleLiveStems(w http.ResponseWriter, r *http.Request) {
 
 // liveStemsDecks is how many decks of this board may hold a track at once: the live
 // scheduler sizes each deck's ring so that all of them fit its shared memory budget.
-// An unknown board counts as four, which fits everywhere.
+// Any unknown board (empty or absent from imagePrefixes) counts as four, which fits everywhere.
 func liveStemsDecks(board string) int {
 	if board == "" || fourDeckBoards[board] {
 		return 4
 	}
-	return 2
+	for _, known := range imagePrefixes {
+		if known == board {
+			return 2
+		}
+	}
+	return 4
 }
 
 func (s *Server) ensureLiveStems() *http.ServeMux {
@@ -195,18 +200,25 @@ func (s *Server) liveStemsActiveMask() uint32 {
 }
 
 func (s *Server) resolveDeckAudioPath(d deckState) string {
+	// /decks can populate Path with a shadow-display guess: a file on
+	// another volume, a stripped display suffix or a cache basename.
+	// For mixing, resolve only the reported volume and file. When that
+	// source is absent, unload live audio and keep the original mix.
+	if np := cmp.Or(d.rawNet, d.Net); strings.HasPrefix(np, "net://") {
+		data, media := strings.TrimSpace(s.cfg.DataRoot), s.cfg.MediaRoot
+		if s.shadow != nil {
+			data, media = cmp.Or(data, s.shadow.dataRoot), cmp.Or(media, s.shadow.mediaRoot)
+		}
+		p := netPathFile(np, cmp.Or(data, shadowDataRoot), cmp.Or(media, s.mediaRoot()))
+		if regularAudioFile(p) {
+			return p
+		}
+		return ""
+	}
 	if p := strings.TrimSpace(d.Path); p != "" {
 		return p
 	}
 	if d.Net != "" {
-		if s.shadow != nil {
-			if p := resolveNetPathFile(d.Net, s.shadow.dataRoot, s.shadow.mediaRoot, true); p != "" {
-				return p
-			}
-		}
-		if p := resolveNetPathFile(d.Net, cmp.Or(strings.TrimSpace(s.cfg.DataRoot), shadowDataRoot), s.mediaRoot(), true); p != "" {
-			return p
-		}
 		if s.tidal != nil {
 			if p := s.tidal.streamedFile(d.Net); p != "" {
 				return p

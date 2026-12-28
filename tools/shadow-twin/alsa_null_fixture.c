@@ -46,6 +46,7 @@ int snd_ctl_open(void **ctl, const char *name, int mode) {
     (void)mode;
     if (denied(name)) return -19;
     *ctl = (void *)0x171;
+    if (name && !strncmp(name, "hw:", 3) && atoi(name + 3) > 1) *ctl = (void *)(uintptr_t)(0x171 + atoi(name + 3));
     return 0;
 }
 
@@ -54,9 +55,10 @@ int snd_ctl_close(void *ctl) {
     return 0;
 }
 
+static __thread int asked_card; /* the card this thread asked about last: Engine reads its answer at once */
 int snd_ctl_card_info(void *ctl, void *info) {
-    (void)ctl;
     (void)info;
+    asked_card = (int)((uintptr_t)ctl - 0x171);
     return 0;
 }
 
@@ -66,6 +68,15 @@ const char *snd_ctl_card_info_get_name(const void *info) {
 }
 
 const char *snd_ctl_card_info_get_components(const void *info) {
+    /* The displays in the jog wheels (CTLSEQ_DISPLAY1 and 2 of controller-seq-fixture.c) are cards 2 and 3; Engine knows them by their USB number. */
+    static __thread char usb[16];
+    char key[32];
+    snprintf(key, sizeof key, "CTLSEQ_DISPLAY%d", asked_card - 1);
+    const char *display = asked_card > 1 ? getenv(key) : NULL, *number = display ? strrchr(display, '|') : NULL;
+    if (number) {
+        snprintf(usb, sizeof usb, "USB1cc5:%.4s", number + 1);
+        return usb;
+    }
     (void)info;
     const char *c = getenv("SBX_COMPONENTS");
     return c && *c ? c : "USB15e4:0001";
@@ -144,6 +155,57 @@ static void trace_block(const int32_t *data, unsigned long frames) {
 }
 #endif
 
+/* SBX_TRACE=<file>: what is really played. One record per written block: when, and for each stereo pair of outputs the peak and the
+ * number of upward zero crossings of its left channel, so a test tone tells which track is heard. The file is a ring; its first
+ * record holds the number of blocks written so far, the block length and the rate. */
+#include <sys/mman.h>
+#define TRACE_PAIRS 4
+#define TRACE_BLOCKS 131072
+struct sound_block { uint64_t us; uint32_t peak[TRACE_PAIRS], up[TRACE_PAIRS]; };
+static struct sound_block *sound;
+static snd_pcm_t *sound_pcm;
+static snd_pcm_t *usb_pcm[2]; /* the 64-bit models' USB audio towards a computer: not what the DJ hears */
+static unsigned sound_channels;
+static int32_t sound_last[TRACE_PAIRS];
+
+static void sound_open(snd_pcm_t *pcm, unsigned channels) {
+    const char *name = getenv("SBX_TRACE");
+    if (!name || !*name) return;
+    if (!sound) {
+        size_t len = (TRACE_BLOCKS + 1) * sizeof(*sound);
+        int fd = open(name, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd >= 0 && !ftruncate(fd, (off_t)len)) {
+            void *m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (m != MAP_FAILED) sound = m;
+        }
+        if (fd >= 0) close(fd);
+    }
+    sound_channels = channels;
+    sound_pcm = sound ? pcm : NULL;
+}
+
+static void sound_block(const int32_t *data, unsigned long frames, unsigned rate) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    struct sound_block b = { .us = (uint64_t)ts.tv_sec * 1000000 + (uint64_t)ts.tv_nsec / 1000 };
+    unsigned pairs = sound_channels / 2 < TRACE_PAIRS ? sound_channels / 2 : TRACE_PAIRS;
+    for (unsigned p = 0; p < pairs; p++) {
+        const int32_t *s = data + p * 2;
+        for (unsigned long i = 0; i < frames; i++, s += sound_channels) {
+            uint32_t l = s[0] < 0 ? 0u - (uint32_t)s[0] : (uint32_t)s[0], r = s[1] < 0 ? 0u - (uint32_t)s[1] : (uint32_t)s[1];
+            if (l > b.peak[p]) b.peak[p] = l;
+            if (r > b.peak[p]) b.peak[p] = r;
+            if (sound_last[p] < 0 && s[0] >= 0) b.up[p]++;
+            sound_last[p] = s[0];
+        }
+    }
+    uint64_t n = sound[0].us;
+    sound[1 + n % TRACE_BLOCKS] = b;
+    sound[0].peak[0] = (uint32_t)frames;
+    sound[0].peak[1] = rate;
+    __atomic_store_n(&sound[0].us, n + 1, __ATOMIC_RELEASE);
+}
+
 static unsigned hw_rate_hz = 96000;
 static unsigned clock_hz = 48000;
 
@@ -154,11 +216,13 @@ int snd_pcm_hw_params(snd_pcm_t *pcm, void *params) {
     int (*get_ch)(const void *, unsigned *) = dlsym(RTLD_NEXT, "snd_pcm_hw_params_get_channels");
     int rc = real_hw(pcm, params), dir = 0;
     unsigned r = 0, ch = 0;
-    if (rc >= 0 && get_rate && get_rate(params, &r, &dir) >= 0 && r) {
+    int usb = pcm == usb_pcm[0] || pcm == usb_pcm[1];
+    if (rc >= 0 && !usb && get_rate && get_rate(params, &r, &dir) >= 0 && r) {
         hw_rate_hz = r;
     }
     clock_hz = env_uint("SBX_CLOCK_HZ", 48000);
     if (get_ch) get_ch(params, &ch);
+    if (rc >= 0 && !usb && ch >= 2 && get_stream && get_stream(pcm) == 0) sound_open(pcm, ch);
 #ifdef LSW_PLAY
     int (*format)(const void *, int *) = dlsym(RTLD_NEXT, "snd_pcm_hw_params_get_format");
     int fmt = -1;
@@ -187,6 +251,7 @@ int snd_pcm_hw_params(snd_pcm_t *pcm, void *params) {
 int snd_pcm_open(snd_pcm_t **pcm, const char *name, int stream, int mode) {
     int (*real_open)(snd_pcm_t **, const char *, int, int) = dlsym(RTLD_NEXT, "snd_pcm_open");
     int rc = denied(name) ? -19 : real_open(pcm, "null", stream, mode);
+    if (rc >= 0 && strstr(name, "UAC2") && stream >= 0 && stream < 2) usb_pcm[stream] = *pcm;
     fprintf(stderr, "SBXA OPEN|name=%s|stream=%d|rc=%d|\n", name, stream, rc);
     fflush(stderr);
     return rc;
@@ -268,6 +333,31 @@ static void pace_stream(int stream, snd_pcm_uframes_t frames) {
     }
 }
 
+/* SBX_MIC=<file>: what somebody says into the first input channel (S32_LE, one channel). It begins with the block after the file appears, and the file is
+ * called <file>.said when it has been heard to its end; then the next one can come. */
+static void microphone(snd_pcm_t *pcm, int32_t *buf, snd_pcm_uframes_t frames, size_t frame_bytes) {
+    static const char *path;
+    static char said[512];
+    static int fd = -1, asked;
+    if (!asked) asked = 1, path = getenv("SBX_MIC");
+    if (!path || !*path || pcm == usb_pcm[1] || frame_bytes < 4) return;
+    if (fd < 0 && (fd = open(path, O_RDONLY | O_CLOEXEC)) < 0) return;
+    int32_t block[1024];
+    const size_t step = frame_bytes / 4;
+    for (snd_pcm_uframes_t at = 0; at < frames;) {
+        const size_t want = frames - at < 1024 ? frames - at : 1024;
+        const ssize_t n = read(fd, block, want * 4) / 4;
+        for (ssize_t i = 0; i < n; i++) buf[(at + (size_t)i) * step] = block[i];
+        if (n < (ssize_t)want) {
+            close(fd);
+            fd = -1;
+            if (snprintf(said, sizeof said, "%s.said", path) < (int)sizeof said) (void)rename(path, said);
+            return;
+        }
+        at += want;
+    }
+}
+
 snd_pcm_sframes_t snd_pcm_readi(snd_pcm_t *pcm, void *buf, snd_pcm_uframes_t frames) {
     static snd_pcm_sframes_t (*real_readi)(snd_pcm_t *, void *, snd_pcm_uframes_t);
     static unsigned long n;
@@ -277,7 +367,43 @@ snd_pcm_sframes_t snd_pcm_readi(snd_pcm_t *pcm, void *buf, snd_pcm_uframes_t fra
         fprintf(stderr, "SBXA READI|pcm=%p|frames=%lu|clock_hz=%u|\n", (void *)pcm, (unsigned long)frames, clock_hz);
         fflush(stderr);
     }
-    return real_readi(pcm, buf, frames);
+    const snd_pcm_sframes_t got = real_readi(pcm, buf, frames);
+    /* The null device leaves the buffer as it was. The Mixstreams record and play with one buffer, so their microphone heard the block that was played
+     * last, headphones included, and Engine put it on Main (2026-12-24: the cue seemed to reach the audience). Nobody speaks here: silence. */
+    static snd_pcm_sframes_t (*to_bytes)(snd_pcm_t *, snd_pcm_sframes_t);
+    if (!to_bytes) to_bytes = dlsym(RTLD_NEXT, "snd_pcm_frames_to_bytes");
+    if (got > 0 && buf && to_bytes) {
+        memset(buf, 0, (size_t)to_bytes(pcm, got));
+        microphone(pcm, buf, (snd_pcm_uframes_t)got, (size_t)to_bytes(pcm, 1));
+    }
+    return got;
+}
+
+/* SBX_PCM=<file>: everything the outputs play is appended to it as it is written (interleaved S32_LE, all channels).
+ * <file>.t gets one record per block, three 64-bit numbers: the block's first frame, its length, and the CLOCK_MONOTONIC ns at
+ * which its last frame has left the card. Two units on one host have that clock in common: check_link_phase.py. */
+static void record_time(snd_pcm_uframes_t frames) {
+    static int fd = -2;
+    static uint64_t first;
+    if (fd == -2) {
+        const char *path = getenv("SBX_PCM");
+        char name[512];
+        fd = path && *path && snprintf(name, sizeof name, "%s.t", path) < (int)sizeof name ? open(name, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644) : -1;
+    }
+    const uint64_t rec[3] = {first, frames, stream_next_ns[0]};
+    if (fd >= 0) (void)!write(fd, rec, sizeof rec);
+    first += frames;
+}
+
+static void record_pcm(snd_pcm_t *pcm, const void *buf, snd_pcm_uframes_t frames) {
+    static int fd = -2;
+    static snd_pcm_sframes_t (*to_bytes)(snd_pcm_t *, snd_pcm_sframes_t);
+    if (fd == -2) {
+        const char *path = getenv("SBX_PCM");
+        fd = path && *path ? open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644) : -1;
+        to_bytes = dlsym(RTLD_NEXT, "snd_pcm_frames_to_bytes");
+    }
+    if (fd >= 0 && to_bytes) (void)!write(fd, buf, (size_t)to_bytes(pcm, (snd_pcm_sframes_t)frames));
 }
 
 snd_pcm_sframes_t snd_pcm_writei(snd_pcm_t *pcm, const void *buf, snd_pcm_uframes_t frames) {
@@ -287,7 +413,10 @@ snd_pcm_sframes_t snd_pcm_writei(snd_pcm_t *pcm, const void *buf, snd_pcm_uframe
 #ifdef LSW_PLAY
     if (pcm == play_pcm) trace_block(buf, frames);
 #endif
+    record_pcm(pcm, buf, frames);
+    if (pcm == sound_pcm) sound_block(buf, frames, hw_rate_hz < clock_hz ? hw_rate_hz : clock_hz); /* 44.1 kHz on the all-in-ones */
     pace_stream(0, frames);
+    record_time(frames);
     if (++n == 1) {
         fprintf(stderr, "SBXA WRITEI|pcm=%p|frames=%lu|clock_hz=%u|\n", (void *)pcm, (unsigned long)frames, clock_hz);
         fflush(stderr);
@@ -322,6 +451,8 @@ int _ZN19QEGLPlatformContext11swapBuffersEP16QPlatformSurface(void *ctx, void *s
     }
     return rc;
 }
+
+#include "no_draw.h"
 
 /* Engine pins both EMain and SceneGraph (plus llvmpipe software GL) to CPU 1,
  * and pins TrackLoad1 + AudioIn to CPU 2. In a dual-instance software-GL

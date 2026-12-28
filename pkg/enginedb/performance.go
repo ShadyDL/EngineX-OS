@@ -89,13 +89,24 @@ type Performance struct {
 }
 
 func put(b *bytes.Buffer, order binary.ByteOrder, v any) { _ = binary.Write(b, order, v) }
-func label(b *bytes.Buffer, s string) { // Engine uses an 8-bit UTF-8 byte length
+
+// Engine stores labels with an 8-bit UTF-8 byte length. Edits and imports
+// must truncate at the same complete character, not just the same byte.
+func cueLabelText(s string) string {
 	if len(s) > 255 {
 		s = s[:255]
 		for !utf8.ValidString(s) {
 			s = s[:len(s)-1]
 		}
 	}
+	return s
+}
+
+// CueLabelText is a cue's name as a row of Engine's holds it.
+func CueLabelText(s string) string { return cueLabelText(s) }
+
+func label(b *bytes.Buffer, s string) {
+	s = cueLabelText(s)
 	b.WriteByte(byte(len(s)))
 	b.WriteString(s)
 }
@@ -108,27 +119,68 @@ func sourceBeatMS(b rekordbox.Beat) float64 {
 // de-jittering for a genuinely straight grid but do not average out a hand
 // edit (even if every BPM label is identical).
 func beatPositionsWithOffset(beats []rekordbox.Beat, sampleRate, offsetSamples float64) []float64 {
-	if len(beats) < 2 || !(beats[0].BPM > 0) || !finiteFloat(beats[0].BPM) {
+	if len(beats) < 2 || !(beats[0].BPM > 0) || !finiteFloat(beats[0].BPM) || !steadyLabels(beats) {
 		return exactBeatPositions(beats, sampleRate, offsetSamples)
 	}
-	first := float64(beats[0].TimeMS)
-	step := 60000 / beats[0].BPM
-	span := float64(len(beats) - 1)
-	last := float64(beats[len(beats)-1].TimeMS)
-	if math.Abs(first+step*span-last) > 1 {
-		step = (last - first) / span
-	}
-	for i, b := range beats {
-		if b.SubUS != 0 || b.BPM != beats[0].BPM ||
-			math.Abs(first+float64(i)*step-float64(b.TimeMS)) > 1 {
+	for _, b := range beats {
+		if b.SubUS != 0 {
 			return exactBeatPositions(beats, sampleRate, offsetSamples)
 		}
 	}
+	step, ok := straightStep(len(beats), func(i int) float64 { return float64(beats[i].TimeMS) }, beats[0].BPM)
+	if !ok {
+		return exactBeatPositions(beats, sampleRate, offsetSamples)
+	}
+	first := float64(beats[0].TimeMS)
 	positions := make([]float64, len(beats))
 	for i := range positions {
 		positions[i] = (first+float64(i)*step)*sampleRate/1000 - offsetSamples
 	}
 	return positions
+}
+
+// steadyLabels reports that the grid names one tempo: every beat the same BPM, or every beat just what its own step of
+// whole milliseconds reads (128.21 and 127.93 for a track of 128.00). The second is how 5.4.0.4 and 5.4.0.5 wrote a grid
+// the DJ had moved on the deck back into rekordbox's files.
+func steadyLabels(beats []rekordbox.Beat) bool {
+	same, steps := true, true
+	for i, b := range beats {
+		same = same && b.BPM == beats[0].BPM
+		next := min(i+1, len(beats)-1) // the last beat has the BPM of the step before it
+		steps = steps && math.Abs(b.BPM-60000/(float64(beats[next].TimeMS)-float64(beats[next-1].TimeMS))) < 0.006
+		if !same && !steps {
+			return false
+		}
+	}
+	return true
+}
+
+// straightStep is the length in ms of every beat of a grid of n whole-ms times that is straight but for their rounding:
+// no beat is further than 1 ms from its place on the line through the first one. A line through the whole ms of one
+// steady tempo, rounded or cut off, is never further away; an edit by hand and a change of tempo are. The step of the
+// BPM label comes first, so that 128.00 stays 128.00; a label that is itself rounded drifts away over a long track, and
+// then the first and the last beat give the step.
+func straightStep(n int, ms func(int) float64, bpm float64) (float64, bool) {
+	if n < 2 {
+		return 0, false
+	}
+	first := ms(0)
+	fits := func(step float64) bool {
+		if !(step > 0) || !finiteFloat(step) {
+			return false
+		}
+		for i := n - 1; i > 0; i-- { // the last beat first: a wrong step shows there
+			if math.Abs(first+float64(i)*step-ms(i)) > 1 {
+				return false
+			}
+		}
+		return true
+	}
+	if step := 60000 / bpm; fits(step) {
+		return step, true
+	}
+	step := (ms(n-1) - first) / float64(n-1)
+	return step, fits(step)
 }
 
 func exactBeatPositions(beats []rekordbox.Beat, sampleRate, offsetSamples float64) []float64 {
@@ -349,6 +401,137 @@ func pqt2FourFour(beats []rekordbox.Beat) bool {
 	return true
 }
 
+func variableTempoLabels(beats []rekordbox.Beat) bool {
+	if len(beats) < 2 {
+		return false
+	}
+	first := beats[0].BPM
+	for _, b := range beats[1:] {
+		if b.BPM != first {
+			return true
+		}
+	}
+	return false
+}
+
+// dynamicTempoNeedsFit distinguishes rekordbox's rounded dynamic lattice from
+// an already smooth hand/continuous grid. The latter is covered by #343's
+// source-fidelity contract and should retain its exact anchors.
+func dynamicTempoNeedsFit(beats []rekordbox.Beat, timesMS []float64) bool {
+	if len(beats) < 8 || len(timesMS) != len(beats) {
+		return true
+	}
+	noisy := 0
+	valid := 0
+	for i := 1; i < len(beats); i++ {
+		dt := timesMS[i] - timesMS[i-1]
+		if dt <= 0 {
+			continue
+		}
+		valid++
+		observed := 60000 / dt
+		if math.Abs(observed-beats[i].BPM) > 0.25 {
+			noisy++
+		}
+	}
+	if valid == 0 {
+		return true
+	}
+	return noisy*8 >= valid
+}
+
+// dynamicBeatRuns ports the bounded global fit used for rekordbox dynamic grids.
+// Each segment is at most 64 beats, has a Huber timing cost (10 ms scale), and
+// may move its shared endpoints by a 4 ms lattice in [-20,20] ms. A 30 ms hard
+// cap keeps every reconstructed beat close to rekordbox while the boundary cost
+// prefers bar starts. Each segment is anchored at its source endpoints, so
+// adjacent segments are continuous without carrying a separate offset state.
+func dynamicBeatRuns(timesMS []float64, beats []rekordbox.Beat, sampleRate, offsetSamples float64) []beatRun {
+	const (
+		maxLen = 64
+		capMS  = 30.0
+		sigma  = 10.0
+	)
+	n := len(timesMS)
+	if n < 2 {
+		return nil
+	}
+
+	type predecessor struct {
+		length int
+	}
+	best := make([]float64, n)
+	back := make([]predecessor, n)
+	for i := range best {
+		best[i] = math.Inf(1)
+	}
+	best[0] = 0
+
+	for end := 1; end < n; end++ {
+		for length := 1; length <= min(maxLen, end); length++ {
+			start := end - length
+			invLength := 1.0 / float64(length)
+			span := timesMS[end] - timesMS[start]
+			step := span * invLength
+			cost := 0.0
+			valid := true
+			for i := 1; i <= length; i++ {
+				err := timesMS[start] + float64(i)*step - timesMS[start+i]
+				if math.Abs(err) > capMS {
+					valid = false
+					break
+				}
+				a := math.Abs(err)
+				if a <= sigma {
+					cost += (err / sigma) * (err / sigma)
+				} else {
+					cost += (2*sigma*a - sigma*sigma) / (sigma * sigma)
+				}
+			}
+			if !valid {
+				continue
+			}
+			boundaryCost := 0.0
+			if end != n-1 && beats[end].Number > 0 && beats[end].Number != 1 {
+				boundaryCost = 4
+			}
+			segmentCost := 6.0
+			if short := 16.0/float64(length) - 1; short > 0 {
+				segmentCost += 4 * short
+			}
+			value := best[start] + cost + segmentCost + boundaryCost
+			if value < best[end] {
+				best[end] = value
+				back[end] = predecessor{length: length}
+			}
+		}
+	}
+
+	end := n - 1
+	if math.IsInf(best[end], 1) {
+		return nil
+	}
+	runs := make([]beatRun, 0, n/maxLen+2)
+	for end > 0 {
+		p := back[end]
+		if p.length < 1 || p.length > end {
+			return nil
+		}
+		start := end - p.length
+		startPos := timesMS[start] * sampleRate / 1000
+		endPos := timesMS[end] * sampleRate / 1000
+		runs = append(runs, beatRun{
+			a: start,
+			z: end,
+			b: (endPos - startPos) / float64(p.length),
+			c: startPos - offsetSamples,
+		})
+		end = start
+	}
+	slices.Reverse(runs)
+	return runs
+}
+
 // Engine 5.3.0 trackData (68 bytes): sample rate, sample count, key, then the
 // low/mid/high waveform peaks (0..1) and the same three for stems. Engine reads
 // the peaks as floats and ignores an all-zero triple; its analyser sets them and
@@ -416,14 +599,38 @@ func OverviewMaxima(raw []byte) []byte {
 }
 
 func EncodePerformance(t rekordbox.Track, a *rekordbox.Analysis) (Performance, error) {
-	return encodePerformance(t, a, false)
+	return encodePerformance(t, a, false, true)
+}
+
+// BandPeaks is how loud the loudest entry (top) of each band of a rekordbox waveform is, as Engine's trackData has it.
+// PWV7 bytes share Engine's overview scale; the older waveforms only say how loud an entry is within its track.
+func BandPeaks(tag string, top [3]byte) [3]float64 {
+	peaks := defaultPeaks
+	if tag == "PWV7" {
+		for c := range peaks {
+			if top[c] > 0 {
+				peaks[c] = min(1, float64(top[c])*peakPerOverviewByte[c])
+			}
+		}
+	}
+	return peaks
+}
+
+// EncodePerformanceOnDemand is the encoder of the direct-read/UI paths, where the
+// request may be waiting for this one track: every source beat keeps its marker
+// and nothing is fitted (Rules 9). A straight grid of whole milliseconds is laid
+// on its line, which costs microseconds (beatPositionsWithOffset): with the
+// rounding left in, 128.00 reads 127.93 and jumps to 128.21. No deck runs the
+// background import that would do it later.
+func EncodePerformanceOnDemand(t rekordbox.Track, a *rekordbox.Analysis) (Performance, error) {
+	return encodePerformance(t, a, false, false)
 }
 
 func encodeCuesOnly(t rekordbox.Track, cues []rekordbox.Cue) (Performance, error) {
-	return encodePerformance(t, &rekordbox.Analysis{Cues: cues}, true)
+	return encodePerformance(t, &rekordbox.Analysis{Cues: cues}, true, true)
 }
 
-func encodePerformance(t rekordbox.Track, a *rekordbox.Analysis, cuesOnly bool) (Performance, error) {
+func encodePerformance(t rekordbox.Track, a *rekordbox.Analysis, cuesOnly, reconvertGrid bool) (Performance, error) {
 	if a == nil {
 		a = &rekordbox.Analysis{}
 	}
@@ -490,12 +697,38 @@ func encodePerformance(t rekordbox.Track, a *rekordbox.Analysis, cuesOnly bool) 
 			next     uint32
 		}
 		markers := make([]marker, 0, len(positions))
-		if len(a.BeatSubUS) == len(a.Beats) && pqt2FourFour(a.Beats) {
-			tolSamples := 100e-6 * float64(sr)
-			runs := pqt2StraightRuns(positions, tolSamples)
-			if len(runs) > 1 && pqt2InterpError(positions, runs) > tolSamples {
-				runs = pqt2StraightRuns(positions, tolSamples/3)
+		hasPQT2 := len(a.BeatSubUS) == len(a.Beats)
+		var runs []beatRun
+		if reconvertGrid && hasPQT2 && pqt2FourFour(a.Beats) {
+			timesMS := make([]float64, len(a.Beats))
+			for i, b := range a.Beats {
+				timesMS[i] = sourceBeatMS(b)
 			}
+			if a.PQT2Variable || variableTempoLabels(a.Beats) {
+				if dynamicTempoNeedsFit(a.Beats, timesMS) {
+					runs = dynamicBeatRuns(timesMS, a.Beats, float64(sr), offset)
+				}
+				// A variable grid whose interval labels already agree with its
+				// positions is hand-authored or otherwise smooth. Keep every
+				// source beat exact; do not apply even the 100 µs lattice fit.
+			} else {
+				tolSamples := 100e-6 * float64(sr)
+				runs = pqt2StraightRuns(positions, tolSamples)
+				if len(runs) > 1 && pqt2InterpError(positions, runs) > tolSamples {
+					runs = pqt2StraightRuns(positions, tolSamples/3)
+				}
+			}
+		} else if reconvertGrid && !hasPQT2 && pqt2FourFour(a.Beats) && !variableTempoLabels(a.Beats) {
+			// PQTZ stores whole milliseconds. E21's 606-grid scan found the
+			// constant class within a 0.6 ms floor; retain edits and real tempo
+			// changes by collapsing only when the complete grid is one run.
+			tolSamples := 600e-6 * float64(sr)
+			candidate := pqt2StraightRuns(positions, tolSamples)
+			if len(candidate) == 1 && pqt2InterpError(positions, candidate) <= tolSamples {
+				runs = candidate
+			}
+		}
+		if len(runs) > 0 {
 			firstBeat := int64(a.Beats[0].Number) - 1
 			for _, r := range runs {
 				markers = append(markers, marker{
@@ -584,12 +817,8 @@ func encodePerformance(t rekordbox.Track, a *rekordbox.Analysis, cuesOnly bool) 
 	}
 	if !cuesOnly {
 		peaks := defaultPeaks
-		if wave != nil && wave.Tag == "PWV7" { // PWV7 bytes share Engine's overview scale
-			for c := range peaks {
-				if top[c] > 0 {
-					peaks[c] = min(1, float64(top[c])*peakPerOverviewByte[c])
-				}
-			}
+		if wave != nil {
+			peaks = BandPeaks(wave.Tag, top)
 		}
 		var track bytes.Buffer
 		put(&track, big, float64(sr))
@@ -613,6 +842,13 @@ func encodePerformance(t rekordbox.Track, a *rekordbox.Analysis, cuesOnly bool) 
 		c := &a.Cues[i]
 		if c.HotCue > 8 {
 			return p, fmt.Errorf("unsupported hot cue slot %d", c.HotCue)
+		}
+		if c.Loop && c.EndMS <= c.TimeMS {
+			// Keep the cue without reserving or activating a zero-length
+			// loop slot. The source analysis may be shared by other readers.
+			cue := *c
+			cue.Loop, cue.Active = false, false
+			c = &cue
 		}
 		if c.HotCue > 0 {
 			hot[c.HotCue-1] = c

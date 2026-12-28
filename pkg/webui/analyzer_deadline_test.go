@@ -52,6 +52,17 @@ func TestAnalyzerDurationEstimate(t *testing.T) {
 	}
 }
 
+// waitSlotFree waits until no request holds the one analysis slot. A reply is flushed before its handler frees
+// the slot, and a request that finds it taken is "analyzer busy" (503) once its deadline ends: a test that
+// expects 408 from a deadline of a millisecond asks only after this.
+func (h *analyzerSocketHarness) waitSlotFree() {
+	h.ui.analyzerMu.Lock()
+	slot := h.ui.analyzer.sem
+	h.ui.analyzerMu.Unlock()
+	slot <- struct{}{}
+	<-slot
+}
+
 // A track whose derived deadline is shorter than its analysis (floor forced to 1 ms here) is a 408
 // for timeout_ms=0 too, and the library is untouched.
 func TestAnalyzerSocketDerivedDeadlineIs408(t *testing.T) {
@@ -63,6 +74,7 @@ func TestAnalyzerSocketDerivedDeadlineIs408(t *testing.T) {
 	if code, body := h.post(req); code != 200 {
 		t.Fatalf("derived deadline on a 24 s track: %d %s", code, body)
 	}
+	h.waitSlotFree()
 	oldMin, oldMax := analyzerMinTimeout, analyzerMaxTimeout
 	analyzerMinTimeout, analyzerMaxTimeout = time.Millisecond, time.Millisecond
 	t.Cleanup(func() { analyzerMinTimeout, analyzerMaxTimeout = oldMin, oldMax })

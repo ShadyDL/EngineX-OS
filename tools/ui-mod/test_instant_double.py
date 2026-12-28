@@ -317,6 +317,65 @@ class InstantDoubleTest(unittest.TestCase):
         self.assertEqual(len(posted), 1)
         self.assertEqual((posted[0]["act"], posted[0]["step"], len(posted[0]["decks"]), posted[0]["deck"]), ("instant-double", "press", 3, 2))
 
+    def test_source_switch_timers_wait_for_touch_source_selector(self):
+        """B2B source taps must not race a custom Instant Double source change."""
+        tick = picker_function("scIdSourceTick")
+        back = picker_function("scIdSourceBackTick")
+        out = node(f"""
+            const assert = require('node:assert/strict')
+            let clock = 2000, sourceCalls = 0, doubleCalls = 0
+            Date.now = () => clock
+            let rows = ['/media/DJ-A', '/media/DJ-B']
+            const model = {{
+                rowCount: () => rows.length,
+                index: i => i,
+                data: (i, role) => role === 257 ? rows[i] : role === 265 ? rows[i] === '/media/DJ-B' : undefined,
+            }}
+            const bsc = {{select: () => sourceCalls++}}
+            const Planck = {{
+                getProperty: p => p.endsWith('CurrentDeviceNetworkPath') ? {{translator: {{string: '/media/DJ-B'}}}} :
+                    p.endsWith('/Track/SongLoaded') ? {{translator: {{state: true}}}} :
+                    p.endsWith('/Track/TrackNetworkPath') ? {{translator: {{string: '/media/DJ-B/song.wav'}}}} : null,
+                librarianController: {{browserSourceControllerPtr: () => ({{connectedSourceModel: () => model, model: () => model, select: () => sourceCalls++}})}},
+            }}
+            const PlanckGUI = {{views: {{sourceScreenView: {{visible: true}}}}}}
+            const pScIdSourceNow = Planck.getProperty('/Client/Librarian/DevicesController/CurrentDeviceNetworkPath')
+            let shown = false
+            let scIdSwitch = {{device: '/media/DJ-B', back: '/media/DJ-A', at: 1000, pressed: 0, was: false, path: ''}}
+            function scIdSourceList() {{ return {{bsc: bsc, model: model}} }}
+            function scIdSourceRow(s, path) {{
+                for (let i = 0; s.model && i < s.model.rowCount(); ++i) {{
+                    const ix = s.model.index(i, 0)
+                    if (path ? String(s.model.data(ix, 257)) === path : String(s.model.data(ix, 265)) === 'true') return i
+                }}
+                return -1
+            }}
+            function scIdLog() {{}}
+            function scInstantDouble() {{ doubleCalls++ }}
+            {tick}
+            {back}
+            const tickResult = scIdSourceTick()
+            scIdSwitch.pressed = 1500
+            const backResult = scIdSourceBackTick()
+            assert.equal(tickResult, true)
+            assert.equal(backResult, true)
+            assert.equal(doubleCalls, 0)
+            assert.equal(sourceCalls, 0)
+            PlanckGUI.views.sourceScreenView.visible = false
+            clock = 30000
+            scIdSwitch = {{device: '/media/DJ-B', back: '/media/DJ-A', at: 1000, pressed: 0, was: false, path: ''}}
+            const resumedTick = scIdSourceTick()
+            scIdSwitch.pressed = 1500
+            const resumedBack = scIdSourceBackTick()
+            assert.equal(resumedTick, false)
+            assert.equal(resumedBack, false)
+            assert.equal(doubleCalls, 1)
+            assert.equal(sourceCalls, 1)
+            console.log(JSON.stringify({{tickResult, backResult, resumedTick, resumedBack, doubleCalls, sourceCalls}}))
+        """)
+        self.assertEqual(out, {"tickResult": True, "backResult": True, "resumedTick": False,
+                                "resumedBack": False, "doubleCalls": 1, "sourceCalls": 1})
+
     def test_a_two_deck_units_decks_3_and_4_are_not_waited_for_in_2_decks(self):
         # Round 5: stock's picker gives every Link unit four decks and a 2-deck unit never answers for 3 and 4, so
         # in 2 Decks every press waited 600 ms for them first (twin: "press ... to=refill", link-1C and 1D unfilled).

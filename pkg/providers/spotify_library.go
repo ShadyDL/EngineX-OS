@@ -183,6 +183,17 @@ func resolveSpotifyLibraryTracks(ctx context.Context, ids []librespot.SpotifyId,
 			for _, a := range m.Artist {
 				artists = append(artists, a.GetName())
 			}
+			// Keep the track's recording identity for the same ISRC-first
+			// catalog lookup used by Web API rows (not an album UPC).
+			var isrc string
+			for _, external := range m.GetExternalId() {
+				if strings.EqualFold(external.GetType(), "ISRC") {
+					isrc = strings.TrimSpace(external.GetId())
+					if isrc != "" {
+						break
+					}
+				}
+			}
 			all = append(all, Track{
 				ID:         spotID.Base62(),
 				Title:      m.GetName(),
@@ -190,6 +201,7 @@ func resolveSpotifyLibraryTracks(ctx context.Context, ids []librespot.SpotifyId,
 				Artists:    artists,
 				Album:      m.GetAlbum().GetName(),
 				DurationMS: int64(m.GetDuration()),
+				ISRC:       isrc,
 				Provider:   "spotify",
 			})
 		}

@@ -269,10 +269,10 @@ func TestFolderAnalyzeRefusesWhatItCannotDecodeWithAClearMessage(t *testing.T) {
 	}
 }
 
-// When BeatGridX finds no grid or cannot run (here: its model is unusable), the job falls back to the
-// DSP analyzer, and that fallback decodes the same formats: an M4A is analyzed from the helper's PCM
-// at its own tempo, not given the neutral 120 BPM grid a failed decode ends in.
-func TestBeatGridXFallbackToDSPDecodesHelperFormats(t *testing.T) {
+// When BeatGridX finds no grid or cannot run (here: its model is unusable), the track stays as it is and the
+// player analyzes it at the next load. It used to get the DSP analyzer's grid (100 BPM here) and the analyzed
+// flag for good, a grid that is neither BeatGridX's nor Engine's (the maintainer, 2026-12-22: wrong most of the time).
+func TestBeatGridXFailureLeavesTheTrackToThePlayer(t *testing.T) {
 	bad := filepath.Join(t.TempDir(), "beatgrid-model.ebgw")
 	if err := os.WriteFile(bad, []byte("bad-ebgw"), 0o644); err != nil {
 		t.Fatal(err)
@@ -285,11 +285,11 @@ func TestBeatGridXFallbackToDSPDecodesHelperFormats(t *testing.T) {
 	h.setAnalysisEngine("beatgridx")
 	writeTestFile(t, filepath.Join(h.root, "Crate", "slow.m4a"), ftypM4A)
 	st := h.run(map[string]any{"path": filepath.Join(h.root, "Crate")})
-	if st.State != "done" || st.Analyzed != 1 || len(st.Errors) != 0 || st.Analyzer != "beatgridx" {
+	if st.State != "done" || st.Analyzed != 0 || st.LeftForPlayer != 1 || len(st.Errors) != 0 || st.Analyzer != "beatgridx" {
 		t.Fatalf("job: %+v", st)
 	}
-	if _, analyzed, bpm, ok := h.trackRow("../Crate/slow.m4a"); !ok || analyzed != 1 || math.Abs(bpm-100) > 3 {
-		t.Fatalf("row: analyzed=%d bpm=%.2f ok=%v; want the DSP fallback's 100 BPM, not the neutral 120", analyzed, bpm, ok)
+	if _, analyzed, bpm, ok := h.trackRow("../Crate/slow.m4a"); ok && (analyzed != 0 || bpm != 0) {
+		t.Fatalf("row: analyzed=%d bpm=%.2f; want it untouched", analyzed, bpm)
 	}
 
 	// The single-track service answers the same way.
@@ -297,11 +297,8 @@ func TestBeatGridXFallbackToDSPDecodesHelperFormats(t *testing.T) {
 	sh.jobs.aiBeatgrid = func() bool { return true }
 	file := writeTestFile(t, filepath.Join(sh.root, "Music", "slow.m4a"), ftypM4A)
 	code, body := sh.post(map[string]any{"library": filepath.Join(sh.root, "Engine Library"), "path": file, "source": "engine-load"})
-	if code != 200 {
-		t.Fatalf("socket: %d %s", code, body)
-	}
-	if bpm, _ := parseEXPF(t, body); math.Abs(bpm-100) > 3 {
-		t.Fatalf("socket bpm %.2f, want about 100", bpm)
+	if code == 200 {
+		t.Fatalf("the service answered a deck load with an analysis of %d bytes; the player must analyze it itself", len(body))
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -40,6 +41,19 @@ const (
 	maxProvenanceTagLen   = 64
 	dbQueryChunkSize      = 400
 )
+
+// OursDir is the second place of a drive library's Stems files, relative to the library's folder (#545): with stems_home=enginex the deck puts what it
+// makes there, out of reach of Engine DJ Desktop's "Export Stems", which empties the Stems folder (tools/ui-mod/stems_home.h). A file of the library's
+// own Stems folder comes first: it is the one the deck plays.
+const OursDir = ".enginex/stems"
+
+// Dir is the folder of a library's Stems files: Engine's own, or ours.
+func Dir(libraryRoot string, ours bool) string {
+	if ours {
+		return filepath.Join(libraryRoot, filepath.FromSlash(OursDir))
+	}
+	return filepath.Join(libraryRoot, "Stems")
+}
 
 // RenderReceipt records which actual separation engine produced a render.
 type RenderReceipt struct {
@@ -71,12 +85,14 @@ type RenderedEvent struct {
 type StemFileInfo struct {
 	// A locally named output can still belong to an exported track. Keep the
 	// database origin distinct from the filename's origin for identity checks.
-	TrackOriginID      int64  `json:"-"`
-	TrackOriginUUID    string `json:"-"`
-	Drive              string `json:"drive"`
-	DriveKind          string `json:"driveKind,omitempty"`
-	LibraryRoot        string `json:"libraryRoot"`
-	Filename           string `json:"filename"`
+	TrackOriginID   int64  `json:"-"`
+	TrackOriginUUID string `json:"-"`
+	Drive           string `json:"drive"`
+	DriveKind       string `json:"driveKind,omitempty"`
+	LibraryRoot     string `json:"libraryRoot"`
+	Filename        string `json:"filename"`
+	// Ours marks a file in OursDir; the others lie in the library's Stems folder.
+	Ours               bool   `json:"ours,omitempty"`
 	OriginTrackID      int64  `json:"originTrackId,omitempty"`
 	OriginDatabaseUUID string `json:"originDatabaseUuid,omitempty"`
 	TrackID            int64  `json:"trackId,omitempty"`
@@ -114,6 +130,16 @@ type StemFileInfo struct {
 	// back with a request, and the server acts only while the track still yields the same token. Empty on rows that are not
 	// actionable and outside the Stems Manager.
 	Token string `json:"token,omitempty"`
+	// Leftover marks a Stems file that no song in a library uses (pkg/webui stems_manager_leftover.go, #538): the Stems
+	// Manager deletes it itself, by Token.
+	Leftover bool `json:"leftover,omitempty"`
+	// Cut: a computer made these Stems, and the file is far too small for the song. Up to 5.4.0.5 r4 a song of up to a minute got
+	// silent Stems after three seconds and counted as made (#576).
+	Cut bool `json:"cut,omitempty"`
+	// Seconds is the song's length in the library, 0 when it is not known.
+	Seconds int64 `json:"-"`
+	// NoStems marks a song without Stems (missing.go, #549): Filename is the name its Stems will have, nothing is on the drive yet.
+	NoStems bool `json:"noStems,omitempty"`
 }
 
 // TrackMeta holds read-only track metadata resolved from m.db or fallback maps.
@@ -125,6 +151,15 @@ type TrackMeta struct {
 	Artist             string
 	Album              string
 	TrackPath          string
+	Seconds            int64 // of the song, 0 = not known
+}
+
+// cutBytesPerSecond: Engine writes about 80 KB of Stems for a second of music, and next to nothing for silence.
+const cutBytesPerSecond = 20_000
+
+// isCut: made by a computer, and less than a quarter of what a song of that length has.
+func isCut(f StemFileInfo, seconds int64) bool {
+	return f.Engine == EngineHTDemucs && !f.Fallback && seconds >= 5 && f.SizeBytes > 0 && f.SizeBytes < seconds*cutBytesPerSecond
 }
 
 // ScanOptions configures ScanLibrary.
@@ -136,6 +171,11 @@ type ScanOptions struct {
 	Receipts          []RenderReceipt
 	Now               time.Time
 	FallbackTrackMeta func(info StemFileInfo) (TrackMeta, bool)
+	// OnlyTracks, when set, limits the scan to the Stems files that can belong to these tracks of the library (#507):
+	// those named after their number or their origin number. Nil lists every file.
+	OnlyTracks []int64
+	// Progress, when set, is told how far the listing of this library is.
+	Progress func(done, of int)
 }
 
 // IsSafeStemFilename reports whether name is a single plain .stems filename
@@ -588,7 +628,7 @@ func LoadRenderReceipts(stateDir string) []RenderReceipt {
 	return BindRenderedIdentifiers(loadRawRenderReceipts(stateDir), LoadRenderedEvents(stateDir))
 }
 
-// ScanLibrary scans <opts.LibraryRoot>/Stems/*.stems, resolves track metadata
+// ScanLibrary scans <opts.LibraryRoot>/Stems/*.stems and OursDir, resolves track metadata
 // read-only from Database2/m.db, reconciles provenance with
 // enginex-stems-index.json and recent render receipts, and optionally writes
 // enginex-stems-index.json + enginex-stems-map.txt when changed.
@@ -600,49 +640,72 @@ func ScanLibrary(ctx context.Context, opts ScanOptions) ([]StemFileInfo, error) 
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	stemsDir := filepath.Join(opts.LibraryRoot, "Stems")
-	if err := VerifyStemsDir(opts.LibraryRoot, stemsDir); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	dirEntries, err := os.ReadDir(stemsDir)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-
 	type diskStem struct {
 		name      string
-		fullPath  string
+		ours      bool
 		sizeBytes int64
 		mtimeUnix int64
 	}
 	var onDisk []diskStem
-	for _, de := range dirEntries {
-		name := de.Name()
-		if !IsSafeStemFilename(name) {
-			continue
+	listed, found := map[string]bool{}, false
+	var computer map[string]RenderReceipt // #576: made on a computer the drive was plugged into
+	for _, ours := range []bool{false, true} {
+		stemsDir := Dir(opts.LibraryRoot, ours)
+		err := VerifyStemsDir(opts.LibraryRoot, stemsDir)
+		var dirEntries []fs.DirEntry
+		if err == nil {
+			dirEntries, err = readDirInPlace(stemsDir)
 		}
-		if de.Type()&os.ModeSymlink != 0 || de.IsDir() {
+		if errors.Is(err, fs.ErrNotExist) {
 			continue
+		} else if err != nil {
+			return nil, err
 		}
-		fi, err := de.Info()
-		if err != nil || !fi.Mode().IsRegular() {
-			continue
+		found = true
+		if ours {
+			computer = computerReceipts(stemsDir, dirEntries)
 		}
-		onDisk = append(onDisk, diskStem{
-			name:      name,
-			fullPath:  filepath.Join(stemsDir, name),
-			sizeBytes: fi.Size(),
-			mtimeUnix: fi.ModTime().UTC().Unix(),
-		})
+		for i, de := range dirEntries {
+			if opts.Progress != nil && i&63 == 0 {
+				opts.Progress(i, len(dirEntries))
+			}
+			name := de.Name()
+			if !IsSafeStemFilename(name) || listed[name] {
+				continue
+			}
+			if de.Type()&os.ModeSymlink != 0 || de.IsDir() {
+				continue
+			}
+			fi, err := de.Info()
+			if err != nil || !fi.Mode().IsRegular() {
+				continue
+			}
+			listed[name] = true
+			onDisk = append(onDisk, diskStem{name, ours, fi.Size(), fi.ModTime().UTC().Unix()})
+		}
+	}
+	if !found {
+		return nil, nil
 	}
 
 	linked := LibraryDatabaseLinked(opts.LibraryRoot)
+	if len(opts.OnlyTracks) > 0 && !linked {
+		// A file resolves to a track only through the track's own number or its origin number. When the tracks' rows
+		// cannot be read, every file stays listed.
+		if l := loadTrackMetadataReadOnly(ctx, opts.LibraryRoot, opts.DriveRoot, opts.OnlyTracks); l != nil && !l.incomplete {
+			want := map[int64]bool{}
+			for _, id := range opts.OnlyTracks {
+				want[id] = true
+				if tm, ok := l.byID[id]; ok && tm.OriginTrackID > 0 {
+					want[tm.OriginTrackID] = true
+				}
+			}
+			onDisk = slices.DeleteFunc(onDisk, func(d diskStem) bool {
+				id, _, ok := ParseStemFilename(d.name)
+				return !ok || !want[id]
+			})
+		}
+	}
 	neededIDs := make([]int64, 0, len(onDisk))
 	for _, d := range onDisk {
 		if oid, _, ok := ParseStemFilename(d.name); ok && oid > 0 {
@@ -662,6 +725,7 @@ func ScanLibrary(ctx context.Context, opts ScanOptions) ([]StemFileInfo, error) 
 			DriveKind:          opts.DriveKind,
 			LibraryRoot:        opts.LibraryRoot,
 			Filename:           d.name,
+			Ours:               d.ours,
 			OriginTrackID:      originID,
 			OriginDatabaseUUID: originUUID,
 			SizeBytes:          d.sizeBytes,
@@ -674,7 +738,7 @@ func ScanLibrary(ctx context.Context, opts ScanOptions) ([]StemFileInfo, error) 
 		if linked {
 			info.BlockedReason = BlockedLinkedDatabase
 		}
-		resolveStemTrack(&info, dbLookup, opts)
+		seconds := resolveStemTrack(&info, dbLookup, opts)
 
 		// Provenance: a render receipt written by stems-processor on this deck
 		// names the EngineX renderer. A stem whose file name carries another
@@ -684,7 +748,12 @@ func ScanLibrary(ctx context.Context, opts ScanOptions) ([]StemFileInfo, error) 
 		// no track id, so it must not relabel a file that provably came from
 		// another database (Engine DJ Desktop).
 		foreign := parsed && info.LibraryUUID != "" && !strings.EqualFold(originUUID, info.LibraryUUID)
-		if rec, ok := matchReceipt(opts.Receipts, opts.LibraryRoot, d.name, d.sizeBytes, d.mtimeUnix); ok && !(foreign && rec.Identifier == "") {
+		// A computer's receipt lies beside the file and names it with its size; the time is no help, a FAT drive's clock is the computer's.
+		rec, ok := computer[strings.ToLower(d.name)]
+		if ok = ok && d.ours && rec.FileSize == d.sizeBytes; !ok {
+			rec, ok = matchReceipt(opts.Receipts, opts.LibraryRoot, d.name, d.sizeBytes, d.mtimeUnix)
+		}
+		if ok && !(foreign && rec.Identifier == "") {
 			rec = normalizeReceipt(rec)
 			info.Engine = rec.Engine
 			info.Backend = rec.Backend
@@ -701,6 +770,7 @@ func ScanLibrary(ctx context.Context, opts ScanOptions) ([]StemFileInfo, error) 
 			}
 		}
 		info.EngineLabel = EngineLabel(info.Engine, info.Model, info.Target, info.Host, info.Fallback)
+		info.Cut, info.Seconds = isCut(info, seconds), seconds
 
 		files = append(files, info)
 	}
@@ -728,11 +798,12 @@ func ResolveRemovedStem(ctx context.Context, opts ScanOptions, name string, loca
 		return StemFileInfo{}, false
 	}
 	info := StemFileInfo{LibraryRoot: opts.LibraryRoot, LibraryUUID: l.dbUUID, OriginTrackID: oid, OriginDatabaseUUID: uuid}
-	resolveStemTrack(&info, l, opts)
+	info.Seconds = resolveStemTrack(&info, l, opts)
 	return info, info.Renderable
 }
 
-func resolveStemTrack(info *StemFileInfo, dbLookup *trackLookup, opts ScanOptions) {
+// resolveStemTrack fills in the song a Stems file belongs to, and returns its length (0 = not known).
+func resolveStemTrack(info *StemFileInfo, dbLookup *trackLookup, opts ScanOptions) (seconds int64) {
 	if info.OriginTrackID > 0 {
 		if tm, ok := dbLookup.resolve(info.OriginTrackID, info.OriginDatabaseUUID); ok {
 			info.Renderable = tm.TrackID > 0 && dbLookup.dbUUID != ""
@@ -748,6 +819,7 @@ func resolveStemTrack(info *StemFileInfo, dbLookup *trackLookup, opts ScanOption
 			info.Album = tm.Album
 			info.TrackPath = tm.TrackPath
 			info.Resolved = true
+			seconds = tm.Seconds
 		}
 	}
 	if (!info.Resolved || (info.Title == "" && info.Artist == "")) && opts.FallbackTrackMeta != nil {
@@ -772,6 +844,7 @@ func resolveStemTrack(info *StemFileInfo, dbLookup *trackLookup, opts ScanOption
 			}
 		}
 	}
+	return seconds
 }
 
 func sameFileStamp(szA, mtA, szB, mtB int64) bool {
@@ -845,15 +918,27 @@ func receiptTimeMatches(r RenderReceipt, mtimeUnix int64) bool {
 	return mtimeUnix >= start-fatMTimeToleranceSec && mtimeUnix <= r.CompletedAt+receiptWindowSec
 }
 
-// VerifyStemsDir ensures <libRoot>/Stems exists as a real directory (never a
-// symlink) and that resolving it stays directly beneath EvalSymlinks(libRoot).
+// VerifyStemsDir ensures stemsDir (a Dir of libRoot) exists as a real directory
+// (never a symlink) and that resolving it stays beneath EvalSymlinks(libRoot).
+// Something else in the place of our own folder (OursDir) is the same as no
+// folder (fs.ErrNotExist): the library's own Stems must not suffer from it.
 func VerifyStemsDir(libRoot, stemsDir string) error {
+	ours := stemsDir == Dir(libRoot, true)
+	refuse := func(why string) error {
+		if ours {
+			return fmt.Errorf("%s: %w", why, fs.ErrNotExist)
+		}
+		return errors.New(why)
+	}
 	fi, err := os.Lstat(stemsDir)
+	if ours && errors.Is(err, syscall.ENOTDIR) {
+		return refuse("no folder of ours")
+	}
 	if err != nil {
 		return err
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-		return errors.New("stems directory must not be a symlink")
+		return refuse("stems directory must not be a symlink")
 	}
 	evalLib, err := filepath.EvalSymlinks(libRoot)
 	if err != nil {
@@ -863,8 +948,8 @@ func VerifyStemsDir(libRoot, stemsDir string) error {
 	if err != nil {
 		return err
 	}
-	if evalStems != filepath.Join(evalLib, "Stems") {
-		return errors.New("stems directory escapes library root")
+	if evalStems != Dir(evalLib, ours) {
+		return refuse("stems directory escapes library root")
 	}
 	return nil
 }
@@ -920,6 +1005,15 @@ const (
 	// BlockedDriveUnverified: the drive the library is on cannot be identified (its mount instance could not be read), so a
 	// request could not tell this drive from another one mounted at the same place later.
 	BlockedDriveUnverified = "drive_unverified"
+	// Why a Stems file without a song is kept (#538): a name Engine did not give it; a library that may still mean it; a
+	// library that cannot be read; a drive still being prepared; its library lists no song at all; a program has it open.
+	BlockedLeftoverName       = "leftover_name"
+	BlockedLeftoverClaimed    = "leftover_claimed"
+	BlockedLeftoverUnreadable = "leftover_unreadable"
+	BlockedLeftoverPreparing  = "leftover_preparing"
+	BlockedLeftoverEmpty      = "leftover_empty"
+	BlockedLeftoverInUse      = "leftover_in_use"
+	BlockedLeftoverFailed     = "leftover_failed" // the removal itself failed
 )
 
 // LibraryDatabaseLinked reports whether <libRoot>/Database2 or its m.db is a
@@ -1040,6 +1134,10 @@ func loadTrackMetadataReadOnly(ctx context.Context, libRoot, driveRoot string, n
 	var dbUUID sql.NullString
 	_ = db.QueryRowContext(ctx, `SELECT uuid FROM Information LIMIT 1`).Scan(&dbUUID)
 	l.dbUUID = strings.ToLower(strings.TrimSpace(dbUUID.String))
+	seconds, has := "0", 0
+	if db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('Track') WHERE name = 'length'`).Scan(&has) == nil && has > 0 {
+		seconds = "CAST(IFNULL(length, 0) AS INTEGER)"
+	}
 
 	// Deduplicate requested track/origin IDs and query only those rows in bounded
 	// chunks (avoiding full-table scans of large 50k-track USB libraries).
@@ -1098,7 +1196,8 @@ func loadTrackMetadataReadOnly(ctx context.Context, libRoot, driveRoot string, n
 			       IFNULL(artist, ''),
 			       IFNULL(album, ''),
 			       IFNULL(path, ''),
-			       IFNULL(filename, '')
+			       IFNULL(filename, ''),
+			       ` + seconds + `
 			FROM Track
 			WHERE id IN (` + ph + `) OR originTrackId IN (` + ph + `)
 		`
@@ -1116,8 +1215,9 @@ func loadTrackMetadataReadOnly(ctx context.Context, libRoot, driveRoot string, n
 				album        string
 				relPath      string
 				filename     string
+				length       int64
 			)
-			if err := rows.Scan(&id, &originID, &originUUID, &title, &artist, &album, &relPath, &filename); err != nil {
+			if err := rows.Scan(&id, &originID, &originUUID, &title, &artist, &album, &relPath, &filename, &length); err != nil {
 				l.incomplete = true
 				continue
 			}
@@ -1130,6 +1230,7 @@ func loadTrackMetadataReadOnly(ctx context.Context, libRoot, driveRoot string, n
 				Artist:             strings.TrimSpace(artist),
 				Album:              strings.TrimSpace(album),
 				TrackPath:          resolvedPath,
+				Seconds:            length,
 			}
 			if originID > 0 && tm.OriginDatabaseUUID != "" {
 				key := fmt.Sprintf("%d %s", originID, strings.ToLower(tm.OriginDatabaseUUID))

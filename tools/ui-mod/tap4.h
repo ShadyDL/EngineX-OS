@@ -119,6 +119,19 @@ static inline uint32_t sc_tap4_snap_rate(double measured) {
     return 0u;
 }
 
+/* Maps `bytes` of a RAM-disk file for reading and writing. The space is reserved, never only sized: ftruncate gives a file
+ * of holes, and on a full RAM disk the first touch of a hole ends the process with SIGBUS. NULL: no space, nothing mapped,
+ * and the file is as short as it was: another process that maps it by its size (the USB mixer Mod) leaves it alone. */
+static inline void *sc_shm_map(int fd, size_t bytes) {
+    int rc = posix_fallocate(fd, 0, (off_t)bytes);
+    if (rc) {
+        errno = rc;
+        return NULL;
+    }
+    void *mem = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    return mem == MAP_FAILED ? NULL : mem;
+}
+
 /* Non-RT init: create/size/pre-fault shm file before publishing pointer to RT thread. */
 static inline struct sc_tap4_shm *sc_tap4_init(const char *path) {
     if (!path || !*path) return NULL;
@@ -130,13 +143,9 @@ static inline struct sc_tap4_shm *sc_tap4_init(const char *path) {
         close(fd);
         return NULL;
     }
-    if (ftruncate(fd, (off_t)sizeof(struct sc_tap4_shm)) != 0) {
-        close(fd);
-        return NULL;
-    }
-    void *mem = mmap(NULL, sizeof(struct sc_tap4_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void *mem = sc_shm_map(fd, sizeof(struct sc_tap4_shm));
     close(fd);
-    if (mem == MAP_FAILED) return NULL;
+    if (!mem) return NULL;
     /* Touch every page on this SCHED_OTHER thread so RT callbacks never page-fault. */
     memset(mem, 0, sizeof(struct sc_tap4_shm));
     struct sc_tap4_shm *s = (struct sc_tap4_shm *)mem;

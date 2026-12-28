@@ -611,7 +611,9 @@ func TestCDJMediaListsAndLoadsWithItsAnalysis(t *testing.T) {
 	src := filepath.Join(t.TempDir(), "two.flac")
 	os.WriteFile(src, testfixture.FLAC(), 0o644)
 	rbxHeader(src, &want)
-	p, _ := enginedb.EncodePerformance(want, a)
+	// A CDJ's track is read on demand while the deck waits for it: the exact source grid
+	// (Rules 9 fitting belongs to rb-bridge's background import of a stick in this deck).
+	p, _ := enginedb.EncodePerformanceOnDemand(want, a)
 	if len(blobs) != 5 || len(p.Beats) == 0 || len(p.QuickCues) == 0 || !bytes.Equal(blobs[2], p.Beats) || !bytes.Equal(blobs[3], p.QuickCues) || !bytes.Equal(blobs[1], p.Overview) {
 		t.Fatalf("the CDJ's analysis is not what its ANLZ files give: %d blobs", len(blobs))
 	}
@@ -951,7 +953,7 @@ func TestRekordboxAnalysisCacheEnforcesBudgetAcrossDisjointPlaylists(t *testing.
 	rbxCacheMu.Unlock()
 
 	writeBundle := func(id int64, hexAlias string, age time.Time) {
-		rbxStoreAnalysis(id, tr, a, rbxFingerprint{byte(id)}, true)
+		rbxStoreAnalysis(id, tr, a, rbxFingerprint{byte(id)}, true, false)
 		out := rbxAnalysisPath(id)
 		_ = os.Link(out+".perf", filepath.Join(rbxAnalysisDir, hexAlias+".perf"))
 		_ = rbxWriteCache(filepath.Join(rbxAnalysisDir, strconv.FormatInt(id, 10)+".cover"), []byte("cover-bytes"))

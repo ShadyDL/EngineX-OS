@@ -34,6 +34,14 @@ func TestLiveIndexWriterABISeqlockAndLifecycle(t *testing.T) {
 		t.Fatalf("writeDeck(2): %v", err)
 	}
 
+	fi, err := os.Stat(indexPath)
+	if err != nil {
+		t.Fatalf("Stat(%s): %v", indexPath, err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("index mode = %#o, want 0600", perm)
+	}
+
 	raw, err := os.ReadFile(indexPath)
 	if err != nil {
 		t.Fatalf("ReadFile(%s): %v", indexPath, err)
@@ -137,6 +145,13 @@ func TestLiveIndexWriterRecoversFromOddSeqOnReopen(t *testing.T) {
 	defer w.close()
 	if err := w.writeDeck(3, liveIndexEntry{Active: true, Generation: 5, SHMPath: "/dev/shm/d3.shm"}); err != nil {
 		t.Fatal(err)
+	}
+	fi, err := os.Stat(indexPath)
+	if err != nil {
+		t.Fatalf("Stat(%s): %v", indexPath, err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("reopened index mode = %#o, want 0600", perm)
 	}
 	raw, err := os.ReadFile(indexPath)
 	if err != nil {

@@ -287,7 +287,7 @@ Rectangle {
                     Layout.fillWidth: true; spacing: 4
                     RowLayout {
                         spacing: 8
-                        Label { text: "BEAT FX QUANTIZE · EXQM v1 (DJM-450 USB MODE 102)", color: "#8ba3be"; font.pixelSize: 11; font.bold: true }
+                        Label { text: "BEAT FX QUANTIZE · EXQM v1 (DJM-450 USB MODE 102)"; color: "#8ba3be"; font.pixelSize: 11; font.bold: true }
                         Rectangle {
                             radius: 4; Layout.preferredHeight: 20; Layout.preferredWidth: 148
                             color: {

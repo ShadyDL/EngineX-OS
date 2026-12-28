@@ -606,11 +606,19 @@ func mergePlaylists(primary, secondary []Playlist) []Playlist {
 func (d *Deezer) Playlists(ctx context.Context) ([]Playlist, error) {
 	userID, arl := d.owner()
 	if d.useGateway(arl) {
-		gwLists, gwErr := d.gatewayPlaylists(ctx, userID, arl)
 		if (d.BaseURL == "" && d.GatewayURL != "") || userID == "" {
-			return gwLists, gwErr
+			return d.gatewayPlaylists(ctx, userID, arl)
 		}
-		pubLists, pubErr := d.publicPlaylists(ctx, userID)
+		// Both are always asked, so at the same time: on a line without internet each waits ten seconds for nothing (#570).
+		var pubLists []Playlist
+		var pubErr error
+		public := make(chan struct{})
+		go func() {
+			defer close(public)
+			pubLists, pubErr = d.publicPlaylists(ctx, userID)
+		}()
+		gwLists, gwErr := d.gatewayPlaylists(ctx, userID, arl)
+		<-public
 		if gwErr == nil {
 			if pubErr != nil || len(pubLists) == 0 {
 				return gwLists, nil

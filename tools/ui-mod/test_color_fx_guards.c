@@ -68,6 +68,7 @@ static void unarm(struct sc_pfx_instance *p) { (void)p; }
 static int check(struct sc_pfx_instance *p, const char *tag, int half) { (void)p; (void)tag; (void)half; return 0; }
 #endif
 
+#include "test_fx_memory.h"
 static struct sc_pfx_instance fx;
 static unsigned seed = 12345;
 static float rnd(void) { seed = seed * 1664525u + 1013904223u; return (float)(seed >> 8) / 16777216.0f * 2.0f - 1.0f; }
@@ -95,7 +96,7 @@ static int run_block(float *l, float *r, unsigned fr, int mode, float t, float p
 static void run(const char *tag, int mode, const unsigned *rseq, int nr, int secs_per, int knobmode)
 {
     unarm(&fx);
-    memset(&fx, 0, sizeof fx);
+    fresh_instance(&fx);
     sc_pfx_instance_prepare(&fx);
     arm(&fx);
     cov_wp = cov_roll = 0;
@@ -152,7 +153,7 @@ int main(void)
      * one cannot reach it) */
     {
         unarm(&fx);
-        memset(&fx, 0, sizeof fx);
+        fresh_instance(&fx);
         sc_pfx_instance_prepare(&fx);
         arm(&fx);
         cov_wp = cov_roll = 0;
@@ -172,7 +173,7 @@ int main(void)
         for (int a = 1; a <= 7; ++a)
             for (int b = 1; b <= 7; ++b) {
                 unarm(&fx);
-                memset(&fx, 0, sizeof fx);
+                fresh_instance(&fx);
                 sc_pfx_instance_prepare(&fx);
                 arm(&fx);
                 float l[225], r[225];

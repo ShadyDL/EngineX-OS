@@ -226,6 +226,7 @@ func (p *peerAnalyzerPair) runAnalyzeA(body map[string]any) libraryAnalyzeStatus
 }
 
 func TestPeerAnalyzerRelayNetPaths(t *testing.T) {
+	noOtherTestsDecks(t)
 	p := setupPeerAnalyzerPair(t)
 	fileA := filepath.Join(p.vol, "Set", "a.wav")
 	writeBarredWAV(t, fileA, 24)

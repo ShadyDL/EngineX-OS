@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/Cd1s/EngineX-OS/internal/testlibrary"
 	"github.com/Cd1s/EngineX-OS/pkg/analyzer"
+	"github.com/Cd1s/EngineX-OS/pkg/bridge"
 	"github.com/Cd1s/EngineX-OS/pkg/resourceguard"
 )
 
@@ -62,6 +64,19 @@ func writeBarredWAVBPM(t *testing.T, path string, bpm, seconds float64) {
 	}
 }
 
+// harnessDB opens the fixture library the way the analyzer opens it (pkg/analyzer/library.go,
+// busy_timeout(1500)), so a test's own query waits out a write of the job under test instead of
+// failing with SQLITE_BUSY under load (TestPendingBatchRestartAndFirstLoad, 5.4.0.4 r2).
+func harnessDB(t *testing.T, mdb string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: mdb}).String()+"?_pragma=busy_timeout(1500)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
 type analyzerHarness struct {
 	t    *testing.T
 	srv  *httptest.Server
@@ -71,9 +86,20 @@ type analyzerHarness struct {
 	root string
 }
 
+// noOtherTestsDecks gives the test a place of its own for stream-sync's record of the decks. The record stands for 10 s in a
+// place all tests of the process share, and some 40 of them (shadow, peer, console, share, clock) post a deck that plays
+// or loads: whatever makes way for the decks would wait for one of theirs. What listens calls this, and so does a test
+// that leaves a deck loading (that stops every library job). On a player there is one stream-sync and one record.
+func noOtherTestsDecks(t *testing.T) {
+	t.Helper()
+	t.Cleanup(bridge.SetPriorityDirForTest(t.TempDir()))
+}
+
 func newAnalyzerHarness(t *testing.T) *analyzerHarness {
 	t.Helper()
-	mdb, root, db := testlibrary.Create(t)
+	noOtherTestsDecks(t)
+	mdb, root, _ := testlibrary.Create(t)
+	db := harnessDB(t, mdb)
 	lib, err := analyzer.OpenLibrary(mdb)
 	if err != nil {
 		t.Fatal(err)
@@ -425,7 +451,7 @@ func TestAnalyzeTrackNativeReturnsEngineFormatBlobs(t *testing.T) {
 		if math.Float64frombits(binary.BigEndian.Uint64(tr[:8])) != 44100 || binary.BigEndian.Uint64(tr[8:16]) != uint64(a.TotalSamples) {
 			t.Fatal("trackData units")
 		}
-		_, res, err := j.analyzeFile(path, nil, on)
+		_, res, err := j.analyzeLocalFile(path, nil, on)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -560,7 +586,8 @@ type analyzerSocketHarness struct {
 
 func newAnalyzerSocketHarness(t *testing.T, extraRoots ...string) *analyzerSocketHarness {
 	t.Helper()
-	mdb, root, db := testlibrary.Create(t)
+	mdb, root, _ := testlibrary.Create(t)
+	db := harnessDB(t, mdb)
 	lib, err := analyzer.OpenLibrary(mdb)
 	if err != nil {
 		t.Fatal(err)
@@ -731,6 +758,7 @@ func TestAnalysisEngineSocketServesNativeBlobsAndRefusesAnalyzedRows(t *testing.
 	bad(422, map[string]any{"path": "Music/new.wav"})
 	bad(422, map[string]any{"source": "boot"})
 	// 408: a deadline that passes before the analysis ends.
+	h.waitSlotFree()
 	bad(408, map[string]any{"timeout_ms": 1})
 }
 

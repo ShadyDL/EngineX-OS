@@ -8,12 +8,164 @@ int hook_test_engine;
 #include <assert.h>
 
 static int stock_fallback;
+static int kb_layouts_ok;
 static int cache_access(const char *path, int mode) {
-    assert(!strcmp(path, UI_ROOT "/safe-mode") && mode == F_OK);
-    return stock_fallback ? 0 : -1;
+    assert(mode == F_OK);
+    if (!strcmp(path, UI_ROOT "/safe-mode"))
+        return stock_fallback ? 0 : -1;
+    if (!strcmp(path, UI_ROOT "/mods-keyboard-overlay/manifest"))
+        return kb_layouts_ok ? 0 : -1;
+    assert(0 && "unexpected access path");
+    return -1;
+}
+
+/* A language that stands as its differences from the English pack (packs/es/from-en.delta, pack_delta.py). */
+static void put_file(const char *dir, const char *name, const void *data, size_t n) {
+    char path[300];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    FILE *f = fopen(path, "wb");
+    assert(f && fwrite(data, 1, n, f) == n && !fclose(f));
+}
+static void drop_file(const char *dir, const char *name) {
+    char path[300];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    assert(!unlink(path));
+}
+static void le(uchar *p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
+
+/* One record: a.qml, "say Hello now" -> "say Hola now". */
+static size_t es_delta(uchar *d) {
+    static const char want[] = "say Hola now";
+    uint64_t stamp = content_stamp((const uchar *)want, 12);
+    memcpy(d, "EXPDLT1", 8);
+    uchar *r = d + 16;
+    le(r + 4, 6); le(r + 8, 12); le(r + 12, 1); le(r + 16, (uint32_t)stamp); le(r + 20, (uint32_t)(stamp >> 32));
+    memcpy(r + 24, "/a.qml", 7);
+    le(r + 31, 5); le(r + 35, 4); le(r + 39, 3); // "say H", without "ello", "ola"
+    memcpy(r + 43, "ola", 3);
+    le(r, 46); le(d + 8, 1); le(d + 12, 46);
+    return 62;
+}
+
+/* What Engine gets for a.qml, b.qml and c.qml ("stok": its own file), from the loose files or from the index. */
+static int shown(const char *es, int use_bin, char out[3][32]) {
+    static const uchar names[] = {
+        0, 5, 0, 0, 0, 0, 0, 'a', 0, '.', 0, 'q', 0, 'm', 0, 'l',
+        0, 5, 0, 0, 0, 0, 0, 'b', 0, '.', 0, 'q', 0, 'm', 0, 'l',
+        0, 5, 0, 0, 0, 0, 0, 'c', 0, '.', 0, 'q', 0, 'm', 0, 'l',
+    };
+    static const uchar data[] = {0, 0, 0, 4, 's', 't', 'o', 'k'};
+    uchar tree[88] = {0};
+    tree[5] = FLAG_DIRECTORY; tree[9] = 3; tree[13] = 1;
+    for (int i = 1; i <= 3; i++) tree[22 * i + 3] = (uchar)(16 * (i - 1));
+    struct pack_delta delta = {0};
+    struct walk w = {.tree = tree, .names = names, .data = data, .node_size = 22};
+    snprintf(w.pack, sizeof w.pack, "%s", es);
+    int good = use_bin || pack_delta_open(&delta, es);
+    if (delta.base[0]) w.delta = &delta;
+    apply_pruned(&w, 0, "", 0, delta.base[0] ? PACK_OWN | PACK_ENGLISH : PACK_OWN, 0, 0, use_bin);
+    pack_delta_close(&delta);
+    for (int i = 0; i < 3; i++) {
+        const uchar *e = tree + 22 * (i + 1);
+#if defined(__aarch64__)
+        const uchar *b = (const uchar *)((intptr_t)data + (int32_t)be32(e + 10));
+#else
+        const uchar *b = (const uchar *)((uintptr_t)data + (uintptr_t)be32(e + 10));
+#endif
+        snprintf(out[i], 32, "%.*s", (int)be32(b), (const char *)b + 4);
+        if (b != data) assert(((uint64_t)be32(e + 14) << 32 | be32(e + 18)) == content_stamp(b + 4, be32(b)));
+    }
+    return good;
+}
+#define SHOWN(use_bin, good, a, b, c) do { \
+        char got_[3][32]; \
+        assert(shown(es, use_bin, got_) == (good)); \
+        assert(!strcmp(got_[0], a) && !strcmp(got_[1], b) && !strcmp(got_[2], c)); \
+    } while (0)
+
+static void test_language_from_english(void) {
+    char root[] = "/tmp/enginex-delta-XXXXXX", en[64], es[64], bin[96];
+    assert(mkdtemp(root));
+    snprintf(en, sizeof en, "%s/en", root); snprintf(es, sizeof es, "%s/es", root); snprintf(bin, sizeof bin, "%s/.pack.bin", es);
+    assert(!mkdir(en, 0755) && !mkdir(es, 0755));
+    uchar d[128];
+    size_t n = es_delta(d);
+    put_file(en, "a.qml", "say Hello now", 13);
+    put_file(en, "b.qml", "same", 4);
+    put_file(es, "from-en.delta", d, n);
+    SHOWN(0, 1, "say Hola now", "same", "stok");
+
+    /* The index holds the language's files, not the difference file. */
+    assert(pack_bin_build_dir(es) == 1);
+    pack_bin_unload(&g_pack_bin);
+    assert(pack_bin_try_load(es) == 1 && g_pack_bin.count == 2);
+    SHOWN(1, 1, "say Hola now", "same", "stok");
+    assert(!unlink(bin));
+
+    /* A file only the language has is used. What an older, whole pack left beside the difference file is not: the USB
+     * installer adds files to a copy of /data and removes none. */
+    put_file(es, "a.qml", "decir hola", 10);
+    put_file(es, "b.qml", "viejo", 5);
+    put_file(es, "c.qml", "solo", 4);
+    SHOWN(0, 1, "say Hola now", "same", "solo");
+    assert(pack_bin_build_dir(es) == 1);
+    pack_bin_unload(&g_pack_bin);
+    assert(pack_bin_try_load(es) == 1 && g_pack_bin.count == 3);
+    SHOWN(1, 1, "say Hola now", "same", "solo");
+    assert(!unlink(bin));
+    drop_file(es, "a.qml"); drop_file(es, "b.qml"); drop_file(es, "c.qml");
+
+    /* Missing in the one place both use: Engine's own file, and no index of half a pack that looks whole. */
+    drop_file(en, "a.qml");
+    SHOWN(0, 1, "stok", "same", "stok");
+    /* The English file is not the one the difference was made for: English, never a mixture, and no index. */
+    put_file(en, "a.qml", "say Hello new", 13);
+    SHOWN(0, 1, "say Hello new", "same", "stok");
+    assert(pack_bin_build_dir(es) == 0 && access(bin, F_OK));
+    put_file(en, "a.qml", "say", 3);
+    SHOWN(0, 1, "say", "same", "stok");
+    put_file(en, "a.qml", "say Hello now", 13);
+
+    /* Any damaged byte or a cut: this file or all files in English, never a crash (ASan) or another text. */
+    char text[3][32];
+    for (size_t i = 0; i < n; i++)
+        for (int bit = 0; bit < 8; bit++) {
+            d[i] ^= (uchar)(1 << bit);
+            put_file(es, "from-en.delta", d, n);
+            (void)shown(es, 0, text);
+            assert((!strcmp(text[0], "say Hello now") || !strcmp(text[0], "say Hola now")) && !strcmp(text[1], "same") && !strcmp(text[2], "stok"));
+            d[i] ^= (uchar)(1 << bit);
+        }
+    for (size_t cut = 0; cut < n; cut++) {
+        put_file(es, "from-en.delta", d, cut);
+        SHOWN(0, 0, "say Hello now", "same", "stok");
+        assert(pack_bin_build_dir(es) == 0 && access(bin, F_OK));
+    }
+    put_file(es, "c.qml", "solo", 4); // nor an index of the one file the language has of its own
+    SHOWN(0, 0, "say Hello now", "same", "solo");
+    assert(pack_bin_build_dir(es) == 0 && access(bin, F_OK));
+    drop_file(es, "c.qml");
+
+    /* A hook that did not know the difference file indexed it as the pack: that index is not used. */
+    put_file(es, "from-en.delta", d, n);
+    struct pack_bin_hdr hdr = {PACK_BIN_MAGIC, 1, sizeof hdr + sizeof(struct pack_bin_entry), 15, 0, 0, ""};
+    hdr.data_off = hdr.strings_off + 16;
+    read_pack_id(hdr.pack_id, sizeof hdr.pack_id);
+    struct pack_bin_entry ent = {0, 14, hdr.data_off, 4, 0};
+    FILE *f = fopen(bin, "wb");
+    assert(f && fwrite(&hdr, sizeof hdr, 1, f) && fwrite(&ent, sizeof ent, 1, f) && fwrite("/from-en.delta\0", 16, 1, f) &&
+           fwrite("\0\0\0\4EXPD", 8, 1, f) && !fclose(f));
+    pack_bin_unload(&g_pack_bin);
+    assert(pack_bin_try_load(es) == 0);
+    assert(!unlink(bin));
+    pack_bin_unload(&g_pack_bin);
+    drop_file(es, "from-en.delta"); drop_file(en, "a.qml"); drop_file(en, "b.qml");
+    assert(!rmdir(es) && !rmdir(en) && !rmdir(root));
+    puts("a language as its differences from the English pack: same bytes loose and indexed, damage ends in English or stock: PASS");
 }
 
 int main(void) {
+    test_language_from_english();
     const char *key = "QML_DISK_CACHE_PATH";
     const char *stock = "/data/AppDataUser/AIR Music Technology/Engine/.cache/qml";
     void *saved_access = access_cache;
@@ -73,8 +225,30 @@ int main(void) {
         unsetenv(mkey);
         assert(rmdir(want_mesa) == 0 && rmdir(xdg_tmp) == 0);
     }
+    /* Verify QT_VIRTUALKEYBOARD_LAYOUT_PATH redirects only when a keyboard Mod
+     * marker exists and not in safe-mode. */
+    {
+        const char *kkey = "QT_VIRTUALKEYBOARD_LAYOUT_PATH";
+        const char *kstock = "qrc:/QtQuick/VirtualKeyboard/content/layouts/EngineOS/";
+        unsetenv(kkey);
+        hook_test_engine = 0;
+    kb_layouts_ok = 1;
+        assert(!setenv(kkey, kstock, 1) && !strcmp(getenv(kkey), kstock));
+        hook_test_engine = 1;
+        kb_layouts_ok = 0;
+        assert(!setenv(kkey, kstock, 1) && !strcmp(getenv(kkey), kstock));
+        kb_layouts_ok = 1;
+        assert(!setenv(kkey, kstock, 1) && !strcmp(getenv(kkey), UI_ROOT "/keyboard_layouts"));
+        assert(!setenv(kkey, "other-layouts", 0) && !strcmp(getenv(kkey), UI_ROOT "/keyboard_layouts"));
+        stock_fallback = 1;
+        assert(!setenv(kkey, kstock, 1) && !strcmp(getenv(kkey), kstock));
+        stock_fallback = 0;
+        kb_layouts_ok = 0;
+        hook_test_engine = 0;
+        unsetenv(kkey);
+    }
     access_cache = saved_access;
-    puts("QML+Mesa cache: EngineX isolated; stock fallback, other processes and overwrite contract preserved: PASS");
+    puts("QML+Mesa+KeyboardLayout cache: EngineX isolated; stock fallback, other processes and overwrite contract preserved: PASS");
 
     /* Verify single-read .pack.bin mmap loader: valid load + O(1) dir/file hit,
      * corrupt data-prefix rejection, and stale pack_id rejection (fallback to loose files). */
@@ -302,6 +476,61 @@ int main(void) {
         assert(unlink(sym_f) == 0 && unlink(good_f) == 0 && rmdir(bad_dir) == 0);
 
         puts("pack.bin direct builder: deep dirs (>256), stale tmp reap, fail-closed abort: PASS");
+    }
+
+    /* Verify packs/shared fallback: serves shared assets across languages (both loose and .pack.bin
+     * modes), while language-specific pack entries take precedence over packs/shared. */
+    {
+        char lang_dir[] = "/tmp/enginex-lang-XXXXXX";
+        char shared_dir[] = "/tmp/enginex-shared-XXXXXX";
+        assert(mkdtemp(lang_dir) != NULL && mkdtemp(shared_dir) != NULL);
+        char lp[256], sp[256], sp2[256];
+        snprintf(lp, sizeof lp, "%s/a.qml", lang_dir);
+        snprintf(sp, sizeof sp, "%s/a.qml", shared_dir);
+        snprintf(sp2, sizeof sp2, "%s/b.png", shared_dir);
+        FILE *f1 = fopen(lp, "wb"); assert(f1 && fwrite("LANG_QML", 1, 8, f1) == 8 && !fclose(f1));
+        FILE *f2 = fopen(sp, "wb"); assert(f2 && fwrite("SHRD_QML", 1, 8, f2) == 8 && !fclose(f2));
+        FILE *f3 = fopen(sp2, "wb"); assert(f3 && fwrite("PNG_BODY!", 1, 9, f3) == 9 && !fclose(f3));
+
+        /* QRC v2 tree: root(0) -> children a.qml(1), b.png(2). */
+        static const uchar names[] = {
+            0, 5, 0, 0, 0, 0, 0, 'a', 0, '.', 0, 'q', 0, 'm', 0, 'l',
+            0, 5, 0, 0, 0, 0, 0, 'b', 0, '.', 0, 'p', 0, 'n', 0, 'g',
+        };
+        static const uchar data[] = {0, 0, 0, 4, 's', 't', 'o', 'k'};
+        for (int use_bin = 0; use_bin <= 1; use_bin++) {
+            if (use_bin) {
+                assert(pack_bin_build_dir(lang_dir) == 1);
+                pack_bin_unload(&g_pack_bin);
+                assert(pack_bin_try_load(lang_dir) == 1);
+            }
+            uchar tree[66] = {0};
+            tree[5] = FLAG_DIRECTORY; tree[9] = 2; tree[13] = 1;
+            tree[22 + 5] = FLAG_COMPRESSED; tree[22 + 21] = 1;
+            tree[44 + 3] = 16; /* name offset for b.png */
+            tree[44 + 5] = FLAG_COMPRESSED; tree[44 + 21] = 1;
+            struct walk w = {.tree = tree, .names = names, .data = data, .node_size = 22};
+            snprintf(w.pack, sizeof w.pack, "%s", lang_dir);
+            snprintf(w.shared, sizeof w.shared, "%s", shared_dir);
+            apply_pruned(&w, 0, "", 0, 1, 1, 0, use_bin);
+            assert(w.replaced == 2);
+#if defined(__aarch64__)
+            assert(!w.failed);
+            const uchar *b1 = (const uchar *)((intptr_t)data + (int32_t)be32(tree + 22 + 10));
+            const uchar *b2 = (const uchar *)((intptr_t)data + (int32_t)be32(tree + 44 + 10));
+#else
+            const uchar *b1 = (const uchar *)((uintptr_t)data + (uintptr_t)be32(tree + 22 + 10));
+            const uchar *b2 = (const uchar *)((uintptr_t)data + (uintptr_t)be32(tree + 44 + 10));
+#endif
+            assert(be32(b1) == 8 && memcmp(b1 + 4, "LANG_QML", 8) == 0);
+            assert(be32(b2) == 9 && memcmp(b2 + 4, "PNG_BODY!", 9) == 0);
+        }
+        pack_bin_unload(&g_pack_bin);
+        char lbin[256];
+        snprintf(lbin, sizeof lbin, "%s/.pack.bin", lang_dir);
+        assert(unlink(lbin) == 0 && unlink(lp) == 0 && unlink(sp) == 0 && unlink(sp2) == 0);
+        assert(rmdir(lang_dir) == 0 && rmdir(shared_dir) == 0);
+        puts("packs/shared fallback (loose + .pack.bin) and lang precedence: PASS");
     }
     return 0;
 }

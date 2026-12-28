@@ -59,7 +59,7 @@ type Tap4Reader struct {
 	samples  []float32
 	readPos  uint32
 	synced   bool
-	overruns uint64
+	overruns atomic.Uint64 // written by the audio loop, read by the status keeper
 }
 
 func monoNowMs() uint32 {
@@ -155,7 +155,7 @@ func (r *Tap4Reader) Status() Tap4Status {
 		SampleRate:  atomic.LoadUint32(&r.hdr.SampleRate),
 		ActiveChans: atomic.LoadUint32(&r.hdr.ActiveChans),
 		Callbacks:   atomic.LoadUint32(&r.hdr.Callbacks),
-		Overruns:    r.overruns,
+		Overruns:    r.overruns.Load(),
 	}
 }
 
@@ -180,7 +180,7 @@ func (r *Tap4Reader) ReadAvailable(dst []float32, maxFrames int) int {
 	}
 	if avail > tap4RingFrames-64 {
 		// Ring lapped us: jump cleanly to live head minus small margin.
-		r.overruns++
+		r.overruns.Add(1)
 		r.readPos = wp - 256
 		avail = 256
 	}
@@ -216,7 +216,7 @@ func (r *Tap4Reader) ReadAvailable(dst []float32, maxFrames int) int {
 	// Verify writer did not overwrite the tail while we read it.
 	wpAfter := atomic.LoadUint32(&r.hdr.WritePos)
 	if wpAfter-rp > tap4RingFrames {
-		r.overruns++
+		r.overruns.Add(1)
 		r.readPos = wpAfter
 		return 0
 	}

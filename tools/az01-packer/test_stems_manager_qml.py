@@ -28,6 +28,7 @@ let pollReply = null;
 const verifies = [];        // request ids the deck asked the server to verify
 let verifyReply = {ok: true}, verifyHeld = null;
 let scMgrPolling = false;
+let scStemTotal = 0, scStemCount = 0; // Engine's own Stems queue: tracks of this run, and how many are left
 let pendingPlayer = null;
 const scRePrepareTimeout = {restart(){}, stop(){}};
 let scStemSlots = {};        // root.scStemSlots: universal-id library slot -> {uuid, base, at}, learned from drawn rows
@@ -237,7 +238,7 @@ assert.deepEqual(log, [['remove', '42'], ['render', '42']]);
         src = (bp.SERVICES_MAIN)
         reasons = set(re.findall(r'scMgrReport\([^,()]+, "(?:done|failed|skipped)", "([a-z_]+)"\)', src))
         reasons |= set(re.findall(r'"(?:done|failed|skipped)", "([a-z_]+)"', src))
-        self.assertTrue({"render_started", "render_not_started", "no_answer", "loaded", "deck_unknown"} <= reasons, reasons)
+        self.assertTrue({"render_started", "render_queued", "not_taken", "render_not_started", "no_answer", "loaded", "deck_unknown"} <= reasons, reasons)
 
     def test_track_loaded_on_any_deck_is_skipped(self):
         self.js(r"""
@@ -359,6 +360,14 @@ scMgrPoll();                                                     // a flow is ru
 assert.equal(gets.length, 2);
 """)
 
+    def test_polling_says_how_many_tracks_engine_still_has_to_make(self):
+        """#549: the server hands the next Recalculate over only when Engine is nearly through, so it has to know."""
+        self.js(r"""
+pollReply = null;
+for (const [total, count] of [[0, 0], [1, 0], [1, 1], [3, 2], [200, 200], [0, 1]]) { scStemTotal = total; scStemCount = count; scMgrPoll(); }
+assert.deepEqual(gets.map(u => /\/requests\/next\?left=(\d+)$/.exec(u)[1]), ['0', '1', '1', '2', '200', '0']); // Engine names the total first, and forgets it first
+""")
+
     def test_the_deck_flow_still_asks_the_dj_for_its_own_taps(self):
         self.js(r"""
 scReConfirm('42', true, scRePin('42'));                          // the deck's own "Analyze Again" path: its question's pinned track comes with it
@@ -424,18 +433,20 @@ scMgrStart(slotReq('r9', 'delete', 'int-uuid', 42, 0));
 assert.deepEqual(log, [['remove', '42']]);
 """)
 
-    def test_an_unseen_or_stale_slot_acts_on_nothing(self):
+    def test_an_undrawn_slot_is_found_and_a_remembered_one_proves_nothing(self):
         self.js(r"""
-// The deck has not drawn the stick's rows yet: only slot 0 is tried, and it is another library.
+// The deck has not drawn the stick's rows: every slot is asked all the same (#538).
 scMgrStart(slotReq('a', 'delete', 'usb-uuid', 42, 1));
-// The slot the deck remembers now holds another stick: Engine's answer decides, not the memory.
+assert.deepEqual(log.splice(0), [['remove', String(U + 42)]]);
+scReRemoved([U + 42]);
+sent.length = 0;
+// A memory of a stick that is gone: Engine's answer decides, not the memory.
 scStemSlots = {1: {uuid: 'old-stick', base: U, at: 0}};
 scMgrStart(slotReq('b', 'delete', 'old-stick', 42, 1));
-// A memory entry that is not a slot base is never used to build an id.
-scStemSlots = {1: {uuid: 'usb-uuid', base: U + 5, at: 0}};
-scMgrStart(slotReq('c', 'delete', 'usb-uuid', 42, 1));
 assert.deepEqual(log, []);
-assert.deepEqual(sent.map(x => [x.id, x.status, x.reason]), [['a', 'failed', 'identity'], ['b', 'failed', 'identity'], ['c', 'failed', 'identity']]);
+assert.deepEqual(sent.map(x => [x.id, x.status, x.reason]), [['b', 'failed', 'identity']]);
+// Only whole slots are ever asked, the 32 a universal id can hold.
+assert.ok(asked.every(x => Number(x) % U === 42 && Number(x) < 32 * U), asked.join());
 """)
 
     def test_one_library_in_two_slots_is_refused(self):

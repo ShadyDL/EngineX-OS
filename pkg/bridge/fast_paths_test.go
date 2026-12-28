@@ -20,6 +20,9 @@ func TestIssue417FastPathNormalization5000Rows(t *testing.T) {
 	start := time.Now()
 	normalizeFastPaths(view)
 	elapsed := time.Since(start)
+	if len(view.Tracks) != len(tracks) {
+		t.Fatalf("%d of %d rows left", len(view.Tracks), len(tracks))
+	}
 	for i, track := range view.Tracks {
 		if !norm.NFC.IsNormalString(track.Rel) || !strings.Contains(track.Rel, fmt.Sprint(i)) {
 			t.Fatalf("row %d was not normalized in place: %q", i+1, track.Rel)

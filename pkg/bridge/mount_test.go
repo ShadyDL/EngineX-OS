@@ -330,8 +330,13 @@ func TestMountFirstInsert(t *testing.T) {
 			t.Fatalf("no timing line for %q in:\n%s", step, out)
 		}
 	}
-	if entries, _ := os.ReadDir(dbDir(mount)); len(entries) != 2 {
-		t.Fatalf("Database2 holds %v, want m.db and the snapshot", entries)
+	entries, _ := os.ReadDir(dbDir(mount))
+	var dbNames []string
+	for _, e := range entries {
+		dbNames = append(dbNames, e.Name())
+	}
+	if !reflect.DeepEqual(dbNames, []string{".enginex-mp3-grid-stamp", ".rb-bridge-snapshot", "m.db"}) {
+		t.Fatalf("Database2 holds %v, want [.enginex-mp3-grid-stamp .rb-bridge-snapshot m.db]", dbNames)
 	}
 }
 

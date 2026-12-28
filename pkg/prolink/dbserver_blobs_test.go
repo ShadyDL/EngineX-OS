@@ -22,7 +22,7 @@ func TestDBServerCDJ3000BlobReplies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &DBServer{Library: lib, Root: root, tracks: map[uint32]rekordbox.Track{lib.Tracks[0].ID: lib.Tracks[0]}}
+	s := &DBServer{Library: lib, Root: root}
 	for _, tc := range []struct {
 		kind uint16
 		args []dbField
@@ -35,7 +35,7 @@ func TestDBServerCDJ3000BlobReplies(t *testing.T) {
 		{0x2204, []dbField{dbNumber(0x01080301), dbNumber(1)}, 0x4602, 4},
 		{0x2904, []dbField{dbNumber(0x01080301), dbNumber(1), dbNumber(0)}, 0x4a02, 4},
 	} {
-		m, ok := s.analysisReply(dbMessage{tx: 7, kind: tc.kind, args: tc.args})
+		m, ok := s.analysisReply(dbMessage{tx: 7, kind: tc.kind, args: tc.args}, false)
 		if !ok || m.kind != tc.want || len(m.args) < tc.min || m.args[3].tag != 0x14 {
 			t.Fatalf("kind 0x%04x reply=%+v ok=%v", tc.kind, m, ok)
 		}

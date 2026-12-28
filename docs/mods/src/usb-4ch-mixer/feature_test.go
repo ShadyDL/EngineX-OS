@@ -449,7 +449,7 @@ func TestAutoRoleDetectsPlugAndUnplugOnRightAndLeft(t *testing.T) {
 			Device: "hw:3,0", HasPlayback: true, PlayChans: 8, IsDJM450: true,
 		}}
 	}
-	f.openPlaybackFunc = func(card, dev, channels, rate, format, wantPeriod, wantPeriods int) (*PCMStream, error) {
+	f.openPlaybackFunc = func(card, dev, channels, rate, format, wantPeriod, wantPeriods int) (pcmPlayback, error) {
 		return nil, errors.New("fake pcm unavailable")
 	}
 

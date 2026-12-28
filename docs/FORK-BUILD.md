@@ -662,6 +662,29 @@ GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 go vet ./pkg/webui/ ./pkg/enginedb/ 
 python3 tools/ui-mod/test_memory_cues.py
 ```
 
+## Upstream binnengehaald (28-12-2026)
+
+`main` van de fork staat gelijk met `upstream/main` (`1dd78f60b`). Dat was een
+fast-forward van 2542 commits; upstream draait nu 5.4.0.5-r10. `memory-cues`
+kreeg upstream via een merge op `memory-cues-upstream`. 41 conflictblokken in
+23 bestanden, zo opgelost:
+
+- **Instant Stems (#197): de versie van upstream.** Upstream nam onze PR over
+  als #488. Daarom zijn de READMEs, de site, het handboek, `internal/stems`
+  en `stems_live_wiring*.go` die van upstream.
+- **Onze eigen delen behouden:**
+  - de segmentregel van `enginex-stemsd`
+  - het foutenlog (`StartErrorLog`, `cause=` in de laadregel)
+  - de instellingen `bandFeedback` en `outputWaveform`
+  - de memory cues, de aftelling, EQ on Waveform en Output Waveform in `build_packs.py`
+  - de framecap in `build-data-bundle.py`
+- **De webconsole is die van upstream.** Upstream heeft hem opnieuw
+  ontworpen. Ons paneel "Recent warnings and errors" staat nu als inklapbare
+  kaart op de SSH-pagina.
+- **`three_band` heet bij upstream `band_style`** en kent ook de stijl Blue.
+  EQ on Waveform rekent nu met `band_style`, dus met dezelfde basiskleuren
+  als upstream.
+
 ## Framecap: de beeldsnelheid van het scherm begrenzen (28-12-2026)
 
 **Waarom.** Op de SC Live 4 gebruikt de tekenthread van Engine (`SceneGraph`)

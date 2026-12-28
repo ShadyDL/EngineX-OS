@@ -10,7 +10,6 @@ func monoPeakNEON(p *[4]float32, s *peakMonoState, samples []float32)
 var hasBandPair64SIMD = cpu.ARM64.HasASIMD
 
 // stats: low peak, high peak, low square sum, high square sum.
-//
 const hasOverview3BandVFP64 = false
 
 //go:noescape

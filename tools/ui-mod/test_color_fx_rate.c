@@ -47,10 +47,11 @@ static const void *bt_key;
 static int failures;
 #define CHECK(c, ...) do { if (!(c)) { ++failures; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
+#include "test_fx_memory.h"
 static struct sc_pfx_instance fx;
 static void fresh(unsigned rate)
 {
-    memset(&fx, 0, sizeof fx);
+    fresh_instance(&fx);
     sc_pfx_instance_prepare(&fx);
     SET_RATE(fx, rate);
 }
@@ -291,7 +292,7 @@ static void hook_setup(const char *type, int style)
 {
     for (unsigned i = 0; i < CFX_CHANNELS; ++i) {
         cfx_channels[i].node = NULL;
-        memset(&cfx_channels[i].dsp, 0, sizeof cfx_channels[i].dsp);
+        fresh_instance(&cfx_channels[i].dsp);
         sc_pfx_instance_prepare(&cfx_channels[i].dsp);
         cfx_knobs[i] = 0x3f000000u;
     }

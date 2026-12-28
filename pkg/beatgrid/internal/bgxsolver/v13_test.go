@@ -258,12 +258,12 @@ func TestV13MeterDetectionUnbiased(t *testing.T) {
 	trials := 500
 
 	type scen struct {
-		name      string
-		mTrue     int
-		subPos    int
-		subAmp    float64
-		wantHat   int
-		wantAbst  bool
+		name     string
+		mTrue    int
+		subPos   int
+		subAmp   float64
+		wantHat  int
+		wantAbst bool
 	}
 	scens := []scen{
 		{"2/4", 2, -1, 0, 4, false},

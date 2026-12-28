@@ -1,13 +1,121 @@
 #!/usr/bin/env python3
 """Build the UI packs engine_ui_hook.c loads into Engine (see README.md)."""
 import argparse
+import importlib.util
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pack_delta
+import page_history
+
+
+# Qt 6.7 (5.4.0's Engine) never lets go of a request that came to nothing: QQmlXMLHttpRequest::send() takes a lasting reference to its own
+# object, finished() gives it back, error() does not. Error is every status from 400 on, a refused connection, one that was cut. The object
+# stays, with its answer and everything its handler closes over, and the JavaScript collector, which stops the screen while it runs, walks
+# through all of them each time. So every request of the pack is made by scRequest(): one that failed goes out once more, a few seconds
+# later, to an empty data: address, which needs no network and ends well, and Qt lets go of it. Nothing is shared between two callers, so
+# they see what they always saw. In the source a request is still written "new XMLHttpRequest()"; share_requests() puts the helper in.
+REQUESTS = """
+	property var scRequests: [] // {x: request, over: when it was first seen to have come to nothing}
+	function scNothing() {}
+	function scRequest() {
+		const now = Date.now(), still = [], x = new XMLHttpRequest() // the helper itself
+		for (const r of scRequests) {
+			const s = r.x.readyState
+			if (s === 4 && r.x.status >= 200 && r.x.status < 400) continue
+			if (s > 0 && s < 4) { if (now - r.at < 600000) still.push(r); continue }
+			// Failed, cut off or never sent. Its caller may still look at it in this moment.
+			if (!r.over) r.over = now
+			if (now - r.over < 3000) { still.push(r); continue }
+			r.x.onreadystatechange = scNothing
+			r.x.open("GET", "data:,")
+			r.x.send()
+		}
+		still.push({x: x, at: now, over: 0})
+		scRequests = still
+		return x
+	}
+"""
+
+
+# Qt opens at most six connections to one address, for all requests of all screens together, and keeps the one of a request that was given
+# up until its answer comes. So a few requests that wait (Stems of eight streamed rows, a slow stick, a linked player that has gone) held up
+# every other one: the shadow decks, the settings, the state of the services. Every kind that can wait has an address of its own here, all of
+# them this unit's own stream-sync (127.0.0.0/8 is the unit itself): a kind can only ever hold up itself. 127.0.0.1 is for what stream-sync
+# answers from memory or its settings file. One line is one address; a new kind goes into one of the two lists (test_ui_perf.py asks for it).
+WAITING = (
+    ("shadow",),  # held until a linked player's decks change
+    ("media/prompt/wait",),  # held until a read-only drive comes
+    ("consolesend",),  # held until a player or console asks
+    ("stems/source",),  # the whole download of a track, up to eight at once
+    ("stems/official",),  # asks TIDAL
+    ("stems/local",),  # a deck's load: looks for the stemmed file
+    ("stems/track-id",),  # the library, which Engine may hold
+    ("stems/requests/next", "stems/requests/player", "stems/requests/verify", "stems/sources"),  # read the drives
+    ("decks", "clock"),  # look at the file on the deck
+    ("line-keep",),
+    ("rekordbox/priority",),
+    ("preview/read",),  # reads the track from its drive
+    ("trackgain", "automix/song"),  # a deck's load: the drive's library
+    ("update",),  # GitHub
+    ("servers/", "tunnel"),  # tries the server the DJ typed in
+    ("login",),  # a service's own sign-in server
+    ("offline", "offline/tracks", "offline/prepare", "offline/remove"),
+    ("library/analyze", "library/analyze/", "trackgain/backfill"),  # count tracks on the drives
+    ("track-metadata", "hotcues"),  # write to the drive's library
+    ("settings-copy", "deck-share"),  # another player, a USB stick
+    ("art",),  # covers, from the service's own server
+)
+AT_ONCE = ("analyzer/deck-state", "art/gen", "automix/fade", "bluetooth", "boot", "boot/ready", "console-qr", "debug/shadow", "decks/alive", "dvs/status",
+           "load-row", "login/qr", "media/prompt/reply", "media/read-only", "mic-fx/tempo", "rekordbox/list", "rekordbox/nav", "remote-load", "shadow/display",
+           "shadow/position-feed", "stems/requests/result", "trackgain/status", "ui", "ui-busy", "views")
+SERVICE = "http://127.0.0.1:8080/v1/enginex/"
+OWN_ADDRESS = {path: f"http://127.0.1.{n}:8080/v1/enginex/" for n, kind in enumerate(WAITING, 1) for path in kind}
+
+
+def share_requests(text):
+    """Every new XMLHttpRequest() of an EngineX file goes through root.scRequest(), but for the lines marked "// kept" (one object that is
+    opened again and again, whose handler is set once) and the helper's own. Every request that can wait goes to its own address (WAITING)."""
+    text = re.sub(re.escape(SERVICE) + r"([a-z/-]+)(?=[\"?])", lambda m: OWN_ADDRESS.get(m[1], SERVICE) + m[1], text)
+    return re.sub(r"new XMLHttpRequest\(\)(?! // (?:kept|the helper itself))", "root.scRequest()", text)
+
+
+def _load_splash_anim():
+    path = Path(__file__).resolve().parent / "splash_anim.py"
+    spec = importlib.util.spec_from_file_location("enginex_splash_anim", path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _splash_anim_qml():
+    return _load_splash_anim().build_splash_qml_snippet()
+
+# The start picture (film, drawn scene or still) goes as soon as the DJ can play, on every model. Stock starts this animation when the picture
+# is made (isUnlocked is true from then on, but on a deck whose logo has to be held) and takes 0.5 s and a 2 s fade, all of it with the whole
+# screen dead under AIRMouseEventBlocker. An animation is stepped after a frame has gone to the screen, and by Engine's own thread: the first
+# step comes when that thread is free again and the decks have been drawn under the picture. 50 ms more, for the frame after it, then touches
+# go to the decks and the picture fades. Nothing of the film is waited for (but see SPLASH_STAYS).
+SPLASH_GOES = [
+    ("            PauseAnimation {\n                duration: PlanckGUI.views.splashScreenController.viewModel.hasConfirmation ? 0 : 500\n            }\n",
+     "            PauseAnimation { duration: 50 }\n\n            PropertyAction { target: splashscreen; property: \"enabled\"; value: false }\n"),
+    ("duration: PlanckGUI.views.splashScreenController.viewModel.hasConfirmation ? 1000 : 2000\n", "duration: 300\n"),
+]
+
+# A first-generation deck with its film (splash_anim.py scBootAnimFirst): the film began a few seconds ago only, so it may stay as long as stock's own
+# picture does, 2.5 s from the moment Engine is ready to the end of the fade, and never longer. A touch ends it at once.
+SPLASH_STAYS = ("        SequentialAnimation {\n            running: PlanckGUI.views.splashScreenController.viewModel.isUnlocked\n",
+                "        Timer {\n            interval: 2100\n            running: scBootAnim.stays && PlanckGUI.views.splashScreenController.viewModel.isUnlocked\n"
+                "            onTriggered: scBootAnim.filmDone = true\n        }\n\n"
+                "        SequentialAnimation {\n            running: PlanckGUI.views.splashScreenController.viewModel.isUnlocked && !scBootAnim.stays\n")
 
 BOOT_READY = r'''
                     id: scBootSplash
@@ -60,8 +168,81 @@ def verify_boot_ready_loader(text):
         raise ValueError("boot-ready: stock splash loader is missing or already declares an id")
 
 
+# Start speed: what a start need not show is built once Engine takes commands. Stock builds the whole screen first, with every page,
+# menu and deck nobody sees yet, before its first picture. Each such place is a Loader with three rules (later_loader()):
+# built at once when it is shown, at the latest from root.scLater on, and never taken down again. The decks come first, because a loaded
+# track shows them; the views that need a finger first (root.scLast) a little later.
+# Stock's TimeInfo.qml cannot be built in slices: it turns its two sides over blindly, and once a side comes later than the state that asks
+# for it, the side that faces the DJ stays empty for good. Ours can, and says so (root.scOwnTimes). A Mod that brings its own copy (the
+# XDJ-AZ theme does) does not: then nothing is built in slices and nothing waits longer than the first turn of the event loop, as in stock.
+START_LATER = """
+    // Engine is unlocked and its event loop runs (no timer fires before that): the rest of the screen is built from here on.
+    property bool scLater: false
+    property bool scLast: false
+    property bool scOwnTimes: false // set by our TimeInfo.qml, and there are always some in what a start shows
+    Timer {
+        property int ticks: 0
+        interval: 100; repeat: true; running: !root.scLast
+        onTriggered: {
+            const splash = PlanckGUI.views ? PlanckGUI.views.splashScreenController : null
+            ticks++
+            if (!root.scOwnTimes) root.scLater = root.scLast = true
+            else if (root.scLater) root.scLast = ticks >= 15
+            else if (ticks >= 100 || (splash && splash.viewModel && splash.viewModel.isUnlocked)) { root.scLater = true; ticks = 0 }
+        }
+    }
+"""
+
+
+def skip_keys_rest(indent: str) -> str:
+    """#542: when the previous / next arrows (#146) stand beside a deck's track name. They do nothing while the deck plays, and take 80 points from a name that
+    has about 300 on a PRIME GO: after a second of playing the whole line is the name's, a second after a stop they are back. A tap on CUE changes nothing.
+    With the switch in the Web Console off they are never there."""
+    return (f"{indent}property bool scPlaysOn: false\n"
+            f"{indent}Timer {{\n"
+            f"{indent}    interval: 1000\n"
+            f"{indent}    running: artistSong.scNoSkipKeys && artistSong.scPlaysOn !== artistSong.scPlaying\n"
+            f"{indent}    onTriggered: artistSong.scPlaysOn = artistSong.scPlaying\n"
+            f"{indent}}}\n"
+            f"{indent}readonly property bool scSkipKeysOn: scNoSkipKeys && !scPlaysOn && !(typeof root !== \"undefined\" && root && root.scTrackArrows === false)\n")
+
+
+def later_loader(shown: str, wanted: str, indent: str, when: str = "scLater") -> str:
+    """The lines of a Loader whose content waits for root.scLater (or scLast). shown: it is on the screen now; wanted: stock's own condition for having it at all.
+    Out of sight it is built in slices between two pictures; when it is shown meanwhile, `asynchronous: false` makes Qt finish it at once.
+    With a Mod's own TimeInfo.qml nothing is built in slices (START_LATER)."""
+    return (f"{indent}property bool scBuilt: false\n"
+            f"{indent}readonly property bool scShown: {shown}\n"
+            f"{indent}asynchronous: !scShown && typeof root !== \"undefined\" && root.scOwnTimes\n"
+            f"{indent}onScShownChanged: if (scShown) scBuilt = true\n"
+            f"{indent}active: {wanted} && (scShown || scBuilt || typeof root === \"undefined\" || root.{when})")
+
+
 FX_CONTROLLER = r'''
     property var scFxControllers: []
+    // Track loading briefly republishes the stock FX type before the deck's
+    // assignment settles.  Keep that Engine-owned transition from being
+    // mistaken for a user selection and racing an fxMode=0 unmap (#481).
+    property bool scFxTrackLoadGuard: false
+    Timer {
+        id: scFxTrackLoadGuardTimer
+        interval: 750
+        onTriggered: root.scFxClearTrackLoadGuard()
+    }
+    function scFxClearTrackLoadGuard() {
+        scFxTrackLoadGuard = false
+        for (let i = 0; i < scFxControllers.length; ++i) {
+            const c = scFxControllers[i]
+            if (!c || !c.scFxNeedsUnmap || c.scFxSelected >= 0 || c.scFxBusy || c.scFxTypeName === "Flanger") continue
+            c.scFxNeedsUnmap = false
+            const ts = c.scFxTargets()
+            for (let j = 0; j < ts.length; ++j) scCall("fxUnit=" + ts[j].unit + "&fxMode=0")
+        }
+    }
+    function scFxMarkTrackLoad() {
+        scFxTrackLoadGuard = true
+        scFxTrackLoadGuardTimer.restart()
+    }
     property bool scFxMsSending: false
     property int scFxMsRequest: 0
     Timer { id: scFxMsTimeout; interval: 2000; onTriggered: root.scFxMsExpire() }
@@ -139,6 +320,7 @@ FX_CONTROLLER = r'''
         if (scFxSelected >= 0 && !scFxBusy && scFxTypeName !== "Flanger") {
             scFxSelected = -1; scFxIndex = djFxView ? djFxView.selectionIndex : -1
             scFxPublishIndex()
+            if (root.scFxTrackLoadGuard) { scFxNeedsUnmap = true; return }
             const ts = scFxTargets()
             for (let i = 0; i < ts.length; ++i) root.scCall("fxUnit=" + ts[i].unit + "&fxMode=0")
         }
@@ -204,6 +386,37 @@ FX_CONTROLLER = r'''
     Connections {
         target: scCtrl.scFxTimeParameter
         function onValueChanged() { root.scFxMsKnob(scCtrl.scFxTimeParameter) }
+    }
+    // #342: stock gives every effect its own Beats when it is chosen. A PX effect borrows the Flanger, whose 16 beats would
+    // bring an echo in after eight seconds, so each PX effect starts at its own division (Spiral, Pitch Echo, Slip Roll,
+    // Dub Echo, Space, Jet Flanger), and the stock Flanger gets its 16 back when it follows a PX effect.
+    readonly property var scFxBeats: [16, 1, 1, 0.25, 0.25, 1, 4]
+    // The view's own step, which the panel never uses, steps that one effect once for every channel: two or four divisions.
+    // One channel's beat button is one division there.
+    readonly property bool scFxOneUnit: ["JP20", "JP21"].indexOf(Config.device.name) >= 0 // hardware reason: SC LIVE 2 and SC LIVE 4 have one effect for all channels
+    property bool scFxBeatsDue: false
+    onScFxSelectedChanged: scFxBeatsDue = true
+    onScFxBusyChanged: if (!scFxBusy && scFxBeatsDue && scFxQueued < 0) { scFxBeatsDue = false; scFxBeatsStep.left = 40; scFxBeatsStep.wait = 0; scFxBeatsStep.start() }
+    // One division at a time, the next one when Engine shows the last (it can come late, and of several at once one can be
+    // dropped); a step that shows nothing for a quarter of a second is made again.
+    Timer {
+        id: scFxBeatsStep
+        property int left: 0
+        property int wait: 0
+        property real from: 0
+        interval: 30; repeat: true; triggeredOnStart: true
+        onTriggered: {
+            const mode = scCtrl.scFxSelected >= 0 ? scCtrl.scFxSelected - scCtrl.scFxStock.length + 1 : 0, p = scCtrl.scFxTimeParameter
+            const want = scCtrl.scFxBeats[mode]
+            if (scCtrl.scFxBusy || !p || !(p.value > 0) || --left < 0 || scCtrl.scFxTypeName !== "Flanger" ||
+                (root.scFxTimeMode === "ms" && (mode === 1 || mode === 2 || mode === 4))) { stop(); return }
+            if (wait > 0 && p.value === from) { --wait; return }
+            if (p.value === want) { stop(); return }
+            from = p.value; wait = 8
+            const one = scCtrl.scFxOneUnit ? Planck.getProperty(scCtrl.scFxPath + (from < want ? "IncrementBeats" : "DecrementBeats")) : null
+            if (one && one.translator) { one.translator.state = true; one.translator.state = false }
+            else if (from < want) p.incValue(); else p.decValue()
+        }
     }
     property int scFxIndex: -1
     property int scFxSelected: -1
@@ -315,7 +528,7 @@ FX_CONTROLLER = r'''
             scFxTurnDir = dir
             if (step === 1) {
                 scFxTurnAccum = 0
-                const next = Math.max(0, Math.min(scFxNames.length - 1, cur + dir))
+                const next = scFxStep(cur, dir)
                 if (next !== cur) {
                     scFxIndex = next
                     scFxPublishIndex()
@@ -336,7 +549,7 @@ FX_CONTROLLER = r'''
             if (scFxTurnAccum < step) return
             scFxTurnAccum = 0
             let at = scFxIndex >= 0 ? scFxIndex : (scFxSelected >= 0 ? scFxSelected : djFxView.selectionIndex)
-            const next = Math.max(0, Math.min(scFxNames.length - 1, at + dir))
+            const next = scFxStep(at, dir)
             if (next === at) return
             scFxIndex = next
             scFxPublishIndex()
@@ -357,6 +570,16 @@ FX_CONTROLLER = r'''
             scFxPxCommit.restart()
             scFxCancelHandshake()
         }
+    }
+    // #509: the next entry a turn lands on, skipping hidden effects (the one that is on stays reachable);
+    // nothing shown further that way: stay, as at the stock list's end. Nothing hidden: the next entry.
+    function scFxStep(at, dir) {
+        const next = Math.max(0, Math.min(scFxNames.length - 1, at + dir))
+        if (typeof root.scBeatFxIsHidden !== "function" || !root.scBeatFxHideOn || next === at) return next
+        const cur = root.scBeatFxKey(scFxTypeName)
+        for (let i = next; i >= 0 && i < scFxNames.length; i += dir)
+            if (!root.scBeatFxIsHidden(scFxNames[i]) || i === scFxSelected || root.scBeatFxKey(scFxNames[i]) === cur) return i
+        return at
     }
     function scFxTargets() {
         const isSharedSingle = typeof Config !== "undefined" && Config && Config.audio && Config.audio.fx &&
@@ -679,6 +902,46 @@ FX_SELECTOR = r'''
         if (scFxController && scFxController.scFxEnabled) scFxController.scFxAccept(index)
         else if (djFxView) djFxView.selectEffect(index)
     }
+    // #509: the popup lists the shown effects; the one that is on (and a PX mode in use) stays listed.
+    readonly property string scFxCurName: scFromEngineFx(djFxView && djFxView.selectParameter ? String(djFxView.selectParameter.valueText || "") : "")
+    readonly property var scFxShown: {
+        const out = []
+        const on = typeof root !== "undefined" && root && !!root.scBeatFxHideOn
+        const cur = on ? root.scBeatFxKey(scFxCurName) : ""
+        for (let i = 0; i < scFxNames.length; ++i)
+            if (!on || !root.scBeatFxIsHidden(scFxNames[i]) || i === scFxSelected || root.scBeatFxKey(scFxNames[i]) === cur) out.push(i)
+        return out
+    }
+    readonly property var scFxShownNames: scFxShown.map(i => scFxNames[i])
+    function scFxToShown(i) {
+        const p = scFxShown.indexOf(i)
+        if (p >= 0) return p
+        for (let k = 0; k < scFxShown.length; ++k) if (scFxShown[k] > i) return k
+        return Math.max(0, scFxShown.length - 1)
+    }
+    function scFxFromShown(p) { return p >= 0 && p < scFxShown.length ? scFxShown[p] : -1 }
+    readonly property string scFxEnginePath: Config.audio.fx.sendEffectSlots > 0 ? "/Engine/Mixer/DJFxUnit" + scFxUnit + "/" : "/Engine/Mixer/Channel" + (scFxUnit - 2) + "/DJFx/"
+    // Engine's own index moves by the screen encoder (IncIndex) and the stepped select knobs: when it lands on a
+    // hidden effect while the popup is up, it moves on the same way to the next shown one (back at the list's end).
+    property int scFxLastSelection: -1
+    Connections {
+        target: djFx.djFxView
+        ignoreUnknownSignals: true
+        function onSelectionIndexChanged() { djFx.scFxSkipHidden() }
+    }
+    function scFxSkipHidden() {
+        if (!djFxView) return
+        const i = djFxView.selectionIndex, prev = scFxLastSelection
+        scFxLastSelection = i
+        if (scMixFxOpen || (scFxController && scFxController.scFxEnabled) || !djFxView.selectionPopoutVisible) return
+        if (i < 0 || i >= scFxNames.length || scFxShown.indexOf(i) >= 0) return
+        const dir = prev >= 0 && i < prev ? -1 : 1
+        let t = -1
+        for (let k = i + dir; t < 0 && k >= 0 && k < scFxNames.length; k += dir) if (scFxShown.indexOf(k) >= 0) t = k
+        for (let k = i - dir; t < 0 && k >= 0 && k < scFxNames.length; k -= dir) if (scFxShown.indexOf(k) >= 0) t = k
+        const p = t >= 0 ? Planck.getProperty(scFxEnginePath + "PreselectIndex") : null
+        if (p && p.translator) p.translator.unnormalized = t
+    }
     function scFxAbort() {
         if (scMixFxOpen) {
             if (typeof root !== "undefined" && root) root.scMixstreamFxOpen = false
@@ -762,14 +1025,64 @@ FX_KNOB = r'''
             readonly property int scFxUnit: fxConfig.hasSendStyleEffects ? Number(modelData) : (scFxIsSharedSingle ? 3 : 3 + Math.max(0, Number(String(modelData).replace("Channel", "")) - 1))
             readonly property bool scFxIsPrimary: !scFxIsSharedSingle || index === 0
             readonly property string scFxBus: "/GUI/Scripted/EngineXFx" + scFxUnit
-            readonly property var scFxReady: Planck.getProperty(scFxBus + "Ready")
+            // #518: this file loads in the controller assignments' QML engine, which can be up before the GUI creates its
+            // /GUI/Scripted properties. A lookup made then never gets a translator, so look again until it has one.
+            // scFxCanUse() runs first on every turn and push, so it looks for all of them.
+            property var scFxReady: Planck.getProperty(scFxBus + "Ready")
             property bool scFxPushOwned: false
+            function scFxLookAgain() {
+                if (!scFxReady || !scFxReady.translator) scFxReady = Planck.getProperty(scFxBus + "Ready")
+                if (!scFxHideLo || !scFxHideLo.translator) scFxHideLo = Planck.getProperty("/GUI/Scripted/EngineXFxHideLo")
+                if (!scFxHideHi || !scFxHideHi.translator) scFxHideHi = Planck.getProperty("/GUI/Scripted/EngineXFxHideHi")
+                if (!scFxHideN || !scFxHideN.translator) scFxHideN = Planck.getProperty("/GUI/Scripted/EngineXFxHideN")
+            }
             function scFxCanUse() {
+                scFxLookAgain()
                 const ready = scFxReady && scFxReady.translator
-                return ready && ready.state && Planck.getProperty(scFxBus + "Plus").translator &&
-                    Planck.getProperty(scFxBus + "Minus").translator && Planck.getProperty(scFxBus + "Accept").translator
+                const plus = ready ? Planck.getProperty(scFxBus + "Plus") : null
+                const minus = ready ? Planck.getProperty(scFxBus + "Minus") : null
+                const accept = ready ? Planck.getProperty(scFxBus + "Accept") : null
+                return !!(ready && ready.state && plus && plus.translator &&
+                    minus && minus.translator && accept && accept.translator)
             }
             function scFxAction(suffix) { if (scFxIsPrimary) Planck.getProperty(scFxBus + suffix).translator.state = true }
+            // #509: hidden Beat FX, published by the GUI (root.scBeatFxPublish) in Engine's effect order.
+            property var scFxHideLo: Planck.getProperty("/GUI/Scripted/EngineXFxHideLo")
+            property var scFxHideHi: Planck.getProperty("/GUI/Scripted/EngineXFxHideHi")
+            property var scFxHideN: Planck.getProperty("/GUI/Scripted/EngineXFxHideN")
+            function scFxHideWord(p) { return p && p.translator ? Math.round(p.translator.value * 65536) : 0 }
+            function scFxHideActive() { return scFxHideWord(scFxHideLo) !== 0 || scFxHideWord(scFxHideHi) !== 0 }
+            // Entries to move from `cur` to the next shown effect `dir`-wards: 1 with nothing hidden (stock),
+            // 0 with nothing shown further that way (stay, as at the stock list's end).
+            function scFxHideSteps(cur, dir) {
+                const lo = scFxHideWord(scFxHideLo), hi = scFxHideWord(scFxHideHi)
+                const n = scFxHideN && scFxHideN.translator ? Math.round(scFxHideN.translator.value * 64) : 0
+                if ((!lo && !hi) || !(n > 0) || !isFinite(cur)) return 1
+                for (let i = cur + dir, s = 1; i >= 0 && i < n; i += dir, ++s)
+                    if (!((i < 16 ? lo >> i : hi >> (i - 16)) & 1)) return s
+                return 0
+            }
+            function scFxHideStep(translator, dir) {
+                const cur = Math.round(translator.unnormalized), s = scFxHideSteps(cur, dir)
+                if (s) translator.unnormalized = cur + dir * s
+            }
+            // Continuous knobs without the PX selector: EffectIndex takes no direct write, and stepping it would pass
+            // through the hidden effects. The turn goes to the GUI (root.scBeatFxTurn), which sets the next shown effect
+            // by name in one change; one property per FX path, a running count makes every turn a change.
+            readonly property int scFxHidePath: ["/Engine/Mixer/DJFxUnit1/", "/Engine/Mixer/DJFxUnit2/", "/Engine/Mixer/Channel1/DJFx/",
+                "/Engine/Mixer/Channel2/DJFx/", "/Engine/Mixer/Channel3/DJFx/", "/Engine/Mixer/Channel4/DJFx/",
+                "/Engine/Mixer/Main/DJFx/"].indexOf(fxConfig.channel && fxConfig.channel[modelData] ? fxConfig.channel[modelData].djfxPath : "")
+            property int scFxHideSeq: 0
+            function scFxHideTurn(dir) {
+                const p = scFxHidePath >= 0 ? Planck.getProperty("/GUI/Scripted/EngineXFxHideTurn" + scFxHidePath) : null
+                if (!p || !p.translator) {
+                    const t = fxConfig.channel[modelData].pEffectIndex.translator
+                    if (dir > 0) t.incValue(1); else t.decValue(1)
+                    return
+                }
+                scFxHideSeq = (scFxHideSeq + 1) % 128
+                p.translator.value = (scFxHideSeq * 2 + (dir > 0 ? 1 : 0)) / 256
+            }
             function scFxMove(direction, amount) {
                 if (!(amount > 0)) return // MIDI zero means no movement.
                 // Stock EffectIndex.translator.incValue/decValue steps one entry per
@@ -785,7 +1098,14 @@ FX_JOG_TARGET = r'''
                         function incValue(amount) { scFxMove(1, amount) }
                         function decValue(amount) { scFxMove(-1, amount) }
                     }
+                    // #509: one move straight to the next shown effect (never through a hidden one).
+                    property QtObject hide: QtObject {
+                        readonly property bool editable: true
+                        function incValue(amount) { if (amount > 0) scFxHideTurn(1) }
+                        function decValue(amount) { if (amount > 0) scFxHideTurn(-1) }
+                    }
                     function get(channel, value) {
+                        if (!scFxCanUse() && scFxHideActive()) return hide
                         return scFxCanUse() ? px : fxConfig.channel[modelData].pEffectIndex.translator
                     }
                 }
@@ -793,6 +1113,7 @@ FX_JOG_TARGET = r'''
 
 HERE = Path(__file__).resolve().parent
 SETTINGS_COPY_MAIN = (HERE / "settings_copy.qml").read_text(encoding="utf-8")
+AUTO_MIX_MAIN = (HERE / "auto_mix.qml").read_text(encoding="utf-8")  # #578
 # The deck skin of the official 5.4.0 base (main checks the qrc has it).
 ROOT = "Skins/Embedded/"
 # Engine's own placeholder of a list row without a cover, in the qrc (AlbumArt.qml, scRowArt).
@@ -965,6 +1286,10 @@ ID_PICKER = r'''
     function scIdSourceTick() {
         const w = scIdSwitch
         if (!w || w.pressed) return false
+        // The touch Source selector owns source changes while it is visible.
+        // Do not let this timer re-enter the native source model during a B2B tap.
+        const sourceScreen = typeof PlanckGUI !== "undefined" && PlanckGUI && PlanckGUI.views && PlanckGUI.views.sourceScreenView
+        if (sourceScreen && sourceScreen.visible) return true
         const now = pScIdSourceNow && pScIdSourceNow.translator ? String(pScIdSourceNow.translator.string) : ""
         const ms = Date.now() - w.at
         if (now !== w.device && ms < 20000) return true
@@ -980,6 +1305,8 @@ ID_PICKER = r'''
     function scIdSourceBackTick() {
         const w = scIdSwitch
         if (!w || !w.pressed) return false // none, or a new switch is on its way (its press starts this again)
+        const sourceScreen = typeof PlanckGUI !== "undefined" && PlanckGUI && PlanckGUI.views && PlanckGUI.views.sourceScreenView
+        if (sourceScreen && sourceScreen.visible) return true
         const g = k => { const x = Planck.getProperty("/Engine/Deck" + w.deck + k); return x && x.translator ? x.translator : {} }
         const ms = Date.now() - w.pressed
         const loaded = !!g("/Track/SongLoaded").state && (!w.was || String(g("/Track/TrackNetworkPath").string || "") !== w.path)
@@ -1061,6 +1388,7 @@ LANGUAGES = ("en", "zh-Hans", "zh-Hant", "es")
 # Skins/EngineOS/ has not been reviewed.
 TRANSLATED_FILES = (
     "Skins/EngineOS/UI/CompositeControls/CrossfaderCalibration/CrossfaderCalibrationView.qml",
+    "Skins/EngineOS/UI/CompositeControls/Deck/DeckItem/BpmInfo.qml",
     "Skins/EngineOS/UI/CompositeControls/Deck/MicroDeck.qml",
     "Skins/EngineOS/UI/CompositeControls/MediaDeck/ComputerDeckInfo.qml",
     "Skins/EngineOS/UI/CompositeControls/MediaDeck/LineInDeckInfo.qml",
@@ -1071,7 +1399,7 @@ DEV_HARNESS = """
 		interval: 500; running: true; repeat: true
 		property string last: ""
 		onTriggered: {
-			const x = new XMLHttpRequest()
+			const x = new XMLHttpRequest() // kept out: the sandbox's eval harness, never in a release
 			x.open("GET", "file:///tmp/ui-eval.js")
 			x.onreadystatechange = function() {
 				if (x.readyState !== 4 || !x.responseText) return
@@ -1124,13 +1452,35 @@ TIDAL_OPEN_530 = """	function scTidalProvider() {
 		}
 		return null
 	}
-	function scGatewayLogin(tp) {
+	// byDj: Engine then opens the service in the browser, as after its own login page (Streaming::EventOrigin::User).
+	function scGatewayLogin(tp, byDj) {
 		if (tp && !tp.loggedIn) {
 			scTidalLogoutPending = false
 			tp.loginToService(
 				JSON.stringify({provider: tp.name, accessToken: "enginex", refreshToken: "enginex"}),
-				1, "userInterfaceLogin")
+				byDj ? 1 : 0, "userInterfaceLogin")
 		}
+	}
+	// #451: a second-generation deck boots the stock Engine first. With the network up it sent the
+	// stand-in sign-in to TIDAL's own servers, was refused and signed the carrier out, so the EngineX
+	// services found Engine signed out. Once the deck has its EngineX status, sign the carrier back
+	// in for the selected EngineX service; real TIDAL keeps its own login, and nothing happens when
+	// the gateway is off or a performance mode has switched the services off.
+	// #508: only for a service the DJ is signed in to, as scOpen does. The selected service is Deezer
+	// on a deck that never signed in to anything; signing the carrier in for it made Engine's TIDAL
+	// client ask the gateway for an account it cannot serve, again and again (12-14 refused requests
+	// a second in the real-Engine sandbox), and the library jobs of a folder being opened were aborted
+	// ("Importing tracks" EErrorCode 29): the folder stayed empty or listed only after a long wait.
+	function scCarrierRecover() {
+		const tp = scTidalProvider()
+		const id = scScope
+		const off = Array.isArray(scFeaturesOff) ? scFeaturesOff : []
+		console.warn("EngineX status carrier=" + (tp ? (tp.loggedIn ? "in" : "out") : "none") + " scope=" + id + " signedIn=" + scLoggedIn.join(","))
+		if (!tp || tp.loggedIn || !id || id === "tidal" || scSources.indexOf(id) < 0 || scLoggedIn.indexOf(id) < 0) return false
+		if (scPerformanceMode !== "standard" || off.indexOf("gateway") >= 0 || off.indexOf("sso") >= 0 || scTidalLogoutPending) return false
+		console.warn("EngineX load step=carrier action=relogin scope=" + id)
+		scGatewayLogin(tp, false) // the DJ stays where they are: a folder being opened was dropped for the service's page (#508)
+		return true
 	}
 	function scOpen(id) {
 		if (!id || !scUiLoaded || scSources.indexOf(id) < 0) return
@@ -1172,7 +1522,7 @@ TIDAL_OPEN_530 = """	function scTidalProvider() {
 			const tp = scTidalProvider()
 			console.warn("EngineX load step=carrier action=open scope=" + id + " loggedIn=" + !!(tp && tp.loggedIn))
 			scTidalLoginPending = !!(id === "tidal" && scUiLoaded && !root.scTidalLoggedIn && (root.scTidalSynthetic || (tp && !tp.loggedIn)))
-			if (id !== "tidal" || root.scTidalLoggedIn) scGatewayLogin(tp)
+			if (id !== "tidal" || root.scTidalLoggedIn) scGatewayLogin(tp, true)
 			else if (scUiLoaded && root.scTidalSynthetic && tp && tp.loggedIn) {
 				scTidalLogoutPending = true
 				Planck.librarianController.streamingInterfaceController.logoutOfProvider(tp)
@@ -1180,8 +1530,22 @@ TIDAL_OPEN_530 = """	function scTidalProvider() {
 			const si = Planck && Planck.librarianController && Planck.librarianController.streamingInterfaceController
 			const wasTidal = !!(si && String(si.selectedProviderName || "").toLowerCase() === "tidal")
 			scSelectPending = !scTidalLoginPending && !scSelectTidal()
+			// #570: Engine asks for the internet when it goes to another provider. From the CDJ to a service it stays on the same one, so it is
+			// asked here: without internet it shows its message, with internet or for a source that needs none it does nothing.
+			if (wasTidal && !scTidalLoginPending && tp && tp.loggedIn && typeof si.selectSourceProvider === "function") si.selectSourceProvider(tp.name)
+			// #451: tapping Beatport while in Offline Library keeps TIDAL as the current
+			// provider, so selectSourceProvider is a no-op; explicitly return to Streaming.
+			if (!scTidalLoginPending && !scSelectPending) {
+				const pCat = Planck && typeof Planck.getProperty === "function" && Planck.getProperty("/Client/Librarian/CollectionCategories")
+				if (pCat && pCat.translator && pCat.translator.string === "OfflineLibrary") {
+					pCat.translator.string = "Streaming"
+					const sv = typeof PlanckGUI !== "undefined" && PlanckGUI && PlanckGUI.views && PlanckGUI.views.sourceScreenView
+					if (sv && sv.visible && typeof sv.close === "function") sv.close()
+				}
+			}
 			if (wasTidal && Planck.librarianController.streamingPlaylistsController) Planck.librarianController.streamingPlaylistsController.invalidateUI()
 			scEnterTries = 8
+			scEnterSeen = false
 			scEnterTimer.start()
 		})
 	}
@@ -1231,6 +1595,7 @@ TIDAL_OPEN_530 = """	function scTidalProvider() {
 			if (!scRbxShowing()) { scRbxPage = 0; return }
 			Planck.librarianController.streamingPlaylistsController.invalidateUI()
 			scEnterTries = 8
+			scEnterSeen = false
 			scEnterTimer.restart()
 		}
 		x.send(JSON.stringify({index: item.index, title: title, page: scRbxPage}))
@@ -1295,8 +1660,9 @@ STREAMING_INTERNAL_SAVE = """
     // To Engine the internal save drive is a second drive, so its own single-source
     // auto-select stopped and the Sources list opened at every start. The only drive is
     // a row whose identifier is a path (another deck's drive over Engine Link is
-    // net://…), other than the internal drive, the read-only demo devices (type 6) and
-    // Engine 5.4.0's Offline Streaming source (type 8, /data/Offline Streaming).
+    // net://…), other than the internal drive, the read-only demo devices (type 6),
+    // Engine 5.4.0's Offline Streaming source (type 8, /data/Offline Streaming) and the
+    // Wi-Fi Drop folder on internal storage (#311), which starts nothing by itself.
     // Re-check on each try within the 15 x 2 s window so a late-mounting drive is
     // picked and a second drive arriving during start-up stops selection; wait while
     // an internal save or native device selection is running, and stop once any real
@@ -1309,7 +1675,7 @@ STREAMING_INTERNAL_SAVE = """
             const index = model.index(row, 0)
             const id = String(model.data(index, 257) || "")
             const type = model.data(index, 259)
-            if (!id.startsWith("/") || id === "/data/enginex/stream-save" || type === 6 || type === 8) continue
+            if (!id.startsWith("/") || id === "/data/enginex/stream-save" || id === "/data/Wi-Fi Drop" || type === 6 || type === 8) continue
             if (only) return null
             only = id
         }
@@ -1377,7 +1743,28 @@ STREAMING_INTERNAL_SAVE = """
     // of the last attempt's end is that attempt's own outcome, the warning raised
     // again after a failure or a drive that did not hold, and shows the stock warning
     // instead of trying again.
+    // #477: when Read-only media is Always read-only, or when a read-only user drive is
+    // connected with no writable drive, show stock Engine's "No source drive available"
+    // notice instead of silently diverting streaming data into /data/enginex/stream-save.
+    function scReadOnlyStreamingNotice() {
+        if (typeof root === "undefined" || !root) return false
+        if (root.scReadOnlyMedia === "always") return true
+        const lib = Planck && Planck.librarianController
+        const bsc = lib && lib.browserSourceControllerPtr ? lib.browserSourceControllerPtr() : null
+        const cm = bsc && bsc.connectedSourceModel ? bsc.connectedSourceModel() : null
+        if (cm && cm.rowCount) {
+            for (let r = 0; r < cm.rowCount(); r++) {
+                const idx = cm.index(r, 0)
+                const id = String(cm.data(idx, 257) || "")
+                if (id.startsWith("/") && id !== "/data/enginex/stream-save" &&
+                    lib.isDeviceRegistered(id) && !lib.isStreamingStorageCandidate(id))
+                    return true
+            }
+        }
+        return false
+    }
     function scTryInternalSave() {
+        if (scReadOnlyStreamingNotice()) return false
         if (scInternalPending) return !scInternalExpired
         if (Date.now() - scInternalEnded < 3000) return false
         const librarian = Planck.librarianController
@@ -1433,6 +1820,7 @@ STREAMING_INTERNAL_SAVE = """
 
 SERVICES_MAIN = """
     property var scLightingBackend: null
+	property bool scSoundSwitchQuickAccess: false
     Item {
         Component.onCompleted: {
             // Resolve the native context object outside the SoundSwitch type/namespace.
@@ -1452,16 +1840,711 @@ SERVICES_MAIN = """
 
 	// EngineX UI mod: settings owned by stream-sync (see pkg/webui/ui_settings.go).
 	property string scVersion: ""
+	property string scRelease: "" // "r3" of v5.4.0.5-r3: a re-release keeps its version number
 	property string scLang: "@LANG@"
+	property string scKeyboardLayout: "en_US"
+	property var scKeyboardLayouts: ["en_US"]
+	function scKeyboardLayoutName(id) {
+		return id === "en_US" ? "English" : (id === "ru_RU" ? "Русский" : (id === "he_IL" ? "עברית" : String(id)))
+	}
+	function scKeyboardLayoutId(id) {
+		return /^[A-Za-z]{2,3}_[A-Za-z]{2}$/.test(String(id || "")) ? String(id) : ""
+	}
+	function scKeyboardLayoutList() {
+		if (!root.scKeyboardLayouts || root.scKeyboardLayouts.constructor !== Array) root.scKeyboardLayouts = ["en_US"]
+		return root.scKeyboardLayouts
+	}
+	function scKeyboardLayoutHas(id) {
+		const list = scKeyboardLayoutList()
+		for (let i = 0; i < list.length; i++) if (typeof list[i] === "string" && list[i] === id) return true
+		return false
+	}
 	property string scWave: "denon"
 	property string scQuality: "flac"
 	property string scNeteaseMode: "official"
 	property string scSpotifySource: "auto"
 	property string scStemsTarget: "official"
+	property string scStemsQuality: "standard"
+	// #513: High stands on the screen while there is a computer that can make it, and as long as it is chosen.
+	// Not where the unit itself makes them: On Deck, or the official ones of the PRIME 4 G2 and SYSTEM ONE.
+	readonly property bool scStemsQualityRow: scStemsTarget !== "local" && !(scIsAZ04 && scStemsTarget === "official") &&
+		(scStemsQuality === "high" || !!scLanStemsInfo && (scLanStemsInfo.quality || []).indexOf("high") >= 0)
+	property string scPerformanceMode: "standard" // standard | club | minimal | ultra
+	readonly property bool scMinimalVisuals: scPerformanceMode === "minimal" || scPerformanceMode === "ultra"
+	readonly property bool scPerfBlocksOptional: scPerformanceMode !== "standard"
 	property bool scMasterLimiter: false // #58, applied by engine_ui_hook.c
 	property bool scAutoGain: false // #64, applied by engine_ui_hook.c
+	// #511 Output EQ and #493 Mic FX: EngineX's own effects, applied by engine_ui_hook.c. Where Engine shows its own of the same name
+	// (a licensed feature: getOutputEQ() / micFx is there), ours stay out of the way.
+	property bool scOutputEq: false
+	property bool scOutputEqBooth: false
+	property int scOutputEqLow: 0
+	property int scOutputEqMid: 0
+	property int scOutputEqHigh: 0
+	readonly property bool scHasOutputEq: !scIsPlayerBoard && scBoard !== "" && !scOff("dsp-guards") && !PlanckGUI.views.getOutputEQ()
+	// Two equalizers in a row would move every band twice: where Engine has its own (PRIME 4 G2 and SYSTEM ONE), one of ours that is
+	// still on from an older version or from another unit's settings goes off.
+	readonly property bool scOutputEqTwice: scOutputEq && scBoard !== "" && !!PlanckGUI.views.getOutputEQ()
+	onScOutputEqTwiceChanged: if (scOutputEqTwice) Qt.callLater(() => { if (root.scOutputEqTwice) root.scCall("outputEq=0") }) // not at once: the call changes what this is made of
+	// #540: the official Headphone Gain serves the mixer chip of the PRIME 4 and PRIME 4+ only. Where Engine mixes the headphones itself, ours does it
+	// (engine_ui_hook.c, headphone_pair_of has the same models).
+	property int scHeadphoneGain: 0
+	readonly property bool scHasHeadphoneGain: ["JP11", "JP11S", "JC16", "NH08", "NH08S", "NH10", "JP20", "JP21", "JP24", "RMZ2"].indexOf(scBoard) >= 0 && !scOff("dsp-guards") && !Config.ui.preferences.hasHeadphoneGain
+	property string scMicFx: "off" // off | reverb | echo
+	property int scMicFxAmount: 50
+	property string scMicFxBeats: "0.5"
+	property string scMic2Fx: "same" // same (as Mic 1) | off | reverb | echo
+	property int scMic2FxAmount: 50
+	// Hardware reason: where the microphone enters the mixer is measured in the SC LIVE Engine only (mic_fx.h).
+	readonly property bool scHasMicFx: ["JP20", "JP21"].indexOf(scBoard) >= 0 && !scOff("dsp-guards") && !PlanckGUI.views.micFx
+	// Hardware reason: only the SC LIVE 4 has a second microphone (the SC LIVE 2 has one input), and it is a microphone or AUX by a
+	// switch (Engine's selector: 0 = Mic 2, 1 = Aux).
+	readonly property var scMicAuxTr: scHasMicFx && scBoard === "JP21" ? root.scTr("/Engine/Mixer/AuxMic2/InputSelect") : null
+	readonly property bool scHasMic2Fx: scHasMicFx && scBoard === "JP21" && !(scMicAuxTr && scMicAuxTr.index === 1)
+	// #547: the official microphone echo of PRIME 4 G2 and SYSTEM ONE on the lead deck's beat (mic_echo_beat.h); "off" is the official speed.
+	property string scMicEchoBeats: "off"
+	readonly property bool scHasMicEchoBeats: scIsAZ04 && !scOff("dsp-guards") && !!PlanckGUI.views.micFx
+	readonly property var scMicEchoParts: ["0.25", "0.5", "0.75", "1"]
+	readonly property bool scMicEchoOn: scHasMicEchoBeats && scMicEchoParts.indexOf(scMicEchoBeats) >= 0
+	function scDb(n) { return (n > 0 ? "+" : "") + n + " dB" }
+	// A dragged slider moves its value at once and saves it when it rests (every save writes settings.conf).
+	property var scSlidePending: ({})
+	function scSlide(key, value) {
+		if (root.scSlideValue(key) === value) return
+		if (key === "outputEqLow") scOutputEqLow = value
+		else if (key === "outputEqMid") scOutputEqMid = value
+		else if (key === "outputEqHigh") scOutputEqHigh = value
+		else if (key === "headphoneGain") scHeadphoneGain = value
+		else if (key === "micFxAmount") scMicFxAmount = value
+		else if (key === "micFx2Amount") scMic2FxAmount = value
+		else return
+		scSlidePending[key] = value
+		scSlideSave.restart()
+	}
+	function scSlideValue(key) { return key === "outputEqLow" ? scOutputEqLow : key === "outputEqMid" ? scOutputEqMid : key === "outputEqHigh" ? scOutputEqHigh : key === "headphoneGain" ? scHeadphoneGain : key === "micFxAmount" ? scMicFxAmount : key === "micFx2Amount" ? scMic2FxAmount : undefined }
+	function scSlideFlush() {
+		const query = Object.keys(scSlidePending).map(k => k + "=" + scSlidePending[k]).join("&")
+		scSlidePending = ({})
+		if (query) root.scCall(query)
+	}
+	Timer {
+		id: scSlideSave
+		interval: 300
+		onTriggered: root.scSlideFlush()
+	}
+	// The Mic FX Echo follows the lead deck: its tempo goes to a RAM file the audio hook reads, once it has settled.
+	readonly property var scMicTempoTr: (scHasMicFx && (scMicFx === "echo" || scMic2Fx === "echo")) || scMicEchoOn ? root.scTr("/Engine/Master/MasterTempo") : null
+	readonly property real scMicTempo: scMicTempoTr && scMicTempoTr.unnormalized > 0 ? scMicTempoTr.unnormalized : 0
+	onScMicTempoChanged: if (scMicTempo > 0) scMicTempoSend.restart()
+	Timer {
+		id: scMicTempoSend
+		interval: 300
+		onTriggered: {
+			if (!(root.scMicTempo > 0)) return
+			const x = new XMLHttpRequest()
+			x.open("POST", "http://127.0.0.1:8080/v1/enginex/mic-fx/tempo?bpm=" + root.scMicTempo.toFixed(2))
+			x.send()
+		}
+	}
+	property string scTrackGain: "off" // off | 0 | -3 | -6: Track Gain on Load, applied by engine_ui_hook.c (HF_TRACK_GAIN)
+	// All 16 EngineX models with Track Gain on Load (tools/ui-mod/trackgain.h; TestTrackGainBoardsMatchTheHook and test_ui_mod.py keep them equal):
+	// Gen-2 armhf mixers, Gen-1 armhf mixers, Gen-2 AZ04 64-bit mixers, and Gen-1 standalone players.
+	readonly property bool scHasTrackGain: ["JP21", "JP20", "JC11S", "JP11S", "NH08S", "NH10", "JC11", "JC16", "JP11", "NH08", "JP24", "RMZ2", "JP07", "JP08", "JP13", "JP14"].indexOf(scBoard) >= 0
+	// The setting is on, the model has the feature and the running hook has not been told otherwise.
+	readonly property bool scTrackGainOn: scTrackGain !== "off" && scHasTrackGain && !scOff("track-gain")
+	// The hook patches Track Gain in only when the setting is on as Engine starts (stream-sync: trackGainLive); false means turning it on needs
+	// an Engine restart, so the selection goes through the restart prompt.
+	property bool scTrackGainLive: true
 	property string scPhonoA: "line" // native inverse-RIAA PHONO output Layer A (players only)
 	property string scPhonoB: "line" // native inverse-RIAA PHONO output Layer B (players only)
+	property string scDvsDeck1: "off" // #333: off | auto | serato | traktor | pioneer (all-in-ones only)
+	property string scDvsDeck2: "off"
+	property string scDvsDeck3: "off"
+	property string scDvsDeck4: "off"
+	// "Track start" (#333, #506): so many seconds into a control vinyl the deck's track begins, 0 to 30 (0: the very first groove). Before that it waits.
+	property int scDvsStart1: 10
+	property int scDvsStart2: 10
+	property int scDvsStart3: 10
+	property int scDvsStart4: 10
+	function scDvsStartOf(d) { return d === 1 ? scDvsStart1 : d === 2 ? scDvsStart2 : d === 3 ? scDvsStart3 : d === 4 ? scDvsStart4 : 10 }
+	function scDvsStartNormalize(v) { const s = String(v === undefined || v === null ? "" : v).trim(); return /^[0-9]{1,2}$/.test(s) && Number(s) <= 30 ? Number(s) : 10 }
+	// The buttons of the row. A value of the Web Console that is none of them has a button of its own. (One array for good: the row builds its buttons
+	// anew for another one, also under the finger that has just pressed one.)
+	readonly property var scDvsStartUsual: ["0 s", "5 s", "10 s", "15 s", "20 s", "30 s"]
+	function scDvsStartValues(n) {
+		return scDvsStartUsual.indexOf(n + " s") >= 0 ? scDvsStartUsual : scDvsStartUsual.concat([n + " s"]).sort((a, b) => parseInt(a) - parseInt(b))
+	}
+	// The models with an input for a turntable that Engine hears by itself (dvs_rt.h). PRIME GO, GO+ and PRIME 2 capture only their finished mix.
+	readonly property bool scHasDvs: !scIsPlayerBoard && !scOff("dsp-guards") && !scOff("dvs") && ["JC11", "JC11S", "JP21", "JP24", "RMZ2"].indexOf(scBoard) >= 0
+	// SC LIVE 4 and SYSTEM ONE take Deck 2's turntable on MIC 1 (left) and MIC 2 (right), which are no microphones meanwhile (dvs_rt_mic_pair).
+	// Hardware reason: they have one line input for a turntable (AUX), and that is Deck 1's (dvs_rt_capture_pair_for_board); PRIME 4 G2 has two.
+	readonly property bool scDvsMics: ["RMZ2", "JP21"].indexOf(scBoard) >= 0
+	readonly property int scDvsDecks: !scHasDvs ? 0 : scDvsMics ? 2 : 4
+	readonly property bool scDvsAnyActive: scHasDvs && (scDvsDeck1 !== "off" || scDvsDeck2 !== "off" || scDvsDeck3 !== "off" || scDvsDeck4 !== "off")
+	property string scDvsStatusUrl: "http://127.0.0.1:8080/v1/enginex/dvs/status"
+	property real scDvsTicksPerMs: 20.0
+	property var scDvsAt: ({})
+	property var scDvsSnap: ({})
+	property var scDvsReq: null
+	// One list for good: the timer below reads it for every deck with every picture, and a text read that often (the modes) is thrown away that often.
+	readonly property var scDvsOn: [false, scDvsDeck1 !== "off", scDvsDeck2 !== "off", scDvsDeck3 !== "off", scDvsDeck4 !== "off"]
+	function scDvsNormalize(v) {
+		const s = String(v || "off").toLowerCase()
+		return !scIsPlayerBoard && ["off", "auto", "serato", "traktor", "pioneer"].indexOf(s) >= 0 ? s : "off"
+	}
+	function scDvsDeckProps(d) {
+		if (!scDvsAt[d]) {
+			const p = "/Engine/Deck" + d
+			scDvsAt[d] = {
+				loaded: root.scTr(p + "/Track/SongLoaded"),
+				sr: root.scTr(p + "/Track/SampleRate"),
+				len: root.scTr(p + "/Track/TrackLength"),
+				pos: root.scTr(p + "/Track/TrackPosition"),
+				seek: root.scTr(p + "/Track/SetSongPosition"),
+				en: root.scTr(p + "/ExternalScratchWheelScratchEnable"),
+				tc: root.scTr(p + "/ExternalScratchWheelTouch"),
+				mv: root.scTr(p + "/ExternalScratchWheelMove"),
+				engaged: false, everEngaged: false, heardAt: 0, prevEnable: false, frameAt: 0, rem: 0, seekAt: 0, lastNeedleSeq: 0, trip: null, needleApart: NaN, needleIs: [], late: [0, 0],
+				wait: 0, waitThere: false, waitPaused: false, waitFrom: 0, recMs: -1, recOf: null, recAt: 0,
+				anew: true, placeAt: 0, soundsAt: 0, fitsFrom: 0, sure: false, wentAt: 0, hadPlace: false, unplacedAt: 0, placeless: false, asks: false, placeOf: null, placeOfAt: 0, slipOff: false, goAt: 0, leftAt: NaN,
+				ticksPerMs: root.scDvsTicksPerMs, targetMs: -1, prevPosMs: -1, calTicks: 0, calStartPos: -1
+			}
+			// One song can follow another faster than the timer looks. The empty deck was never seen then and the platter not touched anew, and Engine took 0.12 s until the
+			// new song was heard, instead of 0.02 (#506).
+			const t = scDvsAt[d].loaded
+			if (t && t.stateChanged) t.stateChanged.connect(function() { if (!t.state) scDvsSongGone(d) })
+		}
+		return scDvsAt[d]
+	}
+	function scDvsSongGone(d) {
+		const st = scDvsAt[d]
+		scDvsReleaseDeck(d)
+		st.unplacedAt = 0
+		st.leftAt = NaN
+	}
+	// #506: the deck's own platter. Its touch and the record hold the deck by the same property, so a hand that brushed the platter let go of the
+	// record: the track stood still for a moment. JogWheel.qml passes no touch on while this says that a record holds the deck.
+	readonly property var scDvsHoldRefs: [1, 2, 3, 4].map(d => Planck.createProperty("EngineXRecordHolds" + d, false, 1))
+	function scDvsTellHold(d, on) {
+		const t = root.scDvsHoldRefs ? root.scTr("/GUI/Scripted/EngineXRecordHolds" + d) : null
+		if (t && !!t.state !== on) t.state = on
+	}
+	function scDvsReleaseDeck(d) {
+		const st = scDvsAt[d]
+		if (!st || !st.engaged) return
+		if (st.tc && st.tc.state) st.tc.state = false
+		if (st.en && !!st.en.state !== st.prevEnable) st.en.state = st.prevEnable
+		st.engaged = false
+		st.trip = null
+		scDvsSlipOn(d, st)
+		st.goAt = 0
+		st.leftAt = st.sr && st.sr.value > 0 && st.pos ? st.pos.unnormalized / st.sr.value * 1000 : NaN
+		root.scDvsTellHold(d, false)
+		st.rem = 0
+		st.targetMs = -1
+		st.calTicks = 0
+		st.calStartPos = -1
+	}
+	function scDvsReleaseAll() {
+		for (let d = 1; d <= 4; d++) { scDvsOffFor(d); scDvsShowSpeed(d) }
+		scDvsSnap = ({}) // the last word of a record that nobody asks about any more: it may be somewhere else when DVS comes on again
+		scDvsLast = ""
+	}
+	// #537: the speed of the record that holds deck N, for its header (1 = as it was cut); 0 = Engine's own numbers stand. enginex-dvsd works it out
+	// over a turn of the platter, so it changes a few times when the turntable's pitch slider moves and otherwise rests. Display only: Engine's own
+	// tempo stays what the deck's fader says. One property a deck: a header follows its own deck's only.
+	property real scDvsSpeed1: 0
+	property real scDvsSpeed2: 0
+	property real scDvsSpeed3: 0
+	property real scDvsSpeed4: 0
+	function scDvsSpeedOf(d) { return d === 1 ? scDvsSpeed1 : d === 2 ? scDvsSpeed2 : d === 3 ? scDvsSpeed3 : d === 4 ? scDvsSpeed4 : 0 }
+	function scDvsShowSpeed(d) {
+		const st = scDvsAt[d], ds = scDvsSnap[d]
+		const v = !st || !st.engaged ? 0 : ds && ds.active && ds.speed > 0 ? ds.speed : scDvsSpeedOf(d) // the last one stays through a hard scratch
+		if (scDvsSpeedOf(d) === v) return
+		root["scDvsSpeed" + d] = v
+		root.scDvsShowWidth(d, v)
+	}
+	// #333: how wide the beats of that deck are drawn (record_zoom). The number changes in steps, up to ten a second while the slider moves, and every step
+	// jerked the picture, so the width glides to it. It is Engine's own at once when the record lets go. A record that runs out takes the number down
+	// to 0; the picture goes no further than half and twice the speed.
+	property real scDvsWidth1: 0
+	property real scDvsWidth2: 0
+	property real scDvsWidth3: 0
+	property real scDvsWidth4: 0
+	function scDvsWidthOf(d) { return d === 1 ? scDvsWidth1 : d === 2 ? scDvsWidth2 : d === 3 ? scDvsWidth3 : d === 4 ? scDvsWidth4 : 0 }
+	readonly property var scDvsGlides: [null, scDvsGlide1, scDvsGlide2, scDvsGlide3, scDvsGlide4]
+	SmoothedAnimation { id: scDvsGlide1; target: root; property: "scDvsWidth1"; duration: 300; velocity: -1 }
+	SmoothedAnimation { id: scDvsGlide2; target: root; property: "scDvsWidth2"; duration: 300; velocity: -1 }
+	SmoothedAnimation { id: scDvsGlide3; target: root; property: "scDvsWidth3"; duration: 300; velocity: -1 }
+	SmoothedAnimation { id: scDvsGlide4; target: root; property: "scDvsWidth4"; duration: 300; velocity: -1 }
+	function scDvsShowWidth(d, v) {
+		const width = v > 0 ? Math.max(0.5, Math.min(2, v)) : 0, glide = scDvsGlides[d]
+		if (width > 0 && scDvsWidthOf(d) > 0) {
+			glide.to = width
+			glide.restart()
+		} else {
+			glide.stop()
+			root["scDvsWidth" + d] = width
+		}
+	}
+	// What the input of a deck with DVS lacks, in the hook's word for it (dvs_missing.h): "" while nothing is known to be wrong.
+	property string scDvsMissing: ""
+	// On top of whatever is on the screen, for a while: when it begins, and again with every song that comes onto a deck that this keeps from its record, for then
+	// the DJ is about to use it.
+	property bool scDvsMissingShown: false
+	property string scDvsMissingSaid: ""
+	function scDvsMissingText() {
+		switch (scDvsMissing) {
+		case "aux": return scT("Nothing arrives on AUX. If its record is turning, put the switch on the back at AUX: it stands at MIC 2.")
+		case "auxcut": return scT("AUX is cut off while the switch on the back stands at MIC 2: put it at AUX.")
+		case "mic2switch": return scT("Only MIC 1 (left) arrives, MIC 2 (right) is silent, and the switch on the back stands at AUX: put it at MIC 2.")
+		case "oneonly": return scT("The switch on the back lets through either AUX or MIC 2, not both, so this unit takes one turntable at a time: on AUX with the switch at AUX, or on MIC 1 and MIC 2 with the switch at MIC 2.")
+		case "mic1": return scT("Only MIC 2 (right) arrives, MIC 1 (left) is silent: check its cable.")
+		case "mic2": return scT("Only MIC 1 (left) arrives, MIC 2 (right) is silent: check its cable.")
+		}
+		return ""
+	}
+	function scDvsMissingTell(word) {
+		scDvsMissing = word
+		const decks = word === "oneonly" ? [1, 2] : word.indexOf("aux") === 0 && scDvsDeck1 !== "off" ? [1] : [2]
+		const song = d => ["/Track/TrackNetworkPath", "/Track/TrackUri"].map(p => root.scTr("/Engine/Deck" + d + p)).map(t => t ? String(t.string) : "").join(" ") // a streamed one has no path
+		const said = scDvsMissingText() === "" ? "" : [word].concat(decks.map(song)).join(" | ")
+		if (said === scDvsMissingSaid) return
+		scDvsMissingSaid = said
+		scDvsMissingShown = said !== ""
+		scDvsMissingTimer.restart()
+	}
+	Timer { id: scDvsMissingTimer; interval: 15000; onTriggered: root.scDvsMissingShown = false }
+	onScDvsAnyActiveChanged: if (!scDvsAnyActive) { scDvsMissingTell(""); scDvsReleaseAll() }
+	// Asked again as soon as it is answered. The service holds the answer back while nothing has changed that this page goes by (`last`), so a record that
+	// plays costs an answer every two seconds and not one a picture, up to sixty: what is thrown away makes Engine clear its memory, and every waveform
+	// stands still meanwhile (#506).
+	property string scDvsLast: ""
+	property real scDvsLostAt: 0 // since when the service answers nothing at all (Date.now()); 0: it answers
+	// A deck that waits for its record goes by the record's place, and that is no news for the service: then the page asks for all of it, four times a second,
+	// and often in the last second, or while nobody knows yet where its record is. left: ms until the next of them starts; -1: none waits.
+	property real scDvsAskedAt: 0
+	property real scDvsSentAt: 0 // when the question that is on its way was sent
+	function scDvsWaitLeft() {
+		let left = -1
+		for (let d = 1; d <= 4; d++) { const st = scDvsAt[d]; if (st && (st.unplacedAt || st.asks)) return 0; if (st && st.engaged && st.wait && (left < 0 || st.wait - st.recMs < left)) left = Math.max(0, st.wait - st.recMs) }
+		return left
+	}
+	function scDvsPollStatus(left) {
+		if (typeof XMLHttpRequest !== "function") return
+		// Nobody answers, although no question is held for longer than two seconds: that is a service that is gone (scDvsLostAt). It is asked anew.
+		if (scDvsReq && Date.now() - scDvsSentAt > 5000) { const x = scDvsReq; scDvsReq = null; scDvsLast = ""; if (!root.scDvsLostAt) root.scDvsLostAt = Date.now(); x.abort() }
+		// The service holds a question that has the last answer in it for up to two seconds, and the place of the needle is no news for it. A deck that needs the place
+		// takes such a question back and asks for everything: a song that was loaded while the record ran stood silent for as long as the old question was held.
+		if (scDvsReq && left >= 0 && scDvsLast !== "") { const x = scDvsReq; scDvsReq = null; scDvsLast = ""; scDvsAskedAt = 0; x.abort() }
+		if (scDvsReq) return
+		if (left >= 0) {
+			if (Date.now() - scDvsAskedAt < (left > 1000 ? 250 : 40)) return
+			scDvsLast = ""
+			scDvsAskedAt = Date.now()
+		}
+		const x = new XMLHttpRequest()
+		scDvsReq = x
+		x.onreadystatechange = function() {
+			if (x.readyState !== XMLHttpRequest.DONE || root.scDvsReq !== x) return // or it was taken back
+			root.scDvsReq = null
+			root.scDvsLast = x.status === 200 ? String(x.getResponseHeader("X-DVS-Last") || "") : ""
+			const text = x.responseText // a copy each time it is read
+			if (text) root.scDvsLostAt = 0
+			else if (!root.scDvsLostAt) root.scDvsLostAt = Date.now()
+			if (text) {
+				try {
+					const obj = JSON.parse(text)
+					if (obj && Array.isArray(obj.decks)) {
+						const map = {}
+						for (let i = 0; i < obj.decks.length; i++) {
+							const item = obj.decks[i]
+							if (item && item.deck >= 1 && item.deck <= 4) map[item.deck] = item
+						}
+						root.scDvsSnap = map
+						root.scDvsMissingTell(root.scDvsAnyActive ? String(obj.missing || "") : "")
+					}
+				} catch (e) {}
+			}
+		}
+		x.open("GET", root.scDvsStatusUrl + (root.scDvsLast ? "?last=" + root.scDvsLast : ""), true)
+		scDvsSentAt = Date.now()
+		x.send()
+	}
+	// The record holds the deck (jog touch held, ticks from the timecode) only while its timecode is heard. A DVS
+	// deck with no timecode (no turntable, needle up, the record stopped) stays the DJ's: its jog touches,
+	// scratches and lets go as stock. Before 5.4.0.4 a deck was held from the moment its DVS row was on, so the
+	// jog could not let go of it (maintainer, MIXSTREAM PRO, 2026-12-18: the left platter would not scratch).
+	readonly property int scDvsHandBackMs: 2000
+	function scDvsHeard(ds) {
+		// drive: the hook moves the deck on the audio thread; what it hears turning counts. Before that a record has
+		// to be recognised once (carrierHz): a level and a guessed pitch are also what music on that input gives.
+		if (ds && ds.drive) return !!(ds.active && ds.carrierHz && ds.heard)
+		const pitch = ds && typeof ds.pitch === "number" && isFinite(ds.pitch) ? ds.pitch : 0
+		return !!(ds && ds.active && ds.signal && (ds.locked || (ds.carrierHz !== 0 && Math.abs(pitch) >= 0.015)))
+	}
+	// #506: how long Engine takes for a jump is the unit's affair: at once, or more than a second when a slow stick is still being read. Until it is there the
+	// track goes on with its record from where it was, and afterwards it is that much behind. So the page watches its own jump arrive: it aims ahead when
+	// the last two were late by more than 0.25 s, and puts a track right that came down further than that from its place. Less than that could as well be this
+	// page, which reads an old place when the unit is busy. A jump to anywhere else is the DJ's.
+	function scDvsGo(st, now, goal, pitch, late) { // goal: where the track should be at this moment, ms
+		const rate = st.sr.value / 1000, lenMs = st.len.unnormalized / rate
+		const to = Math.max(0, Math.min(goal + (late > 250 ? Math.max(-2, Math.min(2, pitch)) * late : 0), Math.max(0, lenMs - 100)))
+		st.trip = st.pos ? {to: to, ahead: to - goal, moved: 0, was: st.pos.unnormalized / rate, at: now, seen: now, before: st.trip ? st.trip.before.concat([st.trip.to]) : [], tries: 0} : null
+		st.seek.value = to / lenMs
+		st.seekAt = now
+		st.targetMs = to
+	}
+	function scDvsArrive(st, now, posMs, pitch) {
+		const t = st.trip, dt = now - t.seen, step = Math.abs(posMs - t.was - pitch * dt) // beside the record's way
+		const cameTo = place => step > 100 + dt && Math.abs(posMs - place) < Math.min(step, 150 + 3 * dt) // not a place that the track just passes
+		if (cameTo(t.to)) {
+			// How far had the record gone on by then? At least as far as the page saw it go. It stands still itself for a moment after a jump, and what the track
+			// did meanwhile follows from the place: as far beyond the goal as it is now, it has played on from there. But on a full unit the page reads an old
+			// place, and then this is too much. What was reckoned with is right if it lies between the two: only what is certain is put right.
+			const since = pitch * (now - t.at) - (posMs - t.to), most = Math.abs(since - t.moved) < Math.abs(pitch) * dt + 30 ? since : t.moved
+			const gone = Math.max(Math.min(t.moved, most), Math.min(Math.max(t.moved, most), t.ahead))
+			const off = t.ahead - gone // so far from its place it came down
+			st.trip = null
+			st.needleIs = [st.needleApart + off, st.needleApart + t.ahead - most]
+			st.late = [st.late[1], Math.max(0, Math.min(2000, Math.abs(pitch) > 0.2 ? gone / pitch : t.seen - t.at))]
+			if (Math.abs(off) <= 250 || t.tries >= 3) return
+			root.scDvsGo(st, now, posMs - off, pitch, st.late[1])
+			if (st.trip) st.trip.tries = t.tries + 1
+			return
+		}
+		if (t.before.some(cameTo)) { // the jump before this one; the record has gone on meanwhile
+			t.moved += pitch * dt
+			t.was = posMs
+		}
+		if (Math.abs(posMs - t.was - pitch * dt) > 300 + 2 * dt || now - t.at > 4000) {
+			st.trip = null
+			return
+		}
+		t.moved += posMs - t.was
+		t.was = posMs
+		t.seen = now
+	}
+	// "Track start" (#506): the needle is in front of the place on the record where the track begins (st.wait, ms). Until the record gets there the track stands at
+	// its beginning, let go and paused, so nothing is heard; then the record has it from its very first moment. A needle that slides along the first grooves
+	// only waits longer or shorter. PLAY, or a cue that takes the track somewhere else, is the DJ who wants it now.
+	function scDvsWait(d, st, now, from, posMs) {
+		const ps = root.scTr("/Engine/Deck" + d + "/PlayState"), play = root.scTr("/Engine/Deck" + d + "/Play")
+		if (ps && ps.state && play) play.state = false
+		if (st.tc && st.tc.state) st.tc.state = false
+		// A track that stands there already is not sent there: on a slow drive that came seconds later, when the track was running.
+		if (st.seek && Math.abs(posMs) > 1) st.seek.value = 0
+		st.wait = from
+		st.waitFrom = posMs
+		st.waitThere = st.waitPaused = false
+		st.seekAt = now
+		st.trip = null
+		st.needleApart = -from
+		st.needleIs = [-from]
+	}
+	function scDvsSlipOn(d, st) {
+		const slip = st.slipOff ? root.scTr("/Engine/Deck" + d + "/Track/SlipMode") : null
+		if (slip) slip.state = true
+		st.slipOff = false
+	}
+	// Returns whether it goes on waiting.
+	function scDvsWaits(d, st, ds, now, posMs) {
+		const ps = root.scTr("/Engine/Deck" + d + "/PlayState"), plays = !!(ps && ps.state)
+		if (!plays) st.waitPaused = true
+		if (!st.waitThere && (Math.abs(posMs) <= 1 || Math.abs(posMs) < 20 && Math.abs(posMs - st.waitFrom) > 0.5)) {
+			st.waitThere = true
+			if (Math.abs(st.waitFrom) > 1) st.late = [st.late[1], Math.min(2000, now - st.seekAt)] // so long a jump takes on this drive
+		}
+		const wanted = st.waitPaused && plays || st.waitThere && Math.abs(posMs) > 150
+		if (!wanted && (st.recMs < st.wait || !ds.locked && now - st.placeAt < root.scDvsPlaceMs)) { // or the needle is somewhere else by now, and it is not read yet
+			if (st.waitThere && Math.abs(posMs) > 1 && now - st.seekAt > 400 && st.seek) { // it rolled on a little when it was let go
+				st.seek.value = 0
+				st.seekAt = now
+			}
+			// With SLIP on the song goes on underneath a pause, in the official software too, and would jump there when the record takes it. Off and on
+			// again is the one end after which nothing jumps.
+			const slip = root.scTr("/Engine/Deck" + d + "/Track/SlipMode"), under = root.scTr("/Engine/Deck" + d + "/Track/SlipModeActive")
+			if (slip && st.slipOff) {
+				slip.state = true
+				st.slipOff = false
+			} else if (slip && slip.state && under && under.state && st.waitThere) {
+				slip.state = false
+				st.slipOff = true
+			}
+			return true
+		}
+		const late = !st.waitThere && Math.abs(posMs) >= 20 // the jump to the beginning has not come yet: a slow drive
+		if (wanted) {
+			st.needleApart = (late ? 0 : posMs) - st.recMs
+			st.needleIs = [st.needleApart]
+			if (!ds.locked) st.goAt = now
+		}
+		scDvsSlipOn(d, st)
+		st.wait = 0
+		st.wentAt = now
+		st.targetMs = posMs
+		st.calTicks = 0
+		st.calStartPos = -1
+		if (late) {
+			root.scDvsGo(st, now, st.recMs + st.needleApart, 1, Math.min(st.late[0], st.late[1]))
+			if (st.trip) st.trip.before = [0]
+		}
+		return false
+	}
+	// Where the record is now: the page hears of it only now and then.
+	function scDvsRecordIs(st, ds, now) {
+		const pitch = ds.stopped || !isFinite(ds.pitch) ? 0 : ds.pitch || 0
+		if (st.recMs >= 0 && now - st.recAt < 1000) st.recMs = Math.max(0, st.recMs + pitch * (now - st.recAt))
+		if (st.recOf !== ds) {
+			st.recOf = ds
+			if (ds.locked && ds.positionMs >= 0) {
+				// Two readings since the tone began that belong together: then it is known where this needle is, for as long as the tone goes on (scDvsPlaced).
+				if (!st.soundsAt || st.placeAt < st.soundsAt || Math.abs(ds.positionMs - st.recMs) > 150) st.fitsFrom = now
+				else if (now - st.fitsFrom >= 40) st.sure = true
+				st.recMs = ds.positionMs
+				st.placeAt = now
+				st.placeless = false
+			}
+		}
+		st.recAt = now
+	}
+	// A record is heard, but not yet where it is: the needle has just come down, or its first moment can not be read. A track at its beginning may have to wait for
+	// "Track start", so it stays there, silent and let go, until the place is known: for three seconds at the most, and then no more until a place has been read (a
+	// record without places, a hum). PLAY has it at once. Where the track still stands as this record left it, the record stood under a hand and goes on now: no
+	// moment of the first beat may be lost then. One reading alone is no knowledge: when a needle comes down its old place can be read once more. Two that belong
+	// together are, or a needle drop that the decoder is sure of.
+	readonly property int scDvsPlaceMs: 3000
+	// Where nothing of that can have happened there is nothing to wait for, whatever song is loaded meanwhile: the record is heard without a break and two places that belong
+	// together were read (or it is the first place of all: then there is no old one); or it had run down to a stop under a hand, and starts again (`rests`).
+	function scDvsPlaced(st, ds) { return !!ds.rests || st.sure || !st.hadPlace && st.placeAt >= st.soundsAt }
+	function scDvsPlaceless(st, ds, now, posMs, plays, fresh) {
+		if (st.placeless || st.wait || plays || !(posMs < 1000) || Math.abs(posMs - st.leftAt) < 20 || ds.locked && fresh) return false
+		if (!fresh && scDvsPlaced(st, ds)) return false
+		if (!ds.locked) st.placeOf = null
+		else if (!st.placeOf) {
+			st.placeOf = ds
+			st.placeOfAt = now
+		} else if (ds !== st.placeOf && now - st.placeOfAt >= 40) {
+			if (Math.abs(ds.positionMs - st.placeOf.positionMs - (ds.pitch || 0) * (now - st.placeOfAt)) < 150) return false
+			st.placeOf = ds
+			st.placeOfAt = now
+		}
+		if (!st.unplacedAt) st.unplacedAt = now
+		if (now - st.unplacedAt < root.scDvsPlaceMs) return true
+		st.placeless = true
+		return false
+	}
+	// DVS is off for this deck, or its service is gone: when it comes back its record is the first one of an evening, and it may be another one.
+	function scDvsForget(st) {
+		st.wait = st.unplacedAt = st.placeAt = st.soundsAt = 0
+		st.asks = st.sure = false
+		st.leftAt = NaN
+		st.placeless = false
+		st.placeOf = st.recOf = null
+		st.recMs = -1
+		st.anew = true
+	}
+	function scDvsOffFor(d) {
+		scDvsReleaseDeck(d)
+		if (scDvsAt[d]) scDvsForget(scDvsAt[d])
+	}
+	// The timecode is gone, or a hand holds the record: the deck stays where the record left it, paused, and the jog, PLAY, CUE and the pads have it again. When a
+	// record that ran down to a stop starts, the hook takes the paused deck back itself, in the same moment (dvs_held_look, #506), and says so: `took`. This
+	// page comes after it, and has the last word as ever: a needle that was put down somewhere else in the meantime, or DVS that goes off.
+	function scDvsHandBack(d) {
+		const st = scDvsAt[d]
+		if (!st || !st.engaged) return
+		const ps = root.scTr("/Engine/Deck" + d + "/PlayState"), play = root.scTr("/Engine/Deck" + d + "/Play")
+		if (ps && ps.state && play) play.state = false
+		scDvsReleaseDeck(d)
+	}
+	function scDvsDriveDeck(d, now) {
+		if (!root.scHasDvs || !root.scDvsOn[d]) {
+			scDvsOffFor(d)
+			return
+		}
+		const st = scDvsDeckProps(d), ds = scDvsSnap[d]
+		// A service that is gone for longer than it takes to start again: its last word is no record that turns, and the platter is the DJ's again.
+		const gone = root.scDvsLostAt > 0 && now - root.scDvsLostAt > 3000, heard = !gone && scDvsHeard(ds)
+		if (gone) scDvsForget(st)
+		// The record goes on while there is no song on the deck, and so does what is known of it: the next song starts at once.
+		if (!heard) { st.soundsAt = 0; st.sure = false }
+		else if (!st.soundsAt) {
+			st.soundsAt = now
+			st.hadPlace = st.recMs >= 0
+		}
+		if (ds && ds.active && (heard || st.engaged)) scDvsRecordIs(st, ds, now)
+		st.asks = heard && ds.leadMs > 0 && !scDvsPlaced(st, ds) && now - st.soundsAt < root.scDvsPlaceMs // the service does not count it as news
+		if (!st.loaded || !st.loaded.state || !st.mv) { scDvsSongGone(d); return }
+		if (heard) st.heardAt = now
+		if (!st.engaged && !heard) {
+			st.placeOf = null
+			if (!(now - (st.heardAt || 0) < root.scDvsHandBackMs)) st.unplacedAt = 0
+			return
+		}
+		if (st.engaged && !heard && !(now - (st.heardAt || 0) < root.scDvsHandBackMs)) { scDvsHandBack(d); return }
+		if (!ds || !ds.active) {
+			st.frameAt = now; st.rem = 0
+			return
+		}
+		const srVal = st.sr ? st.sr.value : 0
+		const posMs = (srVal > 0 && st.pos) ? (st.pos.unnormalized / srVal * 1000) : -1
+		const held = st.engaged
+		const lead = ds.leadMs > 0 ? root.scDvsStartOf(d) * 1000 : 0
+		const fresh = ds.needleSeq > 0 && ds.needleSeq !== st.lastNeedleSeq && st.everEngaged // a needle was put down: further below
+		const took = !!ds.took && !st.engaged // it moves already: there is nothing to wait for, also not with another song
+		if (!st.engaged && srVal > 0 && lead > 0 && !took) {
+			const ps = root.scTr("/Engine/Deck" + d + "/PlayState"), plays = !!(ps && ps.state)
+			if (scDvsPlaceless(st, ds, now, posMs, plays, fresh)) return
+			if (plays && st.unplacedAt) st.goAt = now // pressed while the record was already heard; a deck that has been playing all along stops for the needle
+		}
+		st.unplacedAt = 0
+		st.placeOf = null
+		if (!st.engaged && !fresh && !took) {
+			// The record stood while the track was waiting, or another one was loaded meanwhile: it goes on waiting. And the first record of an evening, or after DVS
+			// was off or its service gone, is no needle that comes down elsewhere: a track at its beginning (or at a cue in its first second, where Engine may load it) waits for it just the same.
+			const from = st.wait || (st.anew && ds.locked ? lead : 0)
+			st.wait = 0
+			if (srVal > 0 && st.recMs >= 0 && st.recMs < from - 50 && posMs < 1000) scDvsWait(d, st, now, from, posMs)
+		}
+		if (!st.engaged) {
+			st.prevEnable = st.en ? !!st.en.state : false
+			if (st.en && !st.en.state) st.en.state = true
+			if (st.tc && !st.tc.state && (took || !st.wait && !(fresh && ds.locked && ds.needleMs < lead - 50))) st.tc.state = true // took: only a touch can be let go of
+			st.engaged = true
+			root.scDvsTellHold(d, true)
+			st.frameAt = now
+			st.rem = 0
+			st.targetMs = posMs
+			st.calTicks = 0
+			st.calStartPos = posMs
+			// The first timecode starts where the deck is; a needle drop while the deck was the jog's still seeks.
+			if (!st.everEngaged) st.lastNeedleSeq = ds.needleSeq || 0
+			st.everEngaged = true
+			st.anew = false
+		} else {
+			if (st.en && !st.en.state) st.en.state = true
+			if (st.wait && !(fresh && ds.locked) && scDvsWaits(d, st, ds, now, posMs)) { st.frameAt = now; st.rem = 0; return }
+			if (st.tc && !st.tc.state && !st.wait) st.tc.state = true
+		}
+		if (st.trip && posMs >= 0) root.scDvsArrive(st, now, posMs, ds.stopped ? 0 : ds.pitch || 0)
+		// DVS off and on, or a decoder that started anew, counts from 0 again: without this its first needle drop was taken for the old one with that
+		// number, after one drop before (#506).
+		if ((ds.needleSeq || 0) < st.lastNeedleSeq) st.lastNeedleSeq = ds.needleSeq || 0
+		if (ds.locked && ds.needleSeq > 0 && ds.needleSeq !== st.lastNeedleSeq) {
+			st.lastNeedleSeq = ds.needleSeq
+			const len = st.len ? st.len.unnormalized : 0
+			if (srVal > 0 && len > 0 && st.seek && isFinite(ds.needleMs)) {
+				const lenMs = len / srVal * 1000
+				// #506: a vinyl has a lead-in (leadMs; none on a CD): the track begins so far into the record ("Track start", 10 s if nobody chose) and is that much
+				// behind it from there on. Put down before that place, the needle has some silence before it, in which the track waits (scDvsWait), and its first
+				// beat can be scrubbed; Engine takes no position before the start, but the record can be turned back past it. The choice is read here and
+				// nowhere else: another one while a record plays counts from the next needle that is put down. since: how far the record went on until this line
+				// had its turn; a busy unit was late by that much.
+				const since = ds.positionMs >= 0 && Math.abs(ds.positionMs - ds.needleMs) < 2000 ? ds.positionMs - ds.needleMs : 0
+				const vinyl = ds.leadMs > 0, rec = ds.needleMs + since, skip = ds.needleSkipMs || 0
+				let goal = rec - lead
+				// That is a needle which was put down: a new place. One that skipped some grooves (1.8 s each) never left the record, and the track
+				// skips along by as much, wherever it is against the record: after a start in the lead-in, a hot cue, a loop. Where the track is
+				// still as far from the record as the last drop left it, nothing skipped: a wild spin was misread. A CD is searched with buttons.
+				// As long as the track is where the last drop took it, or on its way there, it belongs as far from the record as was meant then: what a
+				// jump came down beside that must not add up from groove to groove.
+				if (vinyl && held && skip && Math.abs(skip) < 20000 && st.pos) {
+					// Or it has just begun: the place that a needle slid to can be read a moment before the word that it slid.
+					const ours = !!st.trip || !!st.wait || now - st.wentAt < 300 || st.needleIs.some(is => Math.abs(rec + is - posMs) < 250 || Math.abs(rec - skip + is - posMs) < 250)
+					goal = ours ? rec + st.needleApart : posMs + skip
+				}
+				scDvsSlipOn(d, st)
+				st.wait = 0
+				if (vinyl && goal < -50 && st.goAt && now - st.goAt < root.scDvsPlaceMs) { // PLAY was first, and only now is it known where the record is
+					st.goAt = 0
+					st.needleApart = posMs - rec
+					st.needleIs = [st.needleApart]
+					st.frameAt = now
+					return
+				}
+				if (vinyl && goal < -50) {
+					st.recMs = rec
+					scDvsWait(d, st, now, rec - goal, posMs)
+					st.frameAt = now
+					st.rem = 0
+					st.calTicks = 0
+					st.calStartPos = -1
+					return
+				}
+				const target = Math.max(0, Math.min(goal, Math.max(0, lenMs - 100)))
+				st.needleApart = target - rec
+				st.needleIs = []
+				root.scDvsGo(st, now, target, ds.stopped ? 0 : ds.pitch || 0, Math.min(st.late[0], st.late[1]))
+				st.frameAt = now
+				st.rem = 0
+				st.calTicks = 0
+				st.calStartPos = -1
+				return
+			}
+		}
+		if (ds.drive) { st.frameAt = now; st.rem = 0; return } // its speed comes from the record itself, sample by sample
+		if (now - st.seekAt < 80) { st.frameAt = now; st.rem = 0; st.calTicks = 0; st.calStartPos = -1; return }
+		const pitch = typeof ds.pitch === "number" && isFinite(ds.pitch) ? ds.pitch : 0
+		if (ds.stopped || !ds.signal || Math.abs(pitch) < 0.015) {
+			st.frameAt = now
+			st.rem = 0
+			st.targetMs = posMs
+			st.calTicks = 0
+			st.calStartPos = -1
+			return
+		}
+		const dt = Math.max(1, Math.min(250, now - st.frameAt))
+		st.frameAt = now
+		// Online platter tick-scale calibration across boards (SC5000=20, PRIME 4~23.3, etc.).
+		if (posMs >= 0 && st.calStartPos >= 0 && Math.abs(st.calTicks) >= 4000) {
+			const moved = posMs - st.calStartPos
+			if (Math.abs(moved) >= 120 && (moved * st.calTicks > 0)) {
+				const ratio = st.calTicks / moved
+				if (ratio >= 5.0 && ratio <= 80.0) {
+					st.ticksPerMs = st.ticksPerMs * 0.65 + ratio * 0.35
+				}
+			}
+			st.calTicks = 0
+			st.calStartPos = posMs
+		} else if (posMs >= 0 && st.calStartPos < 0) {
+			st.calStartPos = posMs
+			st.calTicks = 0
+		}
+		if (st.targetMs < 0 && posMs >= 0) st.targetMs = posMs
+		if (st.targetMs >= 0) st.targetMs += pitch * dt
+		let stepMs = pitch * dt
+		if (posMs >= 0 && st.targetMs >= 0 && now - st.seekAt >= 200) {
+			const err = st.targetMs - posMs
+			if (Math.abs(err) > 1500) {
+				st.targetMs = posMs
+			} else {
+				stepMs += Math.max(-40, Math.min(40, err * 0.25))
+			}
+		}
+		stepMs = Math.max(-250, Math.min(250, stepMs))
+		const rawTicks = stepMs * st.ticksPerMs + st.rem
+		const ticks = Math.round(rawTicks)
+		st.rem = rawTicks - ticks
+		if (ticks > 0) {
+			st.mv.incValue(ticks, 0, 0, false, true, 0)
+			st.calTicks += ticks
+		} else if (ticks < 0) {
+			st.mv.decValue(-ticks, 0, 0, false, true, 0)
+			st.calTicks += ticks
+		}
+	}
+	Timer {
+		id: scDvsTimer
+		interval: 16; repeat: true
+		running: root.scDvsAnyActive
+		onTriggered: {
+			const now = Date.now()
+			for (let d = 1; d <= 4; d++) { root.scDvsDriveDeck(d, now); root.scDvsShowSpeed(d) }
+			root.scDvsPollStatus(root.scDvsWaitLeft()) // after the decks: what one of them needs to know now is asked for now
+		}
+	}
 	// #55: retain the saved preference, but fail closed until a bounded native
 	// per-track adapter is verified. See AUTO_ANALYZE.md. No drive/toggle handler
 	// may submit a whole-library scan or guess an ITrackDataPtr payload.
@@ -1498,6 +2581,164 @@ SERVICES_MAIN = """
 	// second, so TrackPosition and BeatNumber step two beats at a time there: its #151 count runs on the source's line,
 	// stepped by this clock just past each beat line. No clock otherwise.
 	property int scShadowFeedPlaying: 0
+	// Track Gain on Load. The hook (engine_ui_hook.c, HF_TRACK_GAIN) sets the channel gain from the loudness stream-sync
+	// publishes, and this tick tells stream-sync what each deck holds: POST /v1/enginex/trackgain with the track's database
+	// and id on a load, clear=1 on an eject, and line=0|1 whenever the channel's Line/Phono switch changes (a channel on a
+	// line keeps its stock gain). Deck N is mixer channel N. It runs only with the setting on and the hook feature present;
+	// off, nothing is polled or sent (the hook returns every channel to stock by itself).
+	// The deck's play state goes along as play=0|1|2 (0 stopped, 1 playing, 2 loading): with every load, when it changes, and
+	// every 2 s. A position that moves counts as playing, so a CUE preview and a scratch do too. stream-sync keeps a loudness
+	// measurement that finishes after the load from changing a deck's gain unless the deck has been stopped for 1.5 s, and
+	// holds its background reads while a deck plays or loads. scTrackGainWatch (the console's loudness backfill runs) turns
+	// the tick on with the setting Off, to send nothing but the play state.
+	property var scTrackGainSeen: ({})
+	property var scTrackGainPos: ({}) // each deck's TrackPosition at the last tick
+	property bool scTrackGainWatch: false
+	onScTrackGainChanged: scTrackGainSeen = ({}) // the hook reads the level from settings.conf; resend what each deck holds
+	Timer {
+		interval: 500; repeat: true
+		running: root.scTrackGainOn || (root.scHasTrackGain && root.scTrackGainWatch)
+		onTriggered: root.scTrackGainTick()
+	}
+	function scTrackGainPost(query) {
+		const x = new XMLHttpRequest()
+		x.open("POST", "http://127.0.0.1:8080/v1/enginex/trackgain?" + query)
+		x.send()
+	}
+	function scTrackGainTick() {
+		const on = scTrackGainOn, now = Date.now()
+		for (let d = 1; d <= 4; d++) {
+			const loaded = scTr("/Engine/Deck" + d + "/Track/SongLoaded")
+			const loading = scTr("/Engine/Deck" + d + "/Track/SongLoading")
+			if (!loaded) continue
+			const old = scTrackGainSeen[d] || {uri: null, line: -1, st: -1, at: 0}
+			const ps = scTr("/Engine/Deck" + d + "/PlayState"), tp = scTr("/Engine/Deck" + d + "/Track/TrackPosition")
+			const pos = tp ? tp.unnormalized : 0
+			const moved = scTrackGainPos[d] !== undefined && pos !== scTrackGainPos[d]
+			scTrackGainPos[d] = pos
+			const st = (loading && loading.state) ? 2 : ((ps && ps.state) || (loaded.state && moved)) ? 1 : 0
+			if (st === 2 || !on) {
+				// Loading (the track is not named yet), or only the play state is wanted: nothing but play=N.
+				if (old.st !== st || now - old.at >= 2000) { old.st = st; old.at = now; scTrackGainSeen[d] = old; scTrackGainPost("deck=" + d + "&play=" + st) }
+				continue
+			}
+			const isPlayer = typeof scIsPlayerBoard !== "undefined" && scIsPlayerBoard
+			const lp = isPlayer ? null : scTr(scShadowLinePaths[d - 1])
+			const line = !isPlayer && lp && lp.state ? 1 : 0
+			let uri = "", rawUri = "", rawNet = ""
+			if (loaded.state) {
+				const u = scTr("/Engine/Deck" + d + "/Track/TrackUri"), n = scTr("/Engine/Deck" + d + "/Track/TrackNetworkPath")
+				rawUri = String((u && u.string) || ""); rawNet = String((n && n.string) || "")
+				uri = rawUri || rawNet
+				if (!uri) continue // loaded but the name is not there yet: look again
+			}
+			if (old.uri === uri && old.line === line) {
+				if (uri && (old.st !== st || now - old.at >= 2000)) { scTrackGainSeen[d] = {uri: uri, line: line, st: st, at: now}; scTrackGainPost("deck=" + d + "&play=" + st) }
+				continue
+			}
+			let q = "deck=" + d + "&line=" + line + "&play=" + st
+			if (old.uri !== uri) {
+				const uuid = /databaseUuid=([0-9A-Za-z-]+)/.exec(uri)
+				let id = /trackId=([0-9]+)/.exec(uri)
+				if (!id) { const t = scTr("/Engine/Deck" + d + "/Track/TrackId"); id = t && t.string ? /^([0-9]+)/.exec(String(t.string)) : null }
+				// A local file often has no database or id in its TrackUri: send the names Engine gives (the network path
+				// "net://<volume>/..." and the URI, cut to 512 characters) and the console finds the library row by path.
+				// stream-sync logs what it got, "track-gain: deck=N ...".
+				if (!uri) q += "&clear=1" // an eject
+				else if (uuid && id) q += "&databaseUuid=" + uuid[1] + "&trackId=" + id[1]
+				else {
+					const t = scTr("/Engine/Deck" + d + "/Track/TrackId")
+					q += "&net=" + encodeURIComponent(rawNet.substring(0, 512)) + "&uri=" + encodeURIComponent(rawUri.substring(0, 512))
+						+ "&tid=" + encodeURIComponent(String((t && t.string) || "").substring(0, 32))
+				}
+			}
+			scTrackGainSeen[d] = {uri: uri, line: line, st: st, at: now}
+			scTrackGainPost(q)
+		}
+	}
+	// Track Gain badge in the deck header (second row, right of the bar/LEAD indicator). The hook publishes what it applied to each
+	// channel and the console pairs it with the state of the track's measurement: GET /v1/enginex/trackgain/status. Asked every 2 s
+	// while the option is on, every 0.5 s while a deck waits for a measurement or for the hook. Nothing here touches the audio path.
+	property var scTrackGainStatus: ({})
+	property bool scTrackGainBusy: false
+	property var scTrackGainStatusReq: null
+	// "-3.4 dB", "+1.2 dB", "0.0 dB": always a point, one decimal, an explicit sign (a true minus) except for zero.
+	function scTrackGainFmt(db) {
+		const r = Math.round(Math.abs(db) * 10) / 10
+		return (r === 0 ? "" : (db < 0 ? String.fromCharCode(0x2212) : "+")) + r.toFixed(1)
+	}
+	// What deck d's badge shows, or null: {state, text, brief} (brief: the value without " dB", for a row with little room).
+	function scTrackGainBadge(deck) {
+		if (!scTrackGainOn) return null
+		const s = scTrackGainStatus[deck]
+		if (!s || s.state === "hidden" || typeof s.appliedDb !== "number") return null
+		const v = (s.state === "estimate" ? "~" : "") + scTrackGainFmt(s.appliedDb)
+		return {state: s.state, text: v + " dB", brief: v}
+	}
+	function scTrackGainStatusApply(list) {
+		const next = {}
+		let busy = false
+		for (const d of list) {
+			const old = scTrackGainStatus[d.deck]
+			// The hook answers a new feed record within 250 ms: until then the badge keeps what it showed for the same track.
+			next[d.deck] = d.pending && old && old.state !== "hidden" && old.track && old.track === d.track && typeof old.appliedDb === "number" ? old : d
+			if (d.pending || d.state === "measuring") busy = true
+		}
+		if (JSON.stringify(next) !== JSON.stringify(scTrackGainStatus)) scTrackGainStatus = next
+		scTrackGainBusy = busy
+	}
+	function scTrackGainStatusTick() {
+		if (scTrackGainStatusReq) return
+		const x = new XMLHttpRequest()
+		scTrackGainStatusReq = x
+		x.timeout = 3000
+		x.onreadystatechange = function() {
+			if (x.readyState !== 4) return
+			root.scTrackGainStatusReq = null
+			if (x.status !== 200) return
+			try { root.scTrackGainStatusApply(JSON.parse(x.responseText).decks || []) } catch (e) {}
+		}
+		x.open("GET", "http://127.0.0.1:8080/v1/enginex/trackgain/status")
+		x.send()
+	}
+	Timer {
+		interval: root.scTrackGainBusy ? 500 : 2000; repeat: true
+		running: root.scTrackGainOn
+		onTriggered: root.scTrackGainStatusTick()
+	}
+	// Profile > Playback > "Analyze loudness": the console's loudness backfill (POST starts it, DELETE stops it, GET is its state).
+	// scBfOk: the console answered (the row is shown only then). The row polls (2 s) only while it is on screen and a run is active.
+	property var scBfState: null
+	property bool scBfOk: false
+	property var scBfReq: null
+	readonly property bool scBfActive: !!scBfState && (scBfState.state === "scanning" || scBfState.state === "running")
+	function scBfRequest(method) {
+		if (scBfReq) return
+		const x = new XMLHttpRequest()
+		scBfReq = x
+		x.timeout = 4000
+		x.onreadystatechange = function() {
+			if (x.readyState !== 4) return
+			root.scBfReq = null
+			if (x.status === 200 || x.status === 202) {
+				try { root.scBfState = JSON.parse(x.responseText); root.scBfOk = true } catch (e) {}
+			} else if (method === "GET") {
+				root.scBfOk = false
+			}
+		}
+		x.open(method, "http://127.0.0.1:8080/v1/enginex/trackgain/backfill")
+		x.send()
+	}
+	function scBfToggle() { scBfRequest(scBfActive ? "DELETE" : "POST") }
+	// The state shown on the right of the row: Start, Scanning, done/total, Paused (a deck plays), Done, Errors: N.
+	function scBfLabel() {
+		const b = scBfState
+		if (!b) return scT("Start")
+		if (b.state === "scanning") return scT("Scanning")
+		if (b.state === "running") return b.paused ? scT("Paused") : String((b.done || 0) + (b.skipped || 0) + (b.failed || 0)) + "/" + String(b.total || 0)
+		if (b.failed > 0) return scT("Errors") + ": " + String(b.failed)
+		return b.state === "done" ? scT("Done") : scT("Start")
+	}
 	Timer {
 		interval: 250; repeat: true
 		running: root.scShadowFeedPlaying !== 0 && root.scCueCountdown
@@ -1518,7 +2759,7 @@ SERVICES_MAIN = """
 	// The source's line on a paused copy: samples now and samples per ms, or null (Engine's own playhead counts).
 	function scCueFeedLine(d) {
 		const at = scPausedShadowFollow && ((scShadowEngineMask >> d) & 1) ? scShadowAt[d] : null
-		if (!at || !at.ready || !at.sourcePlaying || at.scratch || !(at.sampleRate > 0) || !(at.rate > 0) || !isFinite(at.sourceTarget)) return null
+		if (!at || !at.ready || !at.sourcePlaying || at.scratch || at.hand || !(at.sampleRate > 0) || !(at.rate > 0) || !isFinite(at.sourceTarget)) return null
 		const el = Date.now() - at.sourceAt
 		if (!(el >= 0 && el <= 3000)) return null
 		let ms = at.sourceTarget + el * at.rate
@@ -1540,6 +2781,8 @@ SERVICES_MAIN = """
 		if (scShadowFeedSent[d] === sent || (!on && scShadowFeedSent[d] === undefined)) return
 		scShadowFeedSent[d] = sent
 		const req = new XMLHttpRequest()
+		// "line": the hook draws this deck by the source's own line, told from Engine to Engine; a scratch then needs no frames from here.
+		if (on) req.onreadystatechange = function() { if (req.readyState === 4 && req.status === 200) at.tell = req.responseText.indexOf('"line":true') >= 0 ? Date.now() : 0 }
 		req.open("POST", "http://127.0.0.1:8080/v1/enginex/shadow/position-feed")
 		req.setRequestHeader("Content-Type", "application/json")
 		req.send(JSON.stringify(on ? {deck: Number(d), key: key, active: true, at: at.feedAt,
@@ -1558,11 +2801,13 @@ SERVICES_MAIN = """
 		? (!!Config.audio.fx.hasTransitionFx && !Config.device.hasHardwareFaderFxButtons && !!scTransitionFxView)
 		: false
 	readonly property bool scHasHardwareFaderFxButtons: typeof Config !== "undefined" && Config && Config.device ? !!Config.device.hasHardwareFaderFxButtons : false
+	// Fader Echo is switched and kept from here only on units without Fader FX buttons. PRIME 4 G2 and SYSTEM ONE have them: Engine starts with
+	// Fader FX off and lights the button itself, and view.enabled written from here arms the effect with the button dark.
 	Connections {
 		target: root.scTransitionFxView
 		ignoreUnknownSignals: true
 		function onEnabledChanged() {
-			if (!root.scUiLoaded || !root.scHasMixer || !root.scTransitionFxView) return
+			if (!root.scUiLoaded || !root.scHasMixer || root.scHasHardwareFaderFxButtons || !root.scTransitionFxView) return
 			const on = !!root.scTransitionFxView.enabled
 			if (on !== root.scUpfaderEcho) {
 				root.scUpfaderEcho = on
@@ -1748,6 +2993,45 @@ SERVICES_MAIN = """
 	}
 	property int scShadowActiveDeck: 0 // this unit's deck on its active layer, as last posted
 	function scLayerPath(role) { return role === "24" || role === "2" || role === "4" ? "/GUI/Decks/DeckRight/Layer" : "/GUI/Decks/DeckLeft/Layer" }
+	// #583: Engine plays a preview on its first free deck, counted from deck 1: on Layer A also when the list belongs to Layer B, and in the 4-deck
+	// layout on the silent copy of a deck the other player has. Where it goes stands in a property, and what is written there right before the start
+	// is kept: the deck of the layer in use, else this player's other one (in the stock layout that is Engine's own choice, Layer B may be off).
+	// Engine itself refuses that deck when it plays or is open on the mixer, and ends the preview when it becomes so.
+	function scStartPreview(controller) {
+		const four = scFourDeckRole !== "", where = scTr("/Client/Librarian/Preview/Safety/Deck")
+		const layer = scTr(four ? scLayerPath(scFourDeckRole) : "/GUI/Decks/Deck/Layer")
+		if (!scIsPlayerBoard || controller.isPlaying || !where || !layer) return controller.togglePreview()
+		const own = (scFourDeckRole || "12").split("").map(Number), first = own.length > 1 && layer.index === 1 ? 1 : 0, mixer = scTr("/Client/EngineConnect/MixerUuid")
+		const free = n => !scTr("/Engine/Deck" + own[n] + "/PlayState").state && !(mixer && mixer.string !== "" && scFaders[n] >= 0.1) // Engine's own limit
+		if (four || free(first)) where.unnormalized = own[own.length > 1 && !free(first) && free(1 - first) ? 1 - first : first]
+		controller.togglePreview()
+	}
+	// A mixer names our outputs by the layer: Deck1 and Deck2 have the faders of this player's first and second deck, whatever their numbers are.
+	// Engine looks for them at the deck itself, so each is handed on. Deck2 is both on role 24: there it gets values no mixer sends (steps of 1/127).
+	property var scFaders: [0, 0]
+	readonly property real scFaderA: scIsPlayerBoard && scTr("/Engine/Deck1/ExternalMixerVolume") ? scTr("/Engine/Deck1/ExternalMixerVolume").value : 0
+	readonly property real scFaderB: scIsPlayerBoard && scTr("/Engine/Deck2/ExternalMixerVolume") ? scTr("/Engine/Deck2/ExternalMixerVolume").value : 0
+	onScFaderAChanged: Qt.callLater(scHandFaders)
+	onScFaderBChanged: Qt.callLater(scHandFaders)
+	function scHandFaders() {
+		const own = (scFourDeckRole || "12").split("").map(Number), ours = [0.00123, 0.99877]
+		scFaders = [scFaderA, own[0] === 2 && ours.some(v => Math.abs(scFaderB - v) < 0.0001) ? scFaders[1] : scFaderB]
+		own.forEach((deck, n) => {
+			const at = deck === n + 1 ? null : scTr("/Engine/Deck" + deck + "/ExternalMixerVolume")
+			if (at) at.value = deck === 2 ? ours[scFaders[0] >= 0.1 ? 1 : 0] : scFaders[n]
+		})
+	}
+	// Sampler Output is a deck as well: "Layer A" means deck 1 and "Layer B" deck 2, silent copies on the other player. Here they are the decks this
+	// player has. Engine keeps the list with the setting, so it is as in stock again before it is written down (isQuitting).
+	readonly property string scSamplerDecks: root.isQuitting || scFourDeckRole === "" ? "12" : scFourDeckRole[0] + scFourDeckRole[scFourDeckRole.length - 1]
+	onScSamplerDecksChanged: scSamplerOutput()
+	function scSamplerOutput() {
+		const output = scIsPlayerBoard ? scTr("/Client/Preferences/SamplerOutput") : null
+		for (let n = 0; output && n < 2; n++) {
+			const deck = String(Number(scSamplerDecks[n]) - 1)
+			if (output.valueString(n) !== deck) output.setValueString(n, deck)
+		}
+	}
 	function scSingleRoleLayer(role) { return role === "1" || role === "2" ? 0 : role === "3" || role === "4" ? 1 : -1 }
 	function scPinSingleRoleLayer() {
 		const index = scSingleRoleLayer(scFourDeckRole)
@@ -1789,6 +3073,100 @@ SERVICES_MAIN = """
 	}
 	property string scShadowMode: "auto" // from /v1/enginex/ui: auto (each slot by its source), engine or cdj (every source down one path)
 	property string scRbLibraryView: "folders" // folders, merged, device, onelibrary
+	property string scReadOnlyMedia: "normal" // ask, always, normal (#466, #477). A drive goes in at once, as with the official software; the question holds it back
+	property string scProfileLoadMode: "ask" // ask, always_yes, always_no (#487)
+	property bool scApfsShadow: false // PR #444: opt-in read-only APFS on AZ04 (off by default)
+	property string scMediaRoId: ""
+	property string scMediaRoDrive: ""
+	property bool scMediaRoLast: false // the DJ used this drive read-only the last time: that is what happens when he does not answer
+	property int scMediaRoTimeoutMs: 10000
+	property var scMediaRoReq: null
+	function scNormalizeReadOnlyMedia(val) {
+		const s = String(val === undefined || val === null ? "" : val).trim().toLowerCase()
+		if (s === "always" || s === "1" || s === "true") return "always"
+		return s === "ask" ? "ask" : "normal"
+	}
+	function scMediaRoClose() {
+		scMediaRoTimer.stop()
+		scMediaRoId = ""
+		scMediaRoDrive = ""
+	}
+	function scMediaRoStop() {
+		scMediaRoRetry.stop()
+		scMediaRoClose()
+		const x = scMediaRoReq
+		scMediaRoReq = null
+		if (x && typeof x.abort === "function") { try { x.abort() } catch (e) {} }
+	}
+	function scMediaRoSync() {
+		if (root.isQuitting || scReadOnlyMedia !== "ask") { scMediaRoStop(); return }
+		scMediaRoPoll()
+	}
+	function scMediaRoPoll() {
+		if (root.isQuitting || scReadOnlyMedia !== "ask" || typeof XMLHttpRequest !== "function") return
+		let x = scMediaRoReq
+		if (x && x.readyState > 0 && x.readyState < 4) return
+		x = scMediaRoReq = new XMLHttpRequest()
+		x.open("GET", "http://127.0.0.1:8080/v1/enginex/media/prompt/wait?seen=" + encodeURIComponent(scMediaRoId))
+		x.onreadystatechange = function() {
+			if (x.readyState !== 4 || root.scMediaRoReq !== x) return
+			root.scMediaRoReq = null
+			if (root.isQuitting || root.scReadOnlyMedia !== "ask") return
+			let ok = false
+			if (x.status === 200) {
+				try {
+					const data = JSON.parse(x.responseText)
+					if (data && typeof data === "object" && Object.prototype.hasOwnProperty.call(data, "prompt")) {
+						ok = true
+						const p = data.prompt
+						if (p && p.id && p.drive) {
+							root.scMediaRoTimeoutMs = (p.timeoutMs && p.timeoutMs > 0) ? p.timeoutMs : 10000
+							root.scMediaRoLast = p.last === "ro"
+							root.scMediaRoId = String(p.id)
+							root.scMediaRoDrive = String(p.drive)
+							scMediaRoTimer.interval = root.scMediaRoTimeoutMs
+							scMediaRoTimer.restart()
+						} else if (root.scMediaRoId !== "") {
+							root.scMediaRoClose()
+						}
+					}
+				} catch (e) { ok = false }
+			}
+			if (ok) root.scMediaRoPoll(); else scMediaRoRetry.restart()
+		}
+		try { x.send() } catch (e) { root.scMediaRoReq = null; scMediaRoRetry.restart() }
+	}
+	function scMediaRoReply(choice) {
+		const id = scMediaRoId
+		scMediaRoClose()
+		if (!id || (choice !== "ro" && choice !== "normal") || typeof XMLHttpRequest !== "function") return
+		try {
+			const x = new XMLHttpRequest()
+			x.open("POST", "http://127.0.0.1:8080/v1/enginex/media/prompt/reply?id=" + encodeURIComponent(id) + "&choice=" + choice)
+			x.send()
+		} catch (e) {}
+	}
+	onScReadOnlyMediaChanged: scMediaRoSync()
+	// #466: Engine writes "Read-only" under a drive it cannot save to. The library of a rekordbox drive that is used read-only lies on the deck, so
+	// Engine can save, and the player that holds the drive did not say it, while the linked player did. It is said of the drive: nothing goes there.
+	property var scReadOnlyDrives: []
+	function scReadOnlyLook() { // stream-sync looks: Engine's Qt opens no file for a page (only the sandbox's own switch lets it)
+		const x = new XMLHttpRequest()
+		x.onreadystatechange = function() {
+			if (x.readyState !== 4 || x.status !== 200) return
+			let now
+			try { now = JSON.parse(x.responseText).drives } catch (e) { return }
+			if (Array.isArray(now) && now.join("\\n") !== root.scReadOnlyDrives.join("\\n")) root.scReadOnlyDrives = now
+		}
+		x.open("GET", "http://127.0.0.1:8080/v1/enginex/media/read-only")
+		x.send()
+	}
+	function scReadOnlyText(text, id) {
+		return text === "Read-only" || (!text && scReadOnlyDrives.indexOf(String(id || "").replace(/\\/+$/, "")) >= 0) ? scT("Read-only") : text
+	}
+	Timer { id: scMediaRoRetry; interval: 5000; onTriggered: root.scMediaRoPoll() }
+	Timer { id: scMediaRoTimer; interval: 10000; repeat: false; onTriggered: root.scMediaRoClose() }
+	property bool scAnalyzeButtons: false // Settings > Library > Analyze Playlist; off: the browser has no analyze button
 	property string scAnalyzer: "engine" // beatgridx or engine: the one analyzer choice the console shares (analysis_engine)
 	property int scShadowLineMask: 0 // Engine mode on a console: bit N = a CDJ is on Deck N's Line In, where only the display renderer draws its waveform
 	property bool scShadowDisplayOnly: true // the /shadow response is authoritative; missing means the safe default. What a deck without its own displayOnly follows
@@ -1823,7 +3201,9 @@ SERVICES_MAIN = """
 		// Unchanged replies keep a sample alive: carry it on until 3 s after the last one.
 		const alive = Math.max(s.at, scShadowLive.seen) + scShadowExpiryMs
 		const elapsed = s.stale ? 0 : Math.max(0, Math.min(now, alive) - s.at)
-		const pos = Math.max(0, s.positionMs + (s.playing && !s.scratch ? elapsed * scShadowRate(s) : 0))
+		// An AAC file begins one coder frame before the music, and a deck at its start stands there: so does Engine's own waveform.
+		const start = s.meta && s.meta.waveformStartMs < 0 ? s.meta.waveformStartMs : 0
+		const pos = Math.max(start, s.positionMs + (s.playing && !s.scratch ? elapsed * scShadowRate(s) : 0))
 		return s.meta && s.meta.durationMs > 0 ? Math.min(s.meta.durationMs, pos) : pos
 	}
 	// Binary searches keep the source grid and #151 independent of Engine's empty slots.
@@ -1898,7 +3278,7 @@ SERVICES_MAIN = """
 		if (!scShadowVisible(d) || !s || !key || s.key !== key || s.metadataOnly) return
 		const old = scShadowDisplayRequests[d]
 		if (old && old.key === key && ((old.busy && Date.now() - old.started < 10000) || Date.now() < old.next)) return
-		if (s.meta && !s.meta.detailPending) return // completed overview-only is a valid fallback
+		if (s.meta && !s.meta.detailPending && (s.meta.key || key) === key) return // completed overview-only is a valid fallback
 		const req = {key: key, busy: true, started: Date.now(), next: 0, tries: old && old.key === key ? old.tries + 1 : 1}
 		scShadowDisplayRequests[d] = req
 		const x = new XMLHttpRequest()
@@ -1965,6 +3345,7 @@ SERVICES_MAIN = """
 	property real scGcLastMs: 0
 	property var scGcProps: null
 	property bool scGcIdle: false
+	property bool scGcPlaying: false // a deck plays: nothing to collect, so a look every two seconds will do
 	property var scGcState: ({armed: true, quietSince: 0, lastRun: -Infinity, loadSig: 0, loadSeq: 0, loadAt: 0, followAt: 0, pos: [], movedAt: []}) // start-up garbage counts as a stop
 	function scGcCheck() {
 		const now = Date.now(), g = scGcState
@@ -2004,8 +3385,10 @@ SERVICES_MAIN = """
 		if (playing) {
 			g.armed = true; g.quietSince = 0; g.loadAt = 0; g.followAt = 0
 			if (typeof scGcIdle !== "undefined") scGcIdle = false
+			if (typeof scGcPlaying !== "undefined") scGcPlaying = true
 			return false
 		}
+		if (typeof scGcPlaying !== "undefined") scGcPlaying = false
 		if (moving) {
 			g.armed = true; g.quietSince = 0
 			if (typeof scGcIdle !== "undefined") scGcIdle = false
@@ -2031,7 +3414,7 @@ SERVICES_MAIN = """
 		scGcRuns++; scGcLastMs = Date.now() - now
 		return true
 	}
-	Timer { interval: root.scGcIdle ? 2000 : 500; repeat: true; running: true; onTriggered: root.scGcCheck() }
+	Timer { interval: root.scGcPlaying ? 2000 : root.scGcIdle ? 2000 : 500; repeat: true; running: true; onTriggered: root.scGcCheck() }
 	// True when e shows exactly what s shows: the peer's 500 ms heartbeats and
 	// steady playback then only move the extrapolation anchor (read imperatively
 	// by the displays) instead of re-running every shadow binding per reply.
@@ -2041,8 +3424,8 @@ SERVICES_MAIN = """
 			s.cuePos !== (typeof e.cuePos === "number" ? e.cuePos : undefined) || s.master !== !!e.master ||
 			s.lead !== (e.lead !== undefined && e.lead !== null ? !!e.lead : !!e.master) || s.sync !== !!e.sync || s.keylock !== !!e.keylock ||
 			s.bpm !== (Number(e.bpm) || 0) || s.currentBpm !== (Number(e.currentBpm) || 0) || s.range !== (Number(e.range) || 0) ||
-			s.loading !== !!e.loading || s.displayDetail !== !!e.displayDetail || s.progress !== (Number(e.progress) || 0) || s.error !== (e.error || "") ||
-			s.engine !== !!e.engine || s.copying !== !!e.copying || s.durationMs !== (Number(e.durationMs) || 0) || s.fallback !== (e.fallback || "") ||
+			s.loading !== !!e.loading || s.displayDetail !== !!e.displayDetail || s.displayTiles !== (Number(e.displayTiles) || 0) || s.progress !== (Number(e.progress) || 0) || s.error !== (e.error || "") ||
+			s.engine !== !!e.engine || s.placed !== !!e.placed || s.copying !== !!e.copying || s.durationMs !== (Number(e.durationMs) || 0) || s.fallback !== (e.fallback || "") ||
 			s.player !== (Number(e.player) || 0) || s.model !== (e.model || "") || s.console !== (Number(e.console) || 0)) return false
 		if (Array.isArray(e.cues)) {
 			const a = s.liveCues, b = e.cues
@@ -2086,11 +3469,12 @@ SERVICES_MAIN = """
 				pitch: Number(e.pitch) || 0, rate: Number(e.rate) || 0, lineIn: isLine, player: Number(e.player) || 0, model: e.model || "", console: Number(e.console) || 0,
 				cuePos: typeof e.cuePos === "number" ? e.cuePos : undefined, master: !!e.master,
 				lead: e.lead !== undefined && e.lead !== null ? !!e.lead : !!e.master, sync: !!e.sync, keylock: !!e.keylock,
-				beat: Number(e.beat) || 0, bpm: Number(e.bpm) || 0, currentBpm: Number(e.currentBpm) || 0, range: Number(e.range) || 0, loading: !!e.loading, displayDetail: !!e.displayDetail,
+				beat: Number(e.beat) || 0, bpm: Number(e.bpm) || 0, currentBpm: Number(e.currentBpm) || 0, range: Number(e.range) || 0, loading: !!e.loading, displayDetail: !!e.displayDetail, displayTiles: Number(e.displayTiles) || 0,
 				jumps: Number(e.jumps) || 0,
-				progress: Number(e.progress) || 0, error: e.error || "", engine: !!e.engine, copying: !!e.copying, durationMs: Number(e.durationMs) || 0,
+				progress: Number(e.progress) || 0, error: e.error || "", engine: !!e.engine, placed: !!e.placed, copying: !!e.copying, durationMs: Number(e.durationMs) || 0,
 				fallback: e.fallback || "",
-				meta: old && old.key === key && !fromCover ? old.meta : null,
+				track: e.displayTrack || "", // the source finished its analysis or its DJ edited the grid: the picture stays until the new one is here
+				meta: old && !fromCover && (old.key === key || (!!e.displayTrack && old.track === e.displayTrack)) ? old.meta : null,
 				liveCues: Array.isArray(e.cues) ? (same ? old.liveCues : e.cues) : old && old.key === key ? old.liveCues : null}
 			if (!next) next = Object.assign({}, scShadowDisplay)
 			next[d] = sample
@@ -2099,9 +3483,10 @@ SERVICES_MAIN = """
 		if (next) scShadowDisplay = next
 		for (let d = 1; d <= 4; d++) {
 			const s = scShadowDisplay[d]
-			if (!s || !s.key || (s.meta && !s.meta.detailPending)) continue
+			if (!s || !s.key || (s.meta && !s.meta.detailPending && (s.meta.key || s.key) === s.key)) continue
 			const r = scShadowDisplayRequests[d]
-			if (s.meta && s.displayDetail && r && r.key === s.key && !r.busy) r.next = 0 // ready here now
+			// Ready here now, or its next picture is. Without any yet, not more than a few times: an answer may be refused.
+			if (r && r.key === s.key && !r.busy && (s.meta ? s.displayDetail || s.displayTiles > (s.meta.tilesReady || 0) : (s.displayDetail || s.displayTiles) && r.tries < 4)) r.next = 0
 			scShadowDisplayFetch(d, s.key)
 		}
 	}
@@ -2386,7 +3771,7 @@ SERVICES_MAIN = """
 	property real scShadowVer: 0
 	property int scShadowGen: 0
 	// Planck.getProperty is a C++ lookup; the shadow code runs it thousands of times a second.
-	property var scPropCache: ({})
+@REQUESTS@	property var scPropCache: ({})
 	function scTr(path) {
 		let t = scPropCache[path]
 		if (t === undefined) {
@@ -2437,7 +3822,7 @@ SERVICES_MAIN = """
 		return p
 	}
 	function scCueTableOf(d) {
-		if (!root.scCueCountdown || scShadowVisible(d)) return null
+		if (!root.scCueCountdown || (typeof root.scMinimalVisuals === "boolean" && root.scMinimalVisuals) || scShadowVisible(d)) return null
 		const p = scCueProps(d)
 		if (!p || !p.loaded.state) return null
 		// Optional translators absent when the deck was first looked up: asked again per table, so at every track load (this binding
@@ -2601,6 +3986,8 @@ SERVICES_MAIN = """
 	// Timer runs only while stream-sync reports deckClock=true; edge signals on
 	// PlayState/SongLoading wake immediately so background imports never hit a 3 s blind spot.
 	property bool scDeckClock: false
+	property string scMaestroMod: "" // the enabled MaestroDMX Mod's id: the Control Center shows its tab (#361)
+	property var scModTiles: [] // the enabled Mods' Control Center tiles, in order (#534)
 	property bool scDeckClockWatched: false
 	property var scShadowLoadingWatched: ({})
 	property bool scDeckClockWasActive: false
@@ -2653,12 +4040,13 @@ SERVICES_MAIN = """
 	}
 	property var scDeckClockNetCache: ({})
 	function scDeckClockTrackNet(d, loaded, trackLen) {
-		if (!loaded) { delete scDeckClockNetCache[d]; return "" }
 		let c = scDeckClockNetCache[d]
+		// Kept, not deleted, while the deck is empty: it knows that the path is watched, and a second watch per load never goes away.
+		if (!loaded) { if (c) c.dirty = true; return "" }
 		if (c && c.len === trackLen && !c.dirty) return c.net
 		const tr = root.scTr("/Engine/Deck" + d + "/Track/TrackNetworkPath")
 		if (!c) {
-			c = { len: trackLen, net: "", dirty: false, watched: false }
+			c = { len: trackLen, net: "", uri: "", dirty: false, watched: false }
 			scDeckClockNetCache[d] = c
 		}
 		if (tr && tr.stateChanged && !c.watched) {
@@ -2668,6 +4056,8 @@ SERVICES_MAIN = """
 		c.len = trackLen
 		c.dirty = false
 		c.net = tr ? String(tr.string || "") : ""
+		const uri = root.scTr("/Engine/Deck" + d + "/Track/TrackUri") // a streamed song has no path
+		c.uri = uri ? String(uri.string || "") : ""
 		return c.net
 	}
 	function scDeckClockDeckProps(d, now) {
@@ -2688,12 +4078,13 @@ SERVICES_MAIN = """
 			original: root.scTr(prefix + "/OriginalBPM") || scShadowEmptyObject,
 			current: root.scTr(prefix + "/CurrentBPM") || scShadowEmptyObject,
 			beat: root.scTr(prefix + "/BeatNumber") || scShadowEmptyObject,
+			request: root.scTr(prefix + "/RequestMaster") || scShadowEmptyObject,
 			position: root.scTr(prefix + "/Track/TrackPosition") || scShadowEmptyObject,
 			rate: root.scTr(prefix + "/Track/SampleRate") || scShadowEmptyObject,
 			touch: root.scTr(prefix + "/ExternalScratchWheelTouch") || scShadowEmptyObject,
 			platter: root.scTr(prefix + "/PlatterUserAction") || scShadowEmptyObject
 		}
-		for (const t of [g.play, g.cueLED, g.touch, g.platter, g.loading])
+		for (const t of [g.play, g.cueLED, g.touch, g.platter, g.loading, g.master])
 			if (t && t.stateChanged) t.stateChanged.connect(root.scDeckClockWake)
 		scDeckClockProps[d] = g
 		return g
@@ -2733,7 +4124,7 @@ SERVICES_MAIN = """
 		const now = Date.now()
 		let x = scDeckClockRequest
 		if (!x) {
-			x = new XMLHttpRequest()
+			x = new XMLHttpRequest() // kept: one object for good
 			x.onreadystatechange = function() {
 				if (x.readyState === 4) {
 					if (x.status === 200 && typeof root.scApplyLiveStemsReply === "function") root.scApplyLiveStemsReply(x.responseText)
@@ -2781,10 +4172,13 @@ SERVICES_MAIN = """
 			const trackFrame = loaded ? Math.round(g.position.unnormalized || 0) : 0
 			o.deck = d; o.playing = playing; o.cue = cue; o.scratch = scratch; o.loading = loading; o.master = master; o.lead = master
 			o.bpm = bpm; o.currentBpm = currentBpm; o.beat = beat; o.positionMs = posMs; o.at = now
+			o.masterPress = typeof scMasterPresses === "function" ? scMasterPresses(d, g.request) : 0 // a CDJ on the link is asked for MASTER only when it was pressed here
 			o.net = typeof scDeckClockTrackNet === "function" ? scDeckClockTrackNet(d, loaded, trackLen) : ""
+			const path = !loaded || typeof scDeckClockNetCache === "undefined" ? null : scDeckClockNetCache[d]
+			o.streamUri = path ? path.uri || "" : ""
 			o.sampleRate = sr; o.totalFrames = trackLen; o.frame = trackFrame
 			count++
-			sig += d + ":" + (playing ? 1 : 0) + ":" + (scratch ? 1 : 0) + ":" + (loading ? 1 : 0) + ":" + (master ? 1 : 0) + ":" + Math.round(currentBpm * 100) + ":" + Math.round(beat * 1000) + ":" + o.net + ":" + trackFrame + ";"
+			sig += d + ":" + (playing ? 1 : 0) + ":" + (scratch ? 1 : 0) + ":" + (loading ? 1 : 0) + ":" + (master ? 1 : 0) + ":" + o.masterPress + ":" + Math.round(currentBpm * 100) + ":" + Math.round(beat * 1000) + ":" + o.net + ":" + trackFrame + ";"
 		}
 		out.length = count
 		const rate = (anyPlaying || anyLoading) ? 100 : 500
@@ -2883,6 +4277,357 @@ SERVICES_MAIN = """
 	Connections { target: root.scConsoleLine ? root.scTr("/Engine/Mixer/Channel2/Line") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineSync() } }
 	Connections { target: root.scConsoleLine ? root.scTr("/Engine/Mixer/Channel3/Line") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineSync() } }
 	Connections { target: root.scConsoleLine ? root.scTr("/Engine/Mixer/Channel4/Line") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineSync() } }
+	// Keep a deck's track across its channel's LINE switch. Stock Engine unloads the deck the moment the channel goes to
+	// LINE: on PRIME 4 / PRIME 4+ (JC11, JC11S) the hardware source switch writes /Engine/Mixer/Channel<N>/RequestLineIn = 1
+	// (its controller assignment); on SC LIVE 4 and PRIME 4 G2 (JP21, JP24) the Mixer menu's "Line In" sets
+	// /Engine/Mixer/Channel<N>/Line without that request. Each board's own signal, and only that one, puts a channel on
+	// LINE here. The deck's track (Engine's TrackNetworkPath) and position are kept, and stream-sync names the one file
+	// behind that name at the switch, while its drive is surely there: that answer is the proof of which file it was, and
+	// nothing later replaces it. When the channel is back and the deck is still empty, the same file (same path, size and
+	// time) is loaded through Engine's own load action, paused, at the same position; the library, if it was on screen,
+	// is shown again. One load at a time: while a load of ours can still land, no other is asked for. An open stock dialog
+	// delays the load for at most 10 s. Nothing is loaded when the deck got another track meanwhile, the file or its
+	// drive is gone or changed, the name was not one file at the switch, it is a streamed track or another unit's (Link)
+	// track, or the channel stayed on LINE for more than 30 minutes; each of those logs one line. A plain eject and
+	// Bluetooth (#339) never start this, and neither property is written here. No control. GUI thread only, nothing waits.
+	readonly property int scLineKeepMaxMs: 1800000
+	readonly property bool scLineKeepSwitchBoard: ["JC11", "JC11S"].indexOf(scBoard) >= 0 // hardware reason: RequestLineIn hardware switch exists only on PRIME 4 / 4+
+	readonly property bool scLineKeepMenuBoard: ["JP21", "JP24"].indexOf(scBoard) >= 0    // hardware reason: Mixer menu Line In exists on SC LIVE 4 and PRIME 4 G2 (not RMZ2)
+	property var scLineKeepDeck: ({})   // deck -> what is kept: net, norm, at, phase (kept|asking|wait|loading|seek), proof, load, ...
+	property var scLineKeepUnload: ({}) // deck -> its last unload (Engine's unload can reach the pack before the switch's change)
+	property var scLineKeepOn: ({})     // channel -> on LINE as last seen, with the time it changed in scLineKeepOnAt
+	property var scLineKeepOnAt: ({})
+	function scLineKeepLog(text) { console.warn("EngineX line keep: " + text) }
+	function scLineKeepGet(d, p) { return root.scTr("/Engine/Deck" + d + p) }
+	function scLineKeepLoaded(d) { const t = scLineKeepGet(d, "/Track/SongLoaded"); return !!(t && t.state) }
+	function scLineKeepLoading(d) { const t = scLineKeepGet(d, "/Track/SongLoading"); return !!(t && t.state) }
+	function scLineKeepName(net) {
+		const tail = String(net).split("/").pop() || String(net)
+		try { return decodeURIComponent(tail) } catch (err) { return tail }
+	}
+	// A local path as the file:// URL Engine's load action reads: '#' and '?' would end the path (as the other loads do).
+	function scLineKeepUrl(path) { return "file://" + encodeURI(path).replace(/#/g, "%23").replace(/[?]/g, "%3F") }
+	// On LINE by this board's own signal only.
+	function scLineKeepOnLine(ch) {
+		const r = root.scTr("/Engine/Mixer/Channel" + ch + "/RequestLineIn"), l = root.scTr("/Engine/Mixer/Channel" + ch + "/Line")
+		return (root.scLineKeepSwitchBoard && !!r && Number(r.value) >= 0.5) || (root.scLineKeepMenuBoard && !!l && !!l.state)
+	}
+	// What deck d holds, or held: Engine leaves an unloaded track's name and position in place.
+	function scLineKeepHeld(d, now) {
+		const n = scLineKeepGet(d, "/Track/TrackNetworkPath"), p = scLineKeepGet(d, "/Track/TrackPosition"), l = scLineKeepGet(d, "/Track/TrackLength")
+		const len = l ? Number(l.unnormalized) : 0, pos = p ? Number(p.unnormalized) : 0
+		return {at: now, net: String((n && n.string) || ""), norm: len > 0 && pos > 0 ? Math.min(1, pos / len) : 0}
+	}
+	// A request that is no longer wanted. Qt's abort() reports it done at once: the handler checks its slot first.
+	function scLineKeepAbort(e, slot) {
+		const x = e[slot]
+		e[slot] = null
+		if (x && x.readyState > 0 && x.readyState < 4) x.abort()
+	}
+	function scLineKeepDrop(d, why) {
+		const e = scLineKeepDeck[d]
+		if (!e) return
+		delete scLineKeepDeck[d]
+		scLineKeepAbort(e, "xProof")
+		scLineKeepAbort(e, "xCheck")
+		if (why) scLineKeepLog("deck " + d + " " + why)
+	}
+	// stream-sync names the one file behind Engine's name on this unit, or answers 404 (gone, on two drives, not audio);
+	// then(answer or null, HTTP status: 0 when stream-sync did not answer). slot: xProof (at the switch) or xCheck.
+	function scLineKeepAsk(d, e, slot, then) {
+		scLineKeepAbort(e, slot)
+		const x = new XMLHttpRequest()
+		x.onreadystatechange = function() {
+			if (x.readyState !== 4 || root.scLineKeepDeck[d] !== e || e[slot] !== x) return
+			e[slot] = null
+			let a = null
+			if (x.status === 200) { try { a = JSON.parse(x.responseText) } catch (err) { a = null } }
+			then(a && a.path && a.key ? a : null, x.status)
+		}
+		e[slot] = x
+		x.open("GET", "http://127.0.0.1:8080/v1/enginex/line-keep?net=" + encodeURIComponent(e.net))
+		x.send()
+	}
+	// The channel went to LINE while deck d held a track: keep it (one entry per deck; fast toggles keep the first).
+	function scLineKeepTake(d, held, now) {
+		const name = scLineKeepName(held.net)
+		if (held.net.indexOf("net://") !== 0) { scLineKeepLog("deck " + d + " " + name + " is not a file on this unit, not kept"); return }
+		const host = held.net.slice(6).split("/")[0].replace("{", "").replace("}", "").toLowerCase()
+		const own = String(typeof scShadowReadLink === "function" ? scShadowReadLink(now) : "").replace("{", "").replace("}", "").toLowerCase()
+		if (!own || host !== own) { scLineKeepLog("deck " + d + " " + name + " is another unit's track, not kept"); return }
+		const e = {net: held.net, norm: held.norm, at: now, phase: "kept", until: 0, proof: "pending", path: "", key: "", xProof: null, xCheck: null, load: null}
+		scLineKeepDeck[d] = e
+		// The proof of which file it is, taken while its drive is surely there. Never aborted but with the entry, never
+		// replaced: a return that comes first waits for it.
+		scLineKeepAsk(d, e, "xProof", function(a, status) {
+			e.proof = a ? "file" : status ? "none" : "silent"
+			if (a) { e.path = a.path; e.key = a.key }
+			if (e.phase === "asking") root.scLineKeepCheck(d, e, Date.now())
+		})
+	}
+	function scLineKeepRequest(ch, now) {
+		const on = scLineKeepOnLine(ch)
+		if (on === !!scLineKeepOn[ch]) return
+		scLineKeepOn[ch] = on
+		scLineKeepOnAt[ch] = now
+		const d = ch, e = scLineKeepDeck[d]
+		if (on) {
+			if (e) {
+				// Back to LINE before the track was back: Engine unloads again; what was kept stays kept, its proof too.
+				e.phase = "kept"
+				scLineKeepAbort(e, "xCheck")
+				return
+			}
+			const u = scLineKeepUnload[d]
+			const held = scLineKeepLoaded(d) ? scLineKeepHeld(d, now) : (u && now - u.at <= 500 ? u : null)
+			if (held && held.net) scLineKeepTake(d, held, now)
+			return
+		}
+		if (!e || e.phase !== "kept") return
+		if (now - e.at > scLineKeepMaxMs) { scLineKeepDrop(d, "not restored: on LINE for more than 30 minutes"); return }
+		if (scLineKeepLoaded(d) && !e.load) { scLineKeepDrop(d, ""); return }
+		e.phase = "asking"
+		e.until = now + 5000
+		if (e.proof !== "pending") scLineKeepCheck(d, e, now)
+		scLineKeepTimer.start()
+	}
+	// The channel is back and the proof from the switch is in: only a file proven then is looked for again.
+	function scLineKeepCheck(d, e, now) {
+		if (scLineKeepDeck[d] !== e || e.phase !== "asking") return
+		const name = scLineKeepName(e.net)
+		if (e.proof === "silent") { scLineKeepDrop(d, "not restored: stream-sync did not answer at the switch"); return }
+		if (e.proof !== "file") { scLineKeepDrop(d, "not restored: " + name + " was not one file on this unit at the switch (not found, or on two drives)"); return }
+		scLineKeepAsk(d, e, "xCheck", function(a, status) { root.scLineKeepAnswer(d, e, a, status, Date.now()) })
+	}
+	function scLineKeepAnswer(d, e, a, status, now) {
+		if (scLineKeepDeck[d] !== e || e.phase !== "asking") return
+		const name = scLineKeepName(e.net)
+		if (!a && !status) { scLineKeepDrop(d, "not restored: stream-sync did not answer"); return }
+		if (!a) { scLineKeepDrop(d, "not restored: " + name + " is not on this unit any more (drive removed?)"); return }
+		if (a.path !== e.path || a.key !== e.key) { scLineKeepDrop(d, "not restored: " + name + " changed or its drive was removed"); return }
+		scLineKeepLoad(d, e, now)
+	}
+	// A load of ours is out from its request until it lands, Engine shows it ended without the track (it was loading,
+	// then for a whole second neither loading nor loaded: a LINE switch's unload cancels it), or 15 s pass. While it is
+	// out, no other load is asked for, so a slow load is never doubled.
+	function scLineKeepLoadOut(d, e, now) {
+		const o = e.load
+		if (!o) return false
+		if (now - o.asked > 15000) { e.load = null; return false }
+		const loading = scLineKeepLoading(d)
+		if (loading || scLineKeepLoaded(d)) { if (loading) o.seen = true; o.idle = 0; return true }
+		if (!o.seen) return true
+		if (!o.idle) o.idle = now
+		if (now - o.idle < 1000) return true
+		e.load = null
+		return false
+	}
+	// SongLoading on: the first rise while our load is out is ours. A second rise while it is out, or any rise once ours
+	// has landed, is a load that is not ours (the DJ's, the same track too): the deck is the DJ's from then on.
+	function scLineKeepLoadingChanged(d) {
+		const e = scLineKeepDeck[d]
+		if (!e || !scLineKeepLoading(d)) return
+		const o = e.load
+		if (o) {
+			o.rises = (o.rises || 0) + 1
+			if (o.rises > 1) { scLineKeepDjLoad(d); return }
+			o.seen = true; o.idle = 0
+		}
+		else if (e.phase === "seek") scLineKeepRelease(d, e, Date.now())
+	}
+	// A load the keeper did not start came while its own was out. Engine cannot tell the keeper whose track lands, so the
+	// keeper lets go: no seek, no restore line (its own load may still land, at the track's start).
+	function scLineKeepDjLoad(d) {
+		scLineKeepDrop(d, "not restored: a track was loaded on the deck while the restore was on its way")
+	}
+	function scLineKeepLoad(d, e, now) {
+		if (scLineKeepLoaded(d) && !e.load) { scLineKeepDrop(d, ""); return }
+		if (root.dialogOpen) {
+			// A dialog on screen (Wi-Fi, track info, a login...): wait for it, but not for long; a restore much later
+			// would come at a moment that has nothing to do with the switch.
+			if (e.phase !== "wait") e.waitUntil = now + 10000
+			if (!e.waitLogged) scLineKeepLog("deck " + d + " waits for the open dialog")
+			e.waitLogged = true
+			e.phase = "wait"
+			return
+		}
+		// Engine handles this URL like a file dropped on a deck and leaves the library: it is shown again once the
+		// track is back (the PRIME 4 / 4+ screen shows the library most of the time; the DJ only flipped a switch).
+		const b = root.scTr("/GUI/ShowBrowseView")
+		if (e.phase !== "loading") { e.browse = !!(b && b.state); e.until = now + 15000 }
+		e.phase = "loading"
+		if (scLineKeepLoadOut(d, e, now)) { e.until = Math.max(e.until, e.load.asked + 15000); return } // ours is on its way
+		// Something is loading that the keeper did not ask for (the DJ was quicker): the deck is the DJ's.
+		if (scLineKeepLoading(d)) { scLineKeepDjLoad(d); return }
+		const t = root.scTr("/Client/Librarian/AddToDatabaseAndLoadToDeck" + d)
+		if (!t) { scLineKeepDrop(d, "not restored: no load action"); return }
+		e.load = {asked: now, seen: false}
+		t.url = scLineKeepUrl(e.path)
+	}
+	// Engine puts a loaded track at its start or cue, and again at its cue when the track's analysis finishes later
+	// (PRIME 4 G2 sandbox): move it to the kept position until it stays there with the analysis done. Paused once, at
+	// the landing: after that a playing deck is the DJ's.
+	function scLineKeepSeek(d, e, now) {
+		const ps = scLineKeepGet(d, "/PlayState"), play = scLineKeepGet(d, "/Play"), sp = scLineKeepGet(d, "/Track/SetSongPosition")
+		if (!e.seeks && ps && ps.state && play) play.state = false
+		if (sp) sp.value = e.norm
+		e.seeks = (e.seeks || 0) + 1
+	}
+	// The DJ took the deck (play, CUE, a touch on the jog): the keeper stops moving it. Sampled by the timer as a backup;
+	// the same three signals end the hold the moment they change (scLineKeepDj).
+	function scLineKeepDjActs(d) {
+		const ps = scLineKeepGet(d, "/PlayState"), cue = scLineKeepGet(d, "/Track/CueAction"), touch = scLineKeepGet(d, "/ExternalScratchWheelTouch")
+		return !!(ps && ps.state) || !!(cue && Number(cue.value) > 0) || !!(touch && touch.state)
+	}
+	function scLineKeepDone(d, e) {
+		const l = scLineKeepGet(d, "/Track/TrackLength"), sr = scLineKeepGet(d, "/Track/SampleRate")
+		const at = Math.round(e.norm * (l ? Number(l.unnormalized) : 0) / Math.max(1, sr ? Number(sr.value) : 44100))
+		return "restored " + scLineKeepName(e.net) + " at " + Math.floor(at / 60) + ":" + ("0" + at % 60).slice(-2) + ", paused"
+	}
+	// Our track is back and from now on the DJ's: never moved again.
+	function scLineKeepRelease(d, e, now) {
+		if (scLineKeepDeck[d] !== e) return
+		delete scLineKeepDeck[d]
+		scLineKeepLog("deck " + d + " " + scLineKeepDone(d, e))
+	}
+	// A DJ action on the deck while the keeper holds it: play, CUE, a touch on the jog, even a tap between two timer ticks.
+	function scLineKeepDj(d, now) {
+		const e = scLineKeepDeck[d]
+		if (!e || e.phase !== "seek" || now - e.landed <= 300 || !scLineKeepDjActs(d)) return
+		scLineKeepRelease(d, e, now)
+	}
+	// The track's analysis: seen not done after ours landed, then done. After that end Engine puts the deck at its cue
+	// once more (the keeper undoes that, see scLineKeepTick). A track already analysed gets no such move.
+	function scLineKeepAnalysed(d, now) {
+		const e = scLineKeepDeck[d], an = scLineKeepGet(d, "/Track/SongAnalyzed")
+		if (!e || e.phase !== "seek" || !an) return
+		if (!an.state) { e.unanalysed = true; e.analysedAt = 0 }
+		else if (e.unanalysed && !e.analysedAt) { e.analysedAt = now; e.until = Math.max(e.until, now + 1200) }
+	}
+	function scLineKeepSong(d, now) {
+		const e = scLineKeepDeck[d]
+		if (!scLineKeepLoaded(d)) {
+			const held = scLineKeepHeld(d, now)
+			scLineKeepUnload[d] = held
+			// Unloaded after ours landed: the DJ ejected or reloads it.
+			if (e && e.phase === "seek") { scLineKeepRelease(d, e, now); return }
+			// The deck was empty when ours was asked for: an unload while it is out comes from a load we did not start.
+			if (e && e.load) { scLineKeepDjLoad(d); return }
+			// Engine's unload after the switch's change already arrived: the channel went to LINE just now.
+			if (!e && scLineKeepOn[d] && now - (scLineKeepOnAt[d] || 0) <= 500 && held.net) scLineKeepTake(d, held, now)
+			return
+		}
+		if (!e) return
+		// Our load landed (also during a later stay on LINE): the same track goes to the kept position.
+		// Ownership: only the one landing of our one outstanding load is ours (e.load is cleared there); any later load,
+		// the same track included, is not.
+		if (e.load && scLineKeepHeld(d, now).net === e.net) {
+			scLineKeepAbort(e, "xCheck")
+			e.load = null
+			e.phase = "seek"
+			e.landed = now
+			e.until = now + 1200
+			e.seeks = 0
+			e.settled = false
+			e.cueAt = 0
+			e.analysedAt = 0
+			e.unanalysed = false
+			scLineKeepAnalysed(d, now)
+			scLineKeepSeek(d, e, now)
+			scLineKeepTimer.start()
+			return
+		}
+		const net = scLineKeepHeld(d, now).net
+		if (e.phase === "seek" && net === e.net) { scLineKeepRelease(d, e, now); return } // the DJ reloaded the same track
+		scLineKeepDrop(d, "keeps " + scLineKeepName(net) + ", loaded after the LINE switch")
+	}
+	function scLineKeepTick(now) {
+		let busy = false
+		for (let d = 1; d <= 4; d++) {
+			const e = scLineKeepDeck[d]
+			if (!e) continue
+			if (e.phase === "kept") { scLineKeepLoadOut(d, e, now); if (e.load) busy = true; continue }
+			const name = scLineKeepName(e.net)
+			if (e.phase === "asking" && now > e.until) { scLineKeepDrop(d, "not restored: stream-sync did not answer"); continue }
+			if (e.phase === "wait") {
+				if (now > e.waitUntil) { scLineKeepDrop(d, "not restored: a dialog stayed open"); continue }
+				if (!root.dialogOpen) scLineKeepLoad(d, e, now)
+			} else if (e.phase === "loading") {
+				if (scLineKeepLoaded(d) && e.load && scLineKeepHeld(d, now).net === e.net) scLineKeepSong(d, now)
+				else if (now > e.until) { scLineKeepDrop(d, "not restored: Engine did not load " + name); continue }
+				else if (!scLineKeepLoadOut(d, e, now) && !scLineKeepLoaded(d)) scLineKeepLoad(d, e, now) // Engine ended ours without the track
+			} else if (e.phase === "seek") {
+				if (!scLineKeepLoaded(d)) { scLineKeepDrop(d, ""); continue }
+				// The DJ loaded another track over ours: that one is never moved.
+				const now_net = scLineKeepHeld(d, now).net
+				if (now_net !== e.net) { scLineKeepDrop(d, "keeps " + scLineKeepName(now_net) + ", loaded after the LINE switch"); continue }
+				const b = root.scTr("/GUI/ShowBrowseView")
+				if (e.browse && b && !b.state && now - e.landed < 1500) { b.state = true; e.browse = false } // the library, as it was
+				const l = scLineKeepGet(d, "/Track/TrackLength"), sr = scLineKeepGet(d, "/Track/SampleRate"), an = scLineKeepGet(d, "/Track/SongAnalyzed")
+				const rate = Math.max(1, sr ? Number(sr.value) : 44100), secs = (l ? Number(l.unnormalized) : 0) / rate
+				const pos = scLineKeepHeld(d, now).norm * secs, off = Math.abs(pos - e.norm * secs)
+				// The analysis must be done: its end can move the deck to its cue again.
+				const analysed = !an || !!an.state
+				scLineKeepAnalysed(d, now)
+				if (now - e.landed > 300 && scLineKeepDjActs(d)) { scLineKeepRelease(d, e, now); continue }
+				if (off > 0.05) {
+					// Before the track first stands in place, Engine's load position is moved. After that only Engine's own
+					// known moves are undone: to the cue, within 2 s of the landing (its load cue, about 0.9 s after it on
+					// the PRIME 4 G2 Engine) or of the end of an analysis seen running (about 0.9 s after it). Any other
+					// move, a hot cue to 0:00 outside those windows too, is the DJ's.
+					const cue = scLineKeepGet(d, "/Track/CuePosition"), cueS = cue && Number(cue.unnormalized) > 0 ? Number(cue.unnormalized) / rate : 0
+					const inWindow = (t) => t - e.landed <= 2000 || (e.unanalysed && e.analysedAt && t - e.analysedAt <= 2000)
+					const atCue = Math.abs(pos - cueS) <= 0.05
+					if (e.settled && !(atCue && (inWindow(now) || (e.cueAt && inWindow(e.cueAt))))) { scLineKeepRelease(d, e, now); continue }
+					// Engine's move must still stand at the next tick before it is undone: a DJ jump made in the same moment
+					// shows by then, and the keeper's seek would otherwise land after it and wipe it out.
+					if (e.settled && !e.cueAt) e.cueAt = now
+					else if (e.seeks < 20) { e.cueAt = 0; scLineKeepSeek(d, e, now) }
+				}
+				else if (now >= e.until && analysed) { scLineKeepRelease(d, e, now); continue }
+				else { e.settled = true; e.cueAt = 0 }
+				if (now - e.landed > 20000) {
+					if (off <= 0.05) { scLineKeepRelease(d, e, now); continue }
+					scLineKeepDrop(d, "restored " + name + ", but Engine kept it " + off.toFixed(1) + " s from the kept position"); continue
+				}
+			}
+			if (scLineKeepDeck[d]) busy = true
+		}
+		if (!busy) scLineKeepTimer.stop()
+	}
+	Timer { id: scLineKeepTimer; interval: 250; repeat: true; running: false; onTriggered: root.scLineKeepTick(Date.now()) }
+	Connections { target: root.scLineKeepSwitchBoard ? root.scTr("/Engine/Mixer/Channel1/RequestLineIn") : null; ignoreUnknownSignals: true; function onValueChanged() { root.scLineKeepRequest(1, Date.now()) } }
+	Connections { target: root.scLineKeepMenuBoard ? root.scTr("/Engine/Mixer/Channel1/Line") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineKeepRequest(1, Date.now()) } }
+	Connections { target: root.scLineKeepSwitchBoard ? root.scTr("/Engine/Mixer/Channel2/RequestLineIn") : null; ignoreUnknownSignals: true; function onValueChanged() { root.scLineKeepRequest(2, Date.now()) } }
+	Connections { target: root.scLineKeepMenuBoard ? root.scTr("/Engine/Mixer/Channel2/Line") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineKeepRequest(2, Date.now()) } }
+	Connections { target: root.scLineKeepSwitchBoard ? root.scTr("/Engine/Mixer/Channel3/RequestLineIn") : null; ignoreUnknownSignals: true; function onValueChanged() { root.scLineKeepRequest(3, Date.now()) } }
+	Connections { target: root.scLineKeepMenuBoard ? root.scTr("/Engine/Mixer/Channel3/Line") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineKeepRequest(3, Date.now()) } }
+	Connections { target: root.scLineKeepSwitchBoard ? root.scTr("/Engine/Mixer/Channel4/RequestLineIn") : null; ignoreUnknownSignals: true; function onValueChanged() { root.scLineKeepRequest(4, Date.now()) } }
+	Connections { target: root.scLineKeepMenuBoard ? root.scTr("/Engine/Mixer/Channel4/Line") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineKeepRequest(4, Date.now()) } }
+	Connections { target: root.scLineKeepSwitchBoard || root.scLineKeepMenuBoard ? root.scTr("/Engine/Deck1/Track/SongLoaded") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineKeepSong(1, Date.now()) } }
+	Connections { target: root.scLineKeepSwitchBoard || root.scLineKeepMenuBoard ? root.scTr("/Engine/Deck1/Track/SongLoading") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineKeepLoadingChanged(1) } }
+	Connections { target: root.scLineKeepSwitchBoard || root.scLineKeepMenuBoard ? root.scTr("/Engine/Deck1/PlayState") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineKeepDj(1, Date.now()) } }
+	Connections { target: root.scLineKeepSwitchBoard || root.scLineKeepMenuBoard ? root.scTr("/Engine/Deck1/Track/CueAction") : null; ignoreUnknownSignals: true; function onValueChanged() { root.scLineKeepDj(1, Date.now()) } }
+	Connections { target: root.scLineKeepSwitchBoard || root.scLineKeepMenuBoard ? root.scTr("/Engine/Deck1/ExternalScratchWheelTouch") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineKeepDj(1, Date.now()) } }
+	Connections { target: root.scLineKeepSwitchBoard || root.scLineKeepMenuBoard ? root.scTr("/Engine/Deck1/Track/SongAnalyzed") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineKeepAnalysed(1, Date.now()) } }
+	Connections { target: root.scLineKeepSwitchBoard || root.scLineKeepMenuBoard ? root.scTr("/Engine/Deck2/Track/SongLoaded") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineKeepSong(2, Date.now()) } }
+	Connections { target: root.scLineKeepSwitchBoard || root.scLineKeepMenuBoard ? root.scTr("/Engine/Deck2/Track/SongLoading") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineKeepLoadingChanged(2) } }
+	Connections { target: root.scLineKeepSwitchBoard || root.scLineKeepMenuBoard ? root.scTr("/Engine/Deck2/PlayState") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineKeepDj(2, Date.now()) } }
+	Connections { target: root.scLineKeepSwitchBoard || root.scLineKeepMenuBoard ? root.scTr("/Engine/Deck2/Track/CueAction") : null; ignoreUnknownSignals: true; function onValueChanged() { root.scLineKeepDj(2, Date.now()) } }
+	Connections { target: root.scLineKeepSwitchBoard || root.scLineKeepMenuBoard ? root.scTr("/Engine/Deck2/ExternalScratchWheelTouch") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineKeepDj(2, Date.now()) } }
+	Connections { target: root.scLineKeepSwitchBoard || root.scLineKeepMenuBoard ? root.scTr("/Engine/Deck2/Track/SongAnalyzed") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineKeepAnalysed(2, Date.now()) } }
+	Connections { target: root.scLineKeepSwitchBoard || root.scLineKeepMenuBoard ? root.scTr("/Engine/Deck3/Track/SongLoaded") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineKeepSong(3, Date.now()) } }
+	Connections { target: root.scLineKeepSwitchBoard || root.scLineKeepMenuBoard ? root.scTr("/Engine/Deck3/Track/SongLoading") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineKeepLoadingChanged(3) } }
+	Connections { target: root.scLineKeepSwitchBoard || root.scLineKeepMenuBoard ? root.scTr("/Engine/Deck3/PlayState") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineKeepDj(3, Date.now()) } }
+	Connections { target: root.scLineKeepSwitchBoard || root.scLineKeepMenuBoard ? root.scTr("/Engine/Deck3/Track/CueAction") : null; ignoreUnknownSignals: true; function onValueChanged() { root.scLineKeepDj(3, Date.now()) } }
+	Connections { target: root.scLineKeepSwitchBoard || root.scLineKeepMenuBoard ? root.scTr("/Engine/Deck3/ExternalScratchWheelTouch") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineKeepDj(3, Date.now()) } }
+	Connections { target: root.scLineKeepSwitchBoard || root.scLineKeepMenuBoard ? root.scTr("/Engine/Deck3/Track/SongAnalyzed") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineKeepAnalysed(3, Date.now()) } }
+	Connections { target: root.scLineKeepSwitchBoard || root.scLineKeepMenuBoard ? root.scTr("/Engine/Deck4/Track/SongLoaded") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineKeepSong(4, Date.now()) } }
+	Connections { target: root.scLineKeepSwitchBoard || root.scLineKeepMenuBoard ? root.scTr("/Engine/Deck4/Track/SongLoading") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineKeepLoadingChanged(4) } }
+	Connections { target: root.scLineKeepSwitchBoard || root.scLineKeepMenuBoard ? root.scTr("/Engine/Deck4/PlayState") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineKeepDj(4, Date.now()) } }
+	Connections { target: root.scLineKeepSwitchBoard || root.scLineKeepMenuBoard ? root.scTr("/Engine/Deck4/Track/CueAction") : null; ignoreUnknownSignals: true; function onValueChanged() { root.scLineKeepDj(4, Date.now()) } }
+	Connections { target: root.scLineKeepSwitchBoard || root.scLineKeepMenuBoard ? root.scTr("/Engine/Deck4/ExternalScratchWheelTouch") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineKeepDj(4, Date.now()) } }
+	Connections { target: root.scLineKeepSwitchBoard || root.scLineKeepMenuBoard ? root.scTr("/Engine/Deck4/Track/SongAnalyzed") : null; ignoreUnknownSignals: true; function onStateChanged() { root.scLineKeepAnalysed(4, Date.now()) } }
 	// Console linking, stage 2: a linked player can show this console's decks. The console samples and posts them
 	// only while stream-sync says a player asks (a held request, below), with Line In on. Without an asker nothing
 	// of this runs: no sampler, no post, one held request to this unit's own stream-sync, answered at most every 25 s.
@@ -3073,12 +4818,22 @@ SERVICES_MAIN = """
 		return scShadowLinkId
 	}
 	// The stock phase meter controller of deck d, what this deck's header draws (null before Engine builds it).
+	// scShadowTick asks up to 25 times a second for each deck, and a question costs far more than reading the answer (Qt looks every
+	// name up again): the controller is kept for a second, and asked for again at once when Engine has deleted it.
+	property var scPhaseMeterKept: ({})
 	function scPhaseMeterOf(d) {
-		return typeof PlanckGUI !== "undefined" && PlanckGUI && PlanckGUI.views && PlanckGUI.views.getPhaseMeter ? PlanckGUI.views.getPhaseMeter(d - 1) : null
+		const kept = scPhaseMeterKept[d], now = Date.now()
+		if (kept && now - kept.at < 1000 && now >= kept.at && typeof kept.item.enabled === "boolean") return kept.item
+		const gui = typeof PlanckGUI !== "undefined" ? PlanckGUI : null, views = gui ? gui.views : null
+		const item = views && views.getPhaseMeter ? views.getPhaseMeter(d - 1) : null
+		scPhaseMeterKept[d] = item ? {at: now, item: item} : null
+		return item
 	}
-	// The stock waveform position item of deck d, what this deck's waveform draws (null before Engine builds it).
+	// The stock waveform position item of deck d, what this deck's waveform draws (null before Engine builds it). Not kept: a layout
+	// switch makes the items again, and the other player's lane stands on this position.
 	function scWaveformPositionOf(d) {
-		return typeof PlanckGUI !== "undefined" && PlanckGUI && PlanckGUI.waveformPositionItem ? PlanckGUI.waveformPositionItem(d) : null
+		const gui = typeof PlanckGUI !== "undefined" ? PlanckGUI : null
+		return gui && gui.waveformPositionItem ? gui.waveformPositionItem(d) : null
 	}
 	property var scShadowTextAt: ({})
 	function scShadowProperties(d) {
@@ -3110,6 +4865,12 @@ SERVICES_MAIN = """
 		// Rare signals: a play or CUE press, or a hand on the platter, restores 25 Hz sampling at once
 		// (at the 5 Hz of a resting deck a scratch began up to 200 ms late on the other player: measured).
 		for (const t of [p.play, p.cueLED, p.touch, p.platterTouch]) if (t.stateChanged) t.stateChanged.connect(root.scShadowWake)
+		// So does another track, and the end of its analysis: the other player hears of it now, not at a resting deck's
+		// next look (200 ms) after the name was read again (500 ms).
+		// On a shadow deck it says that Engine began the load that was asked for, however short it is (scShadowHolds).
+		const track = () => { if (scShadowPrev[d]) scShadowPrev[d].netAt = 0; if (scShadowAt[d] && p.loading.state) scShadowAt[d].began = true; root.scShadowWake() }
+		for (const t of [p.loaded, p.loading, p.analyzed]) if (t.stateChanged) t.stateChanged.connect(track)
+		for (const t of [p.uri, p.net]) if (t.stringChanged) t.stringChanged.connect(track)
 		scShadowDeckProperties[d] = p
 		return p
 	}
@@ -3138,7 +4899,7 @@ SERVICES_MAIN = """
 			scShadowOwn.length = scShadowMine.length
 		}
 		const mine = scShadowMine
-		let edge = scShadowPostPending, busy = false, moving = false, anyScratch = false
+		let edge = scShadowPostPending, busy = false, moving = false, anyScratch = false, landing = false
 		for (let n = 0; n < mine.length; n++) {
 			const d = mine[n], g = scShadowProperties(d), p = scShadowPrev[d]
 			const s = scShadowSampleSpare[d] || {}
@@ -3165,6 +4926,7 @@ SERVICES_MAIN = """
 			s.bpm = ob; s.currentBpm = cb; s.at = now; s.jumps = p ? p.jumps : 0
 			s.loaded = !!g.loaded.state
 			s.songLoading = !!g.loading.state
+			s.analysed = !!(g.analyzed && g.analyzed.state)
 			if (p && p.loaded === s.loaded && now - p.netAt < 500) { s.net = p.net; s.netAt = p.netAt }
 			else { s.net = s.loaded ? g.uri.string || g.net.string || "" : ""; s.netAt = now }
 			const touch = !!(g.touch.state || g.platterTouch.state)
@@ -3249,7 +5011,7 @@ SERVICES_MAIN = """
 				} else if (s.scratch && p.scratch && s.net === p.net && Math.abs(s.rawPos - p.rawPos) > 500) {
 					s.jumps++
 				}
-				if (s.jumps !== p.jumps || s.playing !== p.playing || s.songLoading !== p.songLoading || s.net !== p.net || Math.abs(s.pitch - p.pitch) > 0.02 || s.master !== p.master || s.sync !== p.sync || s.range !== p.range || s.keylock !== p.keylock) edge = true
+				if (s.jumps !== p.jumps || s.playing !== p.playing || s.songLoading !== p.songLoading || s.analysed !== p.analysed || s.net !== p.net || Math.abs(s.pitch - p.pitch) > 0.02 || s.master !== p.master || s.sync !== p.sync || s.range !== p.range || s.keylock !== p.keylock) edge = true
 				if (s.loop !== p.loop || s.loopStatus !== p.loopStatus || s.loopIn !== p.loopIn || s.loopOut !== p.loopOut || s.loopIndex !== p.loopIndex) edge = true
 				if (!s.ps && s.posMs !== p.posMs) busy = true // scrub, seek or CUE preview while paused
 			}
@@ -3319,6 +5081,10 @@ SERVICES_MAIN = """
 			}
 			s.wfLive = isFinite(drawMs)
 			s.lineMs = s.wfLive ? drawMs : (s.ps ? s.env + speed * now : s.posMs)
+			// A song put on its first beat or its cue while its position says the start (scShadowPost): told at once, not at the next heartbeat.
+			s.cueAt = !s.ps && s.net && s.posMs <= 0 ? g.cuePosition.value : undefined
+			s.landedAt = !p || p.net !== s.net || s.cueAt === undefined ? 0 : s.cueAt !== p.cueAt ? now : p.landedAt || 0
+			if (s.landedAt && now - s.landedAt < 1000) landing = busy = true // its line may come a little after the cue
 			// A jog nudge moves the line off the one the peer carries on: post it at once,
 			// not at the next heartbeat (25 Hz for 2 s, so the peer follows the nudge).
 			const sent = scShadowSent[n]
@@ -3356,7 +5122,7 @@ SERVICES_MAIN = """
 		// the peer's extrapolation, which runs on the exact pitch: 500 ms keeps 1.5 s of
 		// margin for a busy GUI thread. Each post and the peer's reply are JS strings
 		// that drive V4's GC trigger (250 ms here meant a GC every ~75-150 s of play).
-		if (edge || now - scShadowPostAt >= 500) scShadowPost(mine, now, edge)
+		if (edge || now - scShadowPostAt >= 500 || (landing && now - scShadowPostAt >= 100)) scShadowPost(mine, now, edge)
 		if (edge || busy || anyScratch) scShadowBusyAt = now
 		const rate = anyScratch ? 25 : now - scShadowBusyAt < 2000 ? 40 : moving ? 80 : 200
 		if (scShadowTickTimer.interval !== rate) scShadowTickTimer.interval = rate
@@ -3365,7 +5131,7 @@ SERVICES_MAIN = """
 	function scShadowPost(mine, now, edge) {
 		let post = scShadowPostRequest
 		if (!post) {
-			post = new XMLHttpRequest(); scShadowPostRequest = post
+			post = scShadowPostRequest = new XMLHttpRequest() // kept: one object for good
 			// 409 on a ping: stream-sync restarted or our decks went stale there.
 			post.onreadystatechange = function() {
 				if (post.readyState !== 4) return
@@ -3398,11 +5164,14 @@ SERVICES_MAIN = """
 			const d = mine[n], s = scShadowPrev[d], g = scShadowProperties(d)
 			let cc = scShadowCueCache[d]
 			if (!cc) cc = scShadowCueCache[d] = {net: "?", at: 0, textAt: 0, rev: 0, cues: [], pool: []}
-			if (cc.net !== s.net || now - cc.at >= 500) {
+			// Engine names a new track when its load begins, but its cue properties are the last track's until the load
+			// ends: no cues are sent meanwhile (null: the other unit takes the library's), and all are read again then.
+			const cueNet = s.songLoading ? "" : s.net
+			if (cc.net !== cueNet || now - cc.at >= 500) {
 				// Names and colours are strings: re-read them with a new or moved cue, else every 2 s.
-				const text = cc.net !== s.net || now - cc.textAt >= 2000
-				let count = 0, changed = cc.net !== s.net
-				for (let i = 0; s.net && i < 8; i++) {
+				const text = cc.net !== cueNet || now - cc.textAt >= 2000
+				let count = 0, changed = cc.net !== cueNet
+				for (let i = 0; cueNet && i < 8; i++) {
 					const q = g.cues[i]
 					if (!q.exists.state) continue
 					const c = cc.pool[i] || (cc.pool[i] = {})
@@ -3417,7 +5186,7 @@ SERVICES_MAIN = """
 					cc.cues[count++] = c
 				}
 				if (count !== cc.cues.length) changed = true
-				cc.cues.length = count; cc.net = s.net; cc.at = now
+				cc.cues.length = count; cc.net = cueNet; cc.at = now
 				if (text) cc.textAt = now
 				if (changed) cc.rev++
 			}
@@ -3427,12 +5196,21 @@ SERVICES_MAIN = """
 			if (o.net && s.net && o.net !== s.net) { cc.was = o.title; cc.wasBy = o.artist; cc.wasAt = now }
 			const shift = g.keyOffset.unnormalized || 0 // a key shift: the key's name with it
 			const fresh = o.net !== s.net || !(now - (scShadowTextAt[d] || 0) < 2000) || o.keyOffset !== shift
-			o.deck = d; o.net = s.net; o.cues = s.net ? cc.cues : null; o.cuePos = s.net ? g.cuePosition.value : undefined
+			o.deck = d; o.net = s.net; o.cues = cueNet ? cc.cues : null; o.cuePos = cueNet ? g.cuePosition.value : undefined
 			o.masterPress = scMasterPresses(d, g.requestMaster)
-			o.playing = s.playing; o.cue = s.cue; o.scratch = !!s.scratch; o.songLoading = !!s.songLoading; o.link = link; o.positionMs = s.lineMs; o.at = s.at; o.jumps = s.jumps
+			o.playing = s.playing; o.cue = s.cue; o.scratch = !!s.scratch; o.songLoading = !!s.songLoading; o.analysed = !!s.analysed; o.link = link; o.positionMs = s.lineMs; o.at = s.at; o.jumps = s.jumps
 			o.sampleRate = g.rate.value || 0; o.totalFrames = s.net ? (g.length.unnormalized || 0) : 0; o.frame = s.net ? Math.round(g.position.unnormalized || 0) : 0
 			o.pitch = s.pitch; o.master = s.master || d === lead; o.lead = s.master; o.bpm = s.bpm; o.currentBpm = s.currentBpm
 			o.sync = s.sync; o.beat = g.beat.unnormalized || 0
+			// The beat counter is as old as the position read beside it, up to a whole picture behind the line that is sent: a CDJ on the link
+			// got single beats 130 ms late from it. It goes with the line.
+			if (s.ps && !s.scratch && o.beat >= 0 && s.bpm > 0 && o.sampleRate > 0) o.beat = (((o.beat + (s.lineMs - o.frame / o.sampleRate * 1000) * s.bpm / 60000) % 4) + 4) % 4
+			// Engine puts a song on its first beat when its analysis is done, or on its cue when it is loaded, and draws it there; the
+			// property goes on saying the start of the file until the deck is moved. The line on the cue point is the truth then.
+			if (!s.ps && !s.scratch && s.net && s.posMs <= 0 && o.sampleRate > 0) {
+				const cue = g.cuePosition.value, line = cue > 0 ? scWaveformPositionOf(d) : null, at = line ? line.currentPosition : NaN
+				if (at > 0 && Math.abs(at - cue) <= 1100) o.positionMs = at / o.sampleRate * 1000 // an AAC file's cue is one coder frame beside
+			}
 			// The phase meter as this deck's header shows it: the peer's shadow header turns green with it (its copy is out of Sync).
 			const pm = scPhaseMeterOf(d)
 			o.phaseMeter = !!pm && !!pm.enabled; o.phaseActive = !!pm && !!pm.active; o.aligned = !!pm && !!pm.isAligned
@@ -3517,7 +5295,7 @@ SERVICES_MAIN = """
 	function scShadowPoll() {
 		let x = scShadowPollRequest
 		if (!x) {
-			x = new XMLHttpRequest()
+			x = new XMLHttpRequest() // kept: one object for good
 			scShadowPollRequest = x
 			x.onreadystatechange = function() {
 				if (x.readyState !== 4) return
@@ -3573,18 +5351,55 @@ SERVICES_MAIN = """
 		if (scLink && typeof x.setRequestHeader === "function") x.setRequestHeader("X-EngineX-Link", scLink)
 		x.send()
 	}
+	// Engine holds the copy, but a new copy stands at its start until it is put where the source is: seen without the cover, the lane jumped
+	// from the source's place to the start of the song and back. True once its line has come; after 2.5 s in any case. The answers may have
+	// nothing new meanwhile, so a timer looks for it.
+	property var scShadowArrivals: ({})
+	function scShadowStands(d, at, e) {
+		if (at.stands) return true
+		const now = Date.now(), line = root.scWaveformPositionOf(d)
+		if (!line || typeof e.positionMs !== "number") { at.stands = true; return true } // no line to look at, or no place to compare it with
+		const sr = (root.scTr("/Engine/Deck" + d + "/Track/SampleRate") || scShadowEmptyObject).value
+		if (!at.readyAt) at.readyAt = now
+		const fresh = at.sourceTarget !== undefined && now - at.sourceAt < 1000
+		const want = fresh ? at.sourceTarget + (at.sourcePlaying ? (now - at.sourceAt) * (at.rate || 1) : 0)
+			: e.positionMs + (e.playing && !e.scratch && e.at ? Math.max(0, now - e.at) * scShadowRate(e) : 0)
+		at.stands = now - at.readyAt > 2500 || (sr > 0 && Math.abs(line.currentPosition / sr * 1000 - want) < (e.playing ? 60 : 5))
+		if (at.stands) delete scShadowArrivals[d]
+		else { scShadowArrivals[d] = {at: at, e: e}; scShadowArrivalTimer.start() }
+		return at.stands
+	}
+	Timer {
+		id: scShadowArrivalTimer; interval: 40; repeat: true
+		onTriggered: root.scShadowArrivalLook()
+	}
+	function scShadowArrivalLook() {
+		let waits = false
+		for (const d of [1, 2, 3, 4]) {
+			const l = scShadowArrivals[d]
+			if (!l) continue
+			if (scShadowAt[d] !== l.at || !l.at.ready || !scShadowDisplay[d] || !scShadowDisplay[d].engine) { delete scShadowArrivals[d]; continue }
+			if (!scShadowStands(d, l.at, l.e)) { waits = true; continue }
+			const next = Object.assign({}, scShadowDisplay)
+			delete next[d]; delete scShadowDisplayRequests[d]; delete scShadowGridCache[d]; delete scShadowLiveCueCache[d]
+			scShadowDisplay = next
+		}
+		if (!waits) scShadowArrivalTimer.stop()
+	}
 	// The Engine slots whose track is still on its way: stream-sync copies it, or
 	// Engine loads it. Until Engine holds it (at.ready) the display renderer covers
 	// the slot with the source's title, cover and the progress, as a stock deck
-	// shows a track before its waveform; never "No Track Loaded" in between.
+	// shows a track before its waveform; never "No Track Loaded" in between. It
+	// is the source's deck as it is now (position, play state, cues): where the
+	// source has a detail waveform to give, the lane runs with it meanwhile.
 	function scShadowCovers(decks) {
 		const out = []
 		for (const e of decks) {
 			const d = Number(e.deck), at = scShadowAt[d]
 			if (e.displayOnly === true || e.lineIn || scFourDeckRole.indexOf(String(d)) >= 0 || !(e.path || e.loading)) continue
-			if (e.path && at && at.ready && at.path === e.path) continue
-			out.push({deck: d, key: e.key || "", title: e.title, artist: e.artist, bpm: e.bpm, currentBpm: e.currentBpm, pitch: e.pitch, durationMs: e.durationMs,
-				loading: true, engine: true, copying: !e.path, progress: e.progress, error: e.error})
+			if (e.path && at && at.ready && at.path === e.path && root.scShadowStands(d, at, e)) continue
+			out.push(Object.assign({}, e, {deck: d, key: e.key || "", loading: true, engine: true, placed: typeof e.positionMs === "number", copying: !e.path,
+				playing: !!e.playing && !e.stale, stale: false, metadataOnly: false}))
 		}
 		return out
 	}
@@ -3594,7 +5409,8 @@ SERVICES_MAIN = """
 	// 7 the copy stopped waiting for source analysis (no further polling until the source updates).
 	function scShadowBusy(s, meta, detailed) {
 		if (!s || s.stale || s.metadataOnly) return 0
-		if (s.engine) return !s.copying ? 2 : s.error === "" ? 1 : s.error === "unavailable" ? 4 : s.error === "timeout" ? 5 : (s.error === "no analysis yet" || s.error === "no analysis") ? 7 : 6
+		if (s.engine && detailed && (s.error === "" || s.error === "analysing")) return 0 // the source's own waveform runs meanwhile
+		if (s.engine) return !s.copying ? 2 : s.error === "" ? 1 : s.error === "analysing" ? 3 : s.error === "unavailable" ? 4 : s.error === "timeout" ? 5 : (s.error === "no analysis yet" || s.error === "no analysis") ? 7 : 6
 		return s.loading || !meta || (meta.detailPending && !detailed) ? 3 : 0
 	}
 	// Engine mode: what the source deck's header shows and its copy here cannot know. The copy stays
@@ -3602,8 +5418,27 @@ SERVICES_MAIN = """
 	// here names it by its file name and analyses a key the source's library may not have. So the
 	// stock header items (BpmInfo, JP07SyncIndicator, ArtistSong, KeyInfo) read the source's here. Display only.
 	property var scShadowHead: ({})
+	// Each deck's part has a property of its own, written only when it says something new. Some thirty lines a deck ask for it, in every
+	// layout, shown or not: with one property for all, a peer's tempo moving on Deck 2 had the lines of all four decks worked out
+	// again, this unit's own too, up to sixteen times a second.
+	property var scShadowHead1: null
+	property var scShadowHead2: null
+	property var scShadowHead3: null
+	property var scShadowHead4: null
+	onScShadowHeadChanged: scShadowHeadShare(scShadowHead)
+	function scShadowHeadShare(head) {
+		const news = (was, h) => was !== h && (!was || !h || JSON.stringify(was) !== JSON.stringify(h))
+		const h1 = head[1] || null, h2 = head[2] || null, h3 = head[3] || null, h4 = head[4] || null
+		if (news(scShadowHead1, h1)) scShadowHead1 = h1
+		if (news(scShadowHead2, h2)) scShadowHead2 = h2
+		if (news(scShadowHead3, h3)) scShadowHead3 = h3
+		if (news(scShadowHead4, h4)) scShadowHead4 = h4
+	}
 	property var scShadowPhaseAge: ({})
-	function scShadowHeadOf(d) { return scShadowHead[d] || scShadowEmptyObject }
+	function scShadowHeadOf(d) {
+		const n = Number(d)
+		return (n === 1 ? scShadowHead1 : n === 2 ? scShadowHead2 : n === 3 ? scShadowHead3 : n === 4 ? scShadowHead4 : null) || scShadowEmptyObject
+	}
 	function scShadowPhaseAgeOf(d) { return (scShadowPhaseAge && scShadowPhaseAge[d]) || 0 }
 	// A shadow slot holding a track Engine loaded for it (not one of this unit's own decks).
 	function scShadowHeldBy(d) { return scFourDeckRole.indexOf(String(d)) < 0 && !!scShadowAt[d] && !!scShadowAt[d].path }
@@ -3744,8 +5579,11 @@ SERVICES_MAIN = """
 			root.scShadowLoad(d, at, e, now)
 			return
 		}
+		at.hand = !!e.scratch && !e.stale
+		// Paused follow with the source's own line on the screen: nothing of the scratch goes through this thread.
+		const lined = root.scPausedShadowFollow && now - (at.tell || 0) < 1500 // a feed goes out at least once a second
 		const wasScratch = !!at.scratch
-		if (!e.scratch || e.stale) scShadowScratchRelease(d, at)
+		if (!e.scratch || e.stale || lined) scShadowScratchRelease(d, at)
 		if (!root.scShadowHolds(d, at, e, now)) return
 		at.ready = true
 		if (root.scShadowEnd(d, at, e, now)) return
@@ -3869,7 +5707,7 @@ SERVICES_MAIN = """
 			}
 			at.pausedFollowJumps = e.jumps
 			at.cmd = false
-			if (e.scratch && !e.stale) {
+			if (e.scratch && !e.stale && !lined) {
 				// The source's hand: its line (scShadowScratchTimer) goes into the feed with its
 				// speed, backwards too. Nothing is written to this deck's scratch wheel.
 				if (!at.scratch) {
@@ -4397,6 +6235,7 @@ SERVICES_MAIN = """
 		// A live peer is polled even when paused; the next poll carries its latest track.
 		at.pendingLoad = root.scBrowserVisible() || root.dialogOpen
 		if (at.pendingLoad) { at.ready = false; return }
+		at.before = root.scShadowProperties(d).net.string || ""; at.began = false // its signals tell of the load
 		root.scTr("/Client/Librarian/AddToDatabaseAndLoadToDeck" + d).url = "file://" + encodeURI(e.path)
 		at.loads = (at.loads || 0) + 1
 		at.tries = (at.tries || 0) + 1
@@ -4443,15 +6282,25 @@ SERVICES_MAIN = """
 	// deck steered. Checked again when the track's length changes and every second
 	// (strings), so a track Engine swapped in later is found and loaded again.
 	function scShadowHolds(d, at, e, now) {
-		if (((scShadowEngineMask >> d) & 1) === 0 || now < at.loadUntil) return false
+		if (((scShadowEngineMask >> d) & 1) === 0) return false
+		const loading = !!(root.scTr("/Engine/Deck" + d + "/Track/SongLoading") || scShadowEmptyObject).state
+		// For 1.2 s after the request the deck may still show the track before it. It is the new one's turn once Engine
+		// began to load, or names another file than at the request.
+		const early = now < at.loadUntil
+		if (early) {
+			const net = root.scTr("/Engine/Deck" + d + "/Track/TrackNetworkPath")
+			if (loading) at.began = true
+			if (loading || !(at.began || (net && net.string || "") !== at.before)) return false
+		}
 		const len = (root.scTr("/Engine/Deck" + d + "/Track/TrackLength") || scShadowEmptyObject).unnormalized
 		if (at.held && len === at.len && now - at.heldAt < 1000) return true
 		// Engine is still loading (a long file, a slow drive): asking again would start it over.
-		if ((root.scTr("/Engine/Deck" + d + "/Track/SongLoading") || scShadowEmptyObject).state && now - at.askedAt < 60000) {
+		if (loading && now - at.askedAt < 60000) {
 			at.ready = false
 			return false
 		}
 		const why = root.scShadowWrong(d, e)
+		if (early && why !== "") return false // Engine is between the two tracks: no verdict yet
 		if (why === "") {
 			at.held = true; at.heldAt = now; at.len = len; at.tries = 0; at.why = ""
 			// The other unit's Instant Double leaves a copy out: stock InstantDoubleBlocked, which its
@@ -4646,7 +6495,12 @@ SERVICES_MAIN = """
 		if (!(sr > 0 && len > 0)) return
 		const lenMs = len / sr * 1000
 		const target = Math.max(0, Math.min(ms, lenMs - root.scShadowEndGap()))
-		g("/Track/SetSongPosition").value = target / lenMs
+		// Engine takes no notice of a position it was given last, also when something else moved the deck since (a new grid,
+		// its own cue at a load): a paused copy then stayed there until the source moved. A hair beside it is a new one:
+		// a ten-millionth of the track. Only where the deck really is elsewhere (a paused one reads up to 93 ms late).
+		const p = g("/Track/SetSongPosition"), v = target / lenMs
+		const same = Math.abs(v - p.value) < 6e-8 && Math.abs(g("/Track/TrackPosition").unnormalized / sr * 1000 - target) > 120
+		p.value = same ? v + (v < 0.5 ? 1e-7 : -1e-7) : v
 		at.seekAt = Date.now()
 		at.env = undefined
 		return target
@@ -4729,7 +6583,10 @@ SERVICES_MAIN = """
 		const prompt = PlanckGUI.views.prompts.post({
 			type: Prompt.Warning,
 			message: root.scT("Restart Engine to apply? Playback will stop."),
-			options: Prompt.Cancel | Prompt.Ok
+			options: [
+				{text: root.scT("Cancel"), role: Prompt.RejectRole},
+				{text: root.scT("OK"), role: Prompt.AcceptRole}
+			]
 		})
 		prompt.finished.connect(function(r) {
 			if (r === Prompt.AcceptRole) scCall(query, function(reply, drained) {
@@ -4746,6 +6603,33 @@ SERVICES_MAIN = """
 	// #79: only GET /v1/enginex/ui (loopback) carries these; shown in Settings -> About.
 	property string scConsoleUrl: ""
 	property string scAccessCode: ""
+	// About shows the access code and the console QR code only after a tap on their own "Tap to show" button: people post screenshots of
+	// About in issues and black out the code but not the QR code. Both hide again when About closes (Version.qml), after a minute, and when
+	// the screensaver comes on (its dim layer leaves the screen readable). One-shot timer: it runs only after a tap, there is no poll.
+	property bool scAccessCodeShown: false
+	property bool scConsoleQrShown: false
+	function scConsoleSecretToggle(which) {
+		if (which === "qr") scConsoleQrShown = !scConsoleQrShown
+		else scAccessCodeShown = !scAccessCodeShown
+		if (scAccessCodeShown || scConsoleQrShown) scConsoleSecretTimer.restart()
+		else scConsoleSecretTimer.stop()
+	}
+	function scConsoleSecretHide() {
+		scConsoleSecretTimer.stop()
+		if (scAccessCodeShown) scAccessCodeShown = false
+		if (scConsoleQrShown) scConsoleQrShown = false
+	}
+	Timer { id: scConsoleSecretTimer; interval: 60000; repeat: false; onTriggered: root.scConsoleSecretHide() }
+	Connections {
+		target: PlanckGUI.views.screensaverView ? PlanckGUI.views.screensaverView : null
+		ignoreUnknownSignals: true
+		function onVisibleChanged() { if (PlanckGUI.views.screensaverView.visible) root.scConsoleSecretHide() }
+	}
+	Connections {
+		target: PlanckGUI.views.controlCenter
+		ignoreUnknownSignals: true
+		function onIsOpenChanged() { if (!PlanckGUI.views.controlCenter.isOpen) root.scConsoleSecretHide() }
+	}
 	property bool scRemoteAccess: false
 	property string scRemoteAccessStatus: "stopped"
 	property string scRemoteAccessUrl: ""
@@ -4871,6 +6755,15 @@ SERVICES_MAIN = """
 	}
 	property string scUpdateText: ""
 	property bool scBroadcastOn: false
+	property bool scAutoTracklist: false
+	property var scAudibleSince: ({})
+	property var scReportedTracks: ({})
+	// #199, Auto Tracklist on Record: the stock recording under way ({id, name, over, tracks}), and the posts to stream-sync in order.
+	property var scRec: null
+	property bool scRecChecked: false
+	property var scSetPosts: []
+	property int scSetWaiting: 0
+	property double scSetBusy: 0 // when the post now under way left
 	property bool scUpfaderEcho: false
 	readonly property bool scHasCrossfaderReverse: @STOCK_FADER_REVERSE@ && scHasMixer && scBoard !== "RMZ2"
 	readonly property var scCrossfaderReverse: scHasCrossfaderReverse ? scTr("/Engine/Mixer/CrossfaderReverse") : null
@@ -4887,8 +6780,17 @@ SERVICES_MAIN = """
 	property string scLastBroadcastTrack: ""
 	property bool scDualColumn: false
 	property bool scTracklistWaveform: true
+	property bool scTapWaveformToPreview: false
 	property bool scCueCountdown: true
 	property bool scDriveProtect: true
+	// Perf wave 2: Web Console switch "Rest hidden waveforms" (pauseHiddenWaveforms / pause_hidden_waveforms). Its default follows
+	// uiPauseHiddenWaveformsDefault in pkg/webui/ui_settings.go (PAUSE_HIDDEN_WAVEFORMS_DEFAULT here; a test keeps both equal).
+	property bool scPauseHiddenWaveforms: @PAUSE_HIDDEN_WAVEFORMS_DEFAULT@
+	property bool scTrackArrows: true // #542: the previous / next arrows beside the track name (ArtistSong.qml), Web Console only
+	// #553: SHIFT is held. The controller's QML engine says so (GlobalAssignmentConfig.qml); a tap on the small waveform then counts whatever Needle Lock says.
+	readonly property var scShiftRef: Planck.createProperty("EngineXShift", false, 1)
+	readonly property var scShiftProp: scShiftRef && Planck.getProperty("/GUI/Scripted/EngineXShift")
+	readonly property bool scShiftHeld: !!(scShiftProp && scShiftProp.translator && scShiftProp.translator.state)
 	property int scBpmDecimals: 2
 	property int scSyncGuardPct: 0
 	property int scStagelinqTimeout: 5
@@ -4943,13 +6845,69 @@ SERVICES_MAIN = """
 	property int scLedBrightness: 100
 	property int scUIScale: 100
 	property bool scFxOffOnLoad: false
+	// Assignment modules run in a separate QML engine, so the GUI tree cannot
+	// walk to the stock FX Enable LED objects. Pulse a shared property instead;
+	// the patched assignment-side DJFxActivate.qml re-sends its own output.
+	readonly property var scFxLedReplayRef: Planck.createProperty("EngineXFxLedReplay", false, 3)
+	readonly property var scFxLedReplayProp: scFxLedReplayRef && Planck.getProperty("/GUI/Scripted/EngineXFxLedReplay")
+	function scRequestFxLedReplay() {
+		const p = root.scFxLedReplayProp && root.scFxLedReplayProp.translator
+			? root.scFxLedReplayProp : Planck.getProperty("/GUI/Scripted/EngineXFxLedReplay")
+		const t = p && p.translator
+		if (!t) return false
+		t.state = false
+		t.state = true
+		return true
+	}
+	// #481: on SC LIVE 2, SC LIVE 4 and PRIME GO one FX button switches the FX of several mixer channels at once: the
+	// stock assignment toggles every listed channel's DJFx/Active and its LED shows the first of them (Channel 3 on
+	// the SC LIVE 4). The patched DJFxActivate.qml publishes those channels here from the stock assignment: bit 0-3
+	// Channel 1-4, bit 4 Main, value = mask / 32. 0 (every other board, or before it is known): one button per channel.
+	readonly property var scFxGroupRef: Planck.createProperty("EngineXFxGroup", 0.0, 0)
+	readonly property var scFxGroupProp: scFxGroupRef && Planck.getProperty("/GUI/Scripted/EngineXFxGroup")
+	readonly property int scFxGroup: scFxGroupProp && scFxGroupProp.translator ? Math.round(scFxGroupProp.translator.value * 32) & 31 : 0
+	function scFxGroupPaths(group) {
+		const out = []
+		for (let i = 0; i < 5; i++)
+			if (group & (1 << i)) out.push("/Engine/Mixer/" + (i < 4 ? "Channel" + (i + 1) : "Main") + "/DJFx/")
+		return out
+	}
+	readonly property bool scSharedFxUnits: typeof Config !== "undefined" && !!(Config && Config.audio && Config.audio.fx) && Number(Config.audio.fx.sendEffectSlots) > 0
 	function scClearLoadedFx(deck) {
 		if (!root.scFxOffOnLoad || !root.scUiLoaded || !root.scHasMixer) return
 		// #468: never touch a shared send unit, assignment or Main FX.
 		const active = root.scTr("/Engine/Mixer/Channel" + deck + "/DJFx/Active")
-		if (active && active.state) active.state = false
+		if (!active || !active.state) return
+		const group = (root.scFxGroup | 0) & 31
+		if (group & (1 << (deck - 1))) {
+			// #481: one FX button for several channels. Turning only this channel off kept the button's LED flashing
+			// and put the channels out of step, so the next press switched this deck on and the LED off. Turn the FX
+			// off only when it is on this deck alone, and then exactly as the button does: every channel it switches
+			// goes off together, the stock LED follows by itself, and the next press turns the FX on again.
+			const mine = "/Engine/Mixer/Channel" + deck + "/DJFx/"
+			const paths = root.scFxGroupPaths(group)
+			const assigned = root.scTr(mine + "Assigned")
+			if (assigned && !assigned.state) return // the FX is on another channel or Main
+			for (const p of paths) {
+				const other = p === mine ? null : root.scTr(p + "Assigned")
+				if (other && other.state) return // shared with another channel or Main (#468)
+			}
+			for (const p of paths) {
+				const a = root.scTr(p + "Active")
+				if (a && a.state) a.state = false
+			}
+			return
+		}
+		active.state = false
+		// The stock FX Enable LED assignment sends its initial value on
+		// construction. This load-time state change bypasses that button
+		// event, so ask the assignment-side object to replay after binding settles.
+		if (typeof Qt !== "undefined" && Qt.callLater) Qt.callLater(root.scRequestFxLedReplay)
+		else root.scRequestFxLedReplay()
 	}
 	property bool scStemsEqMode: false
+	// #463: the 1 EQ / 1 ST channel mode badges in the status bar, off unless eq_mode_badges=1.
+	property bool scEqModeBadges: false
 	property bool scInstantStems: false
 	// #383: opt-in Parameter arrows in Hot Cue mode trigger the active stem override.
 	property bool scHotCueParameterStems: false
@@ -4967,15 +6925,95 @@ SERVICES_MAIN = """
 		interval: 250; running: root.scUiLoaded && !root.scHotCueParameterStemsSynced; repeat: true; triggeredOnStart: true
 		onTriggered: root.scSyncHotCueParameterStems()
 	}
+	// #511: EngineX's own Stems FX. In the Stems pad mode pads 5-8 (Shift + pad on a four-pad deck) take a part out and leave its echo:
+	// install_stem_fx in engine_ui_hook.c. Off unless stems_fx=1, and never beside Engine's own (the 64-bit models have it). The controller
+	// engine reads it from /GUI/Scripted/EngineXStemsFx, as EngineXRestoreBpm.
+	property bool scStemsFx: false
+	readonly property bool scHasStemsFx: scBoard !== "" && !scIsAZ04 && !scOff("stems") && !Planck.stemsFxFeature
+	readonly property bool scHasFxPads: !Config.device || !(Config.device.hardwarePadsCount <= 4) // a second row of pads
+	readonly property bool scStemsFxOn: scStemsFx && scHasStemsFx
+	property bool scStemsFxSynced: false
+	readonly property var scStemsFxPropRef: Planck.createProperty("EngineXStemsFx", false, 1)
+	readonly property var scStemsFxProp: scStemsFxPropRef && Planck.getProperty("/GUI/Scripted/EngineXStemsFx")
+	function scSyncStemsFx() {
+		const p = scStemsFxProp && scStemsFxProp.translator ? scStemsFxProp : Planck.getProperty("/GUI/Scripted/EngineXStemsFx")
+		if (!p || !p.translator) { scStemsFxSynced = false; return }
+		p.translator.state = scStemsFxOn
+		scStemsFxSynced = true
+	}
+	onScStemsFxOnChanged: {
+		scSyncStemsFx()
+		if (!scStemsFxOn) for (let n = 1; n <= 4; n++) for (let part = 1; part <= 4; part++) scStemsFxBack(n, part)
+	}
+	// The parts that went out by their FX pad, which that pad and its tile show: /GUI/Scripted/EngineXStemsFxOut<deck>, a sixteenth for the vocal, two for
+	// the melody, four for the bass, eight for the drums. The controller engine adds a part (scStemsFxWent); it is taken off here when it plays again,
+	// whatever brought it back: a pad, an EQ knob, a new song.
+	readonly property var scStemsFxOutPropRefs: [1, 2, 3, 4].map(n => Planck.createProperty("EngineXStemsFxOut" + n, 0.0, 0))
+	function scStemsFxOutProp(deck) {
+		const p = scStemsFxOutPropRefs[deck - 1] && Planck.getProperty("/GUI/Scripted/EngineXStemsFxOut" + deck)
+		return p && p.translator ? p.translator : null
+	}
+	function scStemsFxIsOut(deck, part) {
+		const p = scStemsFxOutProp(deck)
+		return !!p && (Math.round(p.value * 16) >> (part - 1) & 1) === 1
+	}
+	function scStemsFxBack(deck, part) {
+		const p = scStemsFxOutProp(deck)
+		if (p && scStemsFxIsOut(deck, part)) p.value = (Math.round(p.value * 16) & ~(1 << (part - 1))) / 16
+	}
+	// Which FX pad was pressed last, so that its tile flashes and not that of the plain pad: /GUI/Scripted/EngineXStemsFxTap<deck>, the part in
+	// sixteenths, and eight more at every second press. The number here has the deck in it: a tile that comes to show another deck was not pressed.
+	readonly property var scStemsFxTapPropRefs: [1, 2, 3, 4].map(n => Planck.createProperty("EngineXStemsFxTap" + n, 0.0, 0))
+	function scStemsFxTap(deck) {
+		const p = scStemsFxTapPropRefs[deck - 1] && Planck.getProperty("/GUI/Scripted/EngineXStemsFxTap" + deck)
+		return p && p.translator ? deck * 32 + 16 + Math.round(p.translator.value * 16) : 0
+	}
+	Timer {
+		interval: 250; running: !root.scStemsFxSynced; repeat: true; triggeredOnStart: true
+		onTriggered: root.scSyncStemsFx()
+	}
+	// Out of the Stems pad mode nothing goes on ringing (Stems/InstrumentalEcho ends every echo of the deck, hook_sfx_end).
+	Repeater {
+		model: root.scStemsFxOn ? 4 : 0
+		delegate: Item {
+			id: scDeck
+			visible: false
+			readonly property int scDeckNumber: index + 1
+			readonly property string scDeckPath: "/Engine/Deck" + (index + 1) + "/"
+			readonly property var scView: Planck.getProperty(scDeckPath + "Pads/View")
+			readonly property bool scStemsPads: !!(scView && scView.translator) && scView.translator.string === "STEMS"
+			onScStemsPadsChanged: {
+				const p = scStemsPads ? null : Planck.getProperty(scDeckPath + "Stems/InstrumentalEcho")
+				if (p && p.translator) p.translator.state = true
+			}
+			Repeater {
+				model: ["Vocal", "Melody", "Bass", "Drums"]
+				delegate: Item {
+					visible: false
+					required property int index
+					required property string modelData
+					readonly property var scPart: Planck.getProperty(scDeck.scDeckPath + "Stems/" + modelData + "BackgroundActive")
+					readonly property var scHas: Planck.getProperty(scDeck.scDeckPath + "Stems/" + modelData + "State")
+					readonly property bool scPlays: !!(scPart && scPart.translator) && scPart.translator.state
+					readonly property bool scThere: !!(scHas && scHas.translator) && scHas.translator.state // false: a song without Stems
+					onScPlaysChanged: if (scPlays) root.scStemsFxBack(scDeck.scDeckNumber, index + 1)
+					onScThereChanged: if (!scThere) root.scStemsFxBack(scDeck.scDeckNumber, index + 1)
+				}
+			}
+		}
+	}
 	property bool scStemsEqApplied: false
 	property bool scStemsEqWatched: false
 	function scSyncStemsEqChannel(ch) {
 		if (!scHasStemsEq || !scStemsEqMode) return
+		const line = root.scTr("/Engine/Mixer/Channel" + ch + "/Line")
+		if (line && line.state) return // a turntable plays there: its knobs stay its EQ, whatever is loaded on the deck
 		const st = root.scTr("/Engine/Deck" + ch + "/Track/Stemmed")
-		const live = !!(scLiveStemsMask & (1 << (ch - 1)))
+		const live = !!((typeof scLiveStemsMask !== "undefined" ? scLiveStemsMask : 0) & (1 << (ch - 1)))
 		if (!live && (!st || !st.state)) return
 		const m = root.scTr("/Engine/Mixer/Channel" + ch + "/ChannelStrip/Mode")
 		if (m && m.index !== 1) m.index = 1
+		if (m && m.index === 1) scStemsEqCentre(ch)
 	}
 	function scWatchStemsEq() {
 		if (scStemsEqWatched) return
@@ -4985,9 +7023,43 @@ SERVICES_MAIN = """
 			const st = root.scTr("/Engine/Deck" + c + "/Track/Stemmed")
 			if (st && st.stateChanged) st.stateChanged.connect(() => root.scSyncStemsEqChannel(c))
 			const ld = root.scTr("/Engine/Deck" + c + "/Track/SongLoaded")
-			if (ld && ld.stateChanged) ld.stateChanged.connect(() => { if (ld.state) root.scSyncStemsEqChannel(c) })
+			if (ld && ld.stateChanged) ld.stateChanged.connect(() => { if (ld.state) root.scStemsEqLoaded(c) })
+			const line = root.scTr("/Engine/Mixer/Channel" + c + "/Line")
+			if (line && line.stateChanged) line.stateChanged.connect(() => { if (!line.state && ld && ld.state) root.scStemsEqLoaded(c) })
 			root.scSyncStemsEqChannel(c)
 		}
+	}
+	// Engine puts the channel back to EQ when its deck gets another kind of song, now and then after it has said that the song is loaded: then
+	// the three knobs stayed an EQ until the next load. So for two seconds after a load the channel is looked at again; what a DJ switches by hand later stays.
+	property var scStemsEqLooks: [0, 0, 0, 0]
+	function scStemsEqLookAgain() {
+		let left = 0
+		for (let ch = 1; ch <= 4; ch++) {
+			if (!scStemsEqLooks[ch - 1]) continue
+			left += --scStemsEqLooks[ch - 1]
+			scSyncStemsEqChannel(ch)
+			if (!scStemsEqLooks[ch - 1]) scStemsEqNew[ch - 1] = false
+		}
+		return left > 0
+	}
+	// #550: a song without Stems leaves the EQ where its knobs are. With the next one, which has Stems, they move the parts, and nothing could bring the EQ
+	// back: its treble stayed cut. So the EQ goes to the middle with a song that was just loaded, as Engine has it with the parts; never in the middle of one.
+	property var scStemsEqNew: [false, false, false, false]
+	function scStemsEqCentre(ch) {
+		if (!scStemsEqNew[ch - 1]) return
+		scStemsEqNew[ch - 1] = false
+		for (const band of ["EqHigh", "EqMid", "EqLow"]) {
+			const t = root.scTr("/Engine/Mixer/Channel" + ch + "/Equalizer/" + band)
+			if (t && t.value !== undefined && t.value !== 0.5) t.value = 0.5
+		}
+	}
+	Timer { id: scStemsEqTimer; interval: 400; repeat: true; onTriggered: if (!root.scStemsEqLookAgain()) stop() }
+	function scStemsEqLoaded(ch) {
+		if (!scHasStemsEq || !scStemsEqMode) return
+		scStemsEqNew[ch - 1] = true
+		scSyncStemsEqChannel(ch)
+		scStemsEqLooks[ch - 1] = 5
+		scStemsEqTimer.restart()
 	}
 	onScHasStemsEqChanged: {
 		if (!scHasStemsEq && scStemsEqApplied) {
@@ -5029,12 +7101,32 @@ SERVICES_MAIN = """
 		function onScBeatJumpPadsChanged() { root.scSyncBeatJumpPads() }
 	}
 	property bool scPitchBendBeatJump: false
+	// Swap Loop / Beat Jump and Pitch Bend → Beat Jump are used in the controller engine, which asks stream-sync only every 10 s: for that
+	// long the knob did the old thing. A change goes there at once in /GUI/Scripted/EngineXKnobs: (1 + swap + 2 * pitch bend) / 8, 0 until
+	// the settings are loaded.
+	readonly property int scKnobs: (scSwapLoopOrder ? 1 : 0) + (scPitchBendBeatJump ? 2 : 0)
+	property bool scKnobsSynced: false
+	readonly property var scKnobsPropRef: Planck.createProperty("EngineXKnobs", 0.0, 0)
+	readonly property var scKnobsProp: scKnobsPropRef && Planck.getProperty("/GUI/Scripted/EngineXKnobs")
+	function scSyncKnobs() {
+		const p = scKnobsProp && scKnobsProp.translator ? scKnobsProp : Planck.getProperty("/GUI/Scripted/EngineXKnobs")
+		if (!p || !p.translator || !scUiLoaded) { scKnobsSynced = false; return }
+		p.translator.value = (1 + scKnobs) / 8
+		scKnobsSynced = true
+	}
+	onScKnobsChanged: scSyncKnobs()
+	Timer {
+		interval: 250; running: root.scUiLoaded && !root.scKnobsSynced; repeat: true; triggeredOnStart: true
+		onTriggered: root.scSyncKnobs()
+	}
 	property bool scFineTempoMode: false
 	property int scFineTempoRange: 4
 	property bool scFineTempoSynced: false
 	readonly property var scFineTempoConfigPropRef: Planck.createProperty("EngineXFineTempoConfig", 0.0, 0)
 	readonly property var scFineTempoConfigProp: scFineTempoConfigPropRef && Planck.getProperty("/GUI/Scripted/EngineXFineTempoConfig")
 	readonly property var scFineTempoDeckPropRefs: [1, 2, 3, 4].map(n => Planck.createProperty("EngineXFineTempoDeck" + n, 0.0, 0))
+	// #533: the controller engine says here which deck's pads are in Beat Jump (1 four jumps, 0.5 two, 0 no); Pads.qml reads it.
+	readonly property var scBeatJumpDeckPropRefs: [1, 2, 3, 4].map(n => Planck.createProperty("EngineXBeatJumpDeck" + n, 0.0, 0))
 	function scSyncFineTempoConfig() {
 		const p = scFineTempoConfigProp && scFineTempoConfigProp.translator ? scFineTempoConfigProp : Planck.getProperty("/GUI/Scripted/EngineXFineTempoConfig")
 		if (!p || !p.translator || !scUiLoaded) { scFineTempoSynced = false; return }
@@ -5131,7 +7223,17 @@ SERVICES_MAIN = """
 	property bool scRollHideTriplets: false
 	property var scPadModeSlots: ["Default", "Default", "Default", "Default"]
 	readonly property var scMixstreamFxAll: ["Echo", "Echo Out", "Swell Verb", "Delay", "Flanger", "Phaser", "Hold Echo", "Ping Pong", "Recycler", "Roll", "Stutter Out", "Riser", "Pitch Down", "Scale Down", "Reverb", "LFO Verb", "Reverb Drop", "Reverse Verb", "Reverb Rise", "Flanger (-)", "Flex Gate", "BeatBreak", "LFO Filter", "Backspin", "Brake", "Crush"]
-	readonly property var scPadModeSlotAll: ["Default", "CUES", "LOOPS", "AUTO", "ROLL", "SLICER", "FIXED", "SAMPLER", "STEMS", "BEAT_JUMP"]
+	readonly property var scPadModeSlotAll: ["Default", "CUES", "LOOPS", "AUTO", "ROLL", "SLICER", "FIXED", "SAMPLER", "STEMS", "BEAT_JUMP", "CUSTOM"]
+	// #573, the pad mode "Custom": one job per pad (PAD_JOBS), 8 for the left deck and 8 for the right one, chosen in the Web Console. Without
+	// scCustomPadsSplit the right deck has the left one's. Four-pad decks have 1-4 and, on their second page, 5-8.
+	readonly property var scPadJobAll: [].concat(["NONE"], [1, 2, 3, 4, 5, 6, 7, 8].map(n => "CUE" + n), ["1/32", "1/16", "1/8", "1/4", "1/2", "1", "2", "4", "8", "16", "32", "64"].map(n => "LOOP_" + n), ["1/32", "1/16", "1/8", "1/4T", "1/4", "1/2T", "1/2", "1T", "1", "2", "4"].map(n => "ROLL_" + n), ["JUMP_BACK", "JUMP_FWD"], ["1/32", "1/16", "1/8", "1/4", "1/2", "1", "2", "4", "8", "16", "32", "64"].map(n => "JUMP_BACK_" + n), ["1/32", "1/16", "1/8", "1/4", "1/2", "1", "2", "4", "8", "16", "32", "64"].map(n => "JUMP_FWD_" + n), ["VOCAL", "MELODY", "BASS", "DRUMS", "ACAPELLA", "INSTRUMENTAL"].map(n => "STEM_" + n), ["VOCAL", "MELODY", "BASS", "DRUMS"].map(n => "STEMFX_" + n))
+	readonly property var scCustomPadsDefault: ["CUE1", "LOOP_4", "STEM_DRUMS", "STEM_VOCAL", "CUE2", "ROLL_1/2", "JUMP_BACK", "JUMP_FWD", "CUE1", "LOOP_4", "STEM_DRUMS", "STEM_VOCAL", "CUE2", "ROLL_1/2", "JUMP_BACK", "JUMP_FWD"]
+	property var scCustomPads: scCustomPadsDefault
+	property bool scCustomPadsSplit: false
+	readonly property var scCustomPadsNow: scCustomPads.map((job, i) => scCustomPads[scCustomPadsSplit ? i : i % 8])
+	function scTakeCustomPads(list) {
+		if (list.length === 16 && list.every(x => scPadJobAll.indexOf(x) >= 0) && !scSameItems(scCustomPads, list)) scCustomPads = list
+	}
 	property bool scMixstreamFxSynced: false
 	readonly property var scMixstreamFxSlotPropRefs: [0, 1, 2, 3].map(i => Planck.createProperty("EngineXMixstreamFxSlot" + i, 0.0, 0))
 	readonly property var scMixstreamFxActiveSlotPropRef: Planck.createProperty("EngineXMixstreamFxActiveSlot", 0.125, 0)
@@ -5240,6 +7342,27 @@ SERVICES_MAIN = """
 		interval: 250; running: root.scUiLoaded && !root.scPadModeSlotsSynced; repeat: true; triggeredOnStart: true
 		onTriggered: root.scSyncPadModeSlots()
 	}
+	// The controller engine reads each pad's job from here, as a place in scPadJobAll (GlobalAssignmentConfig.qml). Nothing is written while no
+	// pad mode button has the mode.
+	readonly property bool scHasCustomPads: !!scPadModeSlots && scPadModeSlots.indexOf("CUSTOM") >= 0
+	property bool scCustomPadsSynced: false
+	readonly property var scCustomPadPropRefs: scCustomPadsDefault.map((job, i) => Planck.createProperty("EngineXCustomPad" + i, 0.0, 0))
+	function scSyncCustomPads() {
+		if (!scUiLoaded || !scHasCustomPads) { scCustomPadsSynced = false; return }
+		let ok = true
+		for (let i = 0; i < 16; i++) {
+			const p = Planck.getProperty("/GUI/Scripted/EngineXCustomPad" + i)
+			if (p && p.translator) p.translator.value = (scPadJobAll.indexOf(scCustomPadsNow[i]) + 1) / 128.0
+			else ok = false
+		}
+		scCustomPadsSynced = ok
+	}
+	onScCustomPadsNowChanged: scSyncCustomPads()
+	onScHasCustomPadsChanged: scSyncCustomPads()
+	Timer {
+		interval: 250; running: root.scUiLoaded && root.scHasCustomPads && !root.scCustomPadsSynced; repeat: true; triggeredOnStart: true
+		onTriggered: root.scSyncCustomPads()
+	}
 	property string scPioneerFx: "off"
 	property string scColorFxSlot: "all"
 	// Color FX Button = Per Sweep FX (color_fx_slot=per_sweep): each Sweep FX button plays its own style
@@ -5288,8 +7411,86 @@ SERVICES_MAIN = """
 	property int scFxTimeMs: 500
 	property int scFxSelectTimeoutMs: 3000
 	property int scFxKnobStep: 3
+	property string scReverbOffTail: "off"
+	property string scNudgeCurve: "stock"
+	property string scNudgeMax: "100"
+	property string scSrcMode: "sinc"
+	property string scTrackSound: "clean" // #464
 	property bool scFxSelectorAvailable: false
 	property bool scColorFxAvailable: false
+	// #509: Beat FX the DJ hid from the effects list (Web Console only, beatfx_hidden=, by name; empty shows all).
+	// Hidden entries leave every list the DJ picks from: the touch popups, the PX selector, the hardware FX select
+	// encoders (the controller assignments read the mask below) and the screen encoder. The effect that is on keeps
+	// running and stays listed until the DJ changes it. Only display and Engine's own selection properties are used.
+	property var scBeatFxHidden: []
+	readonly property var scBeatFxView: typeof PlanckGUI !== "undefined" && PlanckGUI.views && PlanckGUI.views.embeddedDJFx ? PlanckGUI.views.embeddedDJFx.fx1 : null
+	// The DJ FX list; a player without one has the Touch FX list (TouchFxViewLowerBar).
+	readonly property var scBeatFxEngine: {
+		const dj = scBeatFxView && scBeatFxView.effectsNames ? Array.from(scBeatFxView.effectsNames) : []
+		if (dj.length) return dj
+		const touch = typeof PlanckGUI !== "undefined" && PlanckGUI.views && PlanckGUI.views.touchFxView ? PlanckGUI.views.touchFxView.fxList : null
+		return touch ? Array.from(touch) : []
+	}
+	readonly property var scBeatFxAll: scBeatFxEngine.concat(scFxSelectorAvailable && scBeatFxEngine.indexOf("Flanger") >= 0
+		? ["Spiral (PX)", "Pitch Echo (PX)", "Slip Roll (PX)", "Dub Echo (PX)", "Space (PX)", "Jet Flanger (PX)"] : [])
+	function scBeatFxKey(name) { return String(name || "").replace("\u2013", "-").trim().toLowerCase() }
+	readonly property var scBeatFxHiddenKeys: (scBeatFxHidden || []).map(n => scBeatFxKey(n))
+	// Never hide everything: a list that would be empty shows all (the Web Console also keeps one).
+	readonly property bool scBeatFxHideOn: scBeatFxHiddenKeys.length > 0 &&
+		!(scBeatFxAll.length > 0 && scBeatFxAll.every(n => scBeatFxHiddenKeys.indexOf(scBeatFxKey(n)) >= 0))
+	function scBeatFxIsHidden(name) { return scBeatFxHideOn && scBeatFxHiddenKeys.indexOf(scBeatFxKey(name)) >= 0 }
+	// The controller assignments run in their own QML engine: the mask crosses through Planck, Engine's effect
+	// order (EffectIndex / PreselectIndex), 16 entries per word, plus the count.
+	readonly property var scBeatFxMaskProps: [Planck.createProperty("EngineXFxHideLo", 0.0, 0),
+		Planck.createProperty("EngineXFxHideHi", 0.0, 0), Planck.createProperty("EngineXFxHideN", 0.0, 0)]
+	function scBeatFxPublish() {
+		const lo = Planck.getProperty("/GUI/Scripted/EngineXFxHideLo"), hi = Planck.getProperty("/GUI/Scripted/EngineXFxHideHi"),
+			n = Planck.getProperty("/GUI/Scripted/EngineXFxHideN")
+		if (!lo || !lo.translator || !hi || !hi.translator || !n || !n.translator) { scBeatFxPublishRetry.restart(); return }
+		let a = 0, b = 0
+		const count = Math.min(32, scBeatFxEngine.length)
+		for (let i = 0; i < count; ++i) if (scBeatFxIsHidden(scBeatFxEngine[i])) { if (i < 16) a |= 1 << i; else b |= 1 << (i - 16) }
+		lo.translator.value = a / 65536
+		hi.translator.value = b / 65536
+		n.translator.value = count / 64
+	}
+	Timer { id: scBeatFxPublishRetry; interval: 500; onTriggered: root.scBeatFxPublish() }
+	// Continuous FX SELECT knobs without the PX selector post each turn here (DJFxSelectKnob scFxHideTurn): the next
+	// shown effect `dir`-wards of the one that is on, set by name in one change (none further that way: stay).
+	readonly property var scBeatFxTurnPaths: ["/Engine/Mixer/DJFxUnit1/", "/Engine/Mixer/DJFxUnit2/", "/Engine/Mixer/Channel1/DJFx/",
+		"/Engine/Mixer/Channel2/DJFx/", "/Engine/Mixer/Channel3/DJFx/", "/Engine/Mixer/Channel4/DJFx/", "/Engine/Mixer/Main/DJFx/"]
+	readonly property var scBeatFxTurnProps: scBeatFxTurnPaths.map((p, i) => Planck.createProperty("EngineXFxHideTurn" + i, 0.0, 0))
+	function scBeatFxTurn(at, value) {
+		const code = Math.round(value * 256)
+		if (!code || at < 0 || at >= scBeatFxTurnPaths.length) return
+		const dir = code & 1 ? 1 : -1, t = Planck.getProperty(scBeatFxTurnPaths[at] + "Type")
+		if (!t || !t.translator) return
+		const names = scBeatFxEngine, cur = scBeatFxKey(t.translator.string)
+		const i = names.findIndex(n => scBeatFxKey(n) === cur)
+		if (i < 0) return
+		for (let k = i + dir; k >= 0 && k < names.length; k += dir)
+			if (!scBeatFxIsHidden(names[k])) { t.translator.string = names[k]; return }
+	}
+	Repeater {
+		model: 7
+		delegate: Item {
+			visible: false
+			readonly property var scTurn: Planck.getProperty("/GUI/Scripted/EngineXFxHideTurn" + index)
+			readonly property real scValue: scTurn && scTurn.translator ? scTurn.translator.value : 0
+			onScValueChanged: root.scBeatFxTurn(index, scValue)
+		}
+	}
+	onScBeatFxHideOnChanged: scBeatFxPublish()
+	onScBeatFxHiddenKeysChanged: scBeatFxPublish()
+	onScBeatFxEngineChanged: { scBeatFxPublish(); scBeatFxReport() }
+	// The Web Console lists exactly this board's effects: Engine's list (plus PX where the selector runs).
+	property string scBeatFxReported: ""
+	function scBeatFxReport() {
+		const names = scBeatFxAll.join("|")
+		if (!names || names === scBeatFxReported) return
+		scBeatFxReported = names
+		scCall("beatFxNames=" + encodeURIComponent(names))
+	}
 	property bool scFxMasterBypassed: false
 	readonly property bool scHasPxDelay: scFxSelectorAvailable
 	// Offers this model's release image to EngineX's online updater.
@@ -5306,13 +7507,14 @@ SERVICES_MAIN = """
 		const prev = layer === "A" ? scPhonoA : scPhonoB
 		const key = layer === "A" ? "phonoA" : "phonoB"
 		if (nextVal === prev) return
-		if (prev !== "line" && nextVal !== "line") {
+		const isPhono = function(v) { return v === "2mv" || v === "5mv" || v === "10mv" || v === "20mv" }
+		if (isPhono(prev) === isPhono(nextVal)) {
 			if (layer === "A") scPhonoA = nextVal
 			else scPhonoB = nextVal
 			root.scCall(key + "=" + nextVal)
 			return
 		}
-		const toPhono = nextVal !== "line"
+		const toPhono = isPhono(nextVal)
 		const title = scT(toPhono ? "Enable PHONO Output" : "Switch to LINE Output")
 		const message = scT(toPhono
 			? "Connect RCA to mixer PHONO input with amplifier muted first; Safe Mode or stock firmware restores full 2 Vrms Line level!"
@@ -5386,9 +7588,21 @@ SERVICES_MAIN = """
 				type: Prompt.Warning,
 				title: scT("Update Failed"),
 				message: scT(err),
-				options: Prompt.Ok
+				options: [{text: scT("OK"), role: Prompt.AcceptRole}]
 			})
 		} catch (e) {}
+	}
+	// #514: engine-ui-guard switched the Mods off because the interface did not start with them. The status poll says so (modsOff);
+	// the deck tells the DJ once per start, with the same notice as every other EngineX message.
+	property bool scModsOffTold: false
+	function scModsOffCheck(v) {
+		if (!v || !v.modsOff || scModsOffTold) return
+		scModsOffTold = true
+		try {
+			PlanckGUI.views.prompts.post({type: Prompt.Info, title: "EngineX", message: scT("EngineX started without your Mods because the screen did not start with them. See Mod Hub in the Web Console."), options: [{text: scT("OK"), role: Prompt.AcceptRole}]})
+		} catch (e) {
+			console.warn("EngineX: started without the Mods")
+		}
 	}
 	// EngineX checks its own GitHub repository, not Denon's firmware server.
 	function scCheckUpdate() {
@@ -5586,7 +7800,7 @@ SERVICES_MAIN = """
 	property bool scTidalSynthetic: false
 	property string scScope: ""
 	property string scRekordboxName: "" // the computer with rekordbox on Pro DJ Link, while there is one
-	// "Apple Music (EngineX)" is the third-party service on the gateway; Engine's own Apple Music is a row of its own and keeps its name (#323).
+	// "Apple Music (EngineX)" (#323) and "SoundCloud (EngineX)" (#484) are the gateway services; Engine's own Apple Music and SoundCloud keep their stock rows and names.
 	// The Sources list shows these in this order after the drives and Link sources:
 	// the computer with rekordbox and a configured NAS are local libraries, so they come before the services.
 	readonly property var scServices: [
@@ -5599,22 +7813,27 @@ SERVICES_MAIN = """
 		{ id: "netease", name: scT("NetEase Cloud Music") },
 		{ id: "spotify", name: "Spotify" },
 		{ id: "deezer", name: "Deezer" },
-		{ id: "soundcloud", name: "SoundCloud" },
+		{ id: "soundcloud", name: "SoundCloud (EngineX)" },
 		{ id: "beatport", name: "Beatport" },
 		{ id: "applemusic", name: "Apple Music (EngineX)" }
 	]
-	// The label the gateway puts on a streamed row (providerLabels in tidal_gateway.go) is the service's name except for these three.
-	readonly property var scRowLabels: ({ "rekordbox": "rekordbox", "网易云音乐": "netease", "Apple Music": "applemusic", "Google Drive": "googledrive", "OneDrive": "onedrive" })
+	// The label the gateway puts on a streamed row (providerLabels in tidal_gateway.go) is the service's name except for these entries.
+	readonly property var scRowLabels: ({ "rekordbox": "rekordbox", "网易云音乐": "netease", "SoundCloud": "soundcloud", "Apple Music": "applemusic", "Google Drive": "googledrive", "OneDrive": "onedrive" })
 	// Keep inactive dictionaries as scalar JSON strings. Only the selected language
 	// becomes a JS object/GC root; retain all spellings for live language switching.
 	readonly property var scDicts: (@DICTS@)
 	readonly property var scDict: JSON.parse(scDicts[scLang] || scDicts.en)
-	function scT(s) { return scDict[s] || s }
+	// A spelling this pack bakes where the English is not unique (设备 is Device and Devices) reads as the row it was baked from.
+	readonly property var scPrefer: (@PREFER@)
+	function scT(s) { const k = scPrefer[s]; return scDict[k === undefined ? s : k] || s }
 	// Translated literals reach this through Math.scI18n: ids here are not visible from every file.
+	// t(baked, english): the English row, given where the baked spelling alone could be read as another row.
+	// pick({lang: text}): a template literal (`Version: ${version}`) in each language.
 	QtObject {
 		id: scI18n
 		readonly property bool passthrough: root.scLang === "@LANG@"
-		function t(s) { return passthrough ? s : root.scT(s) }
+		function t(s, k) { return passthrough ? s : root.scT(k === undefined ? s : k) }
+		function pick(o) { return passthrough || o[root.scLang] === undefined ? o["@LANG@"] : o[root.scLang] }
 	}
 	// Evaluated while this file's bindings are enabled, before any Loader below creates its content.
 	readonly property bool scI18nShared: { Math.scI18n = scI18n; return true }
@@ -5644,6 +7863,7 @@ SERVICES_MAIN = """
 	function scListCell(value, label, column) {
 		const v = value === undefined || value === null ? "" : String(value).trim()
 		if (v !== "" && v !== "0" && v !== "0.0" && v !== "0.00" && v !== "-" && v !== "--") return v
+		if (!label) return v === "0" || v === "0.0" || v === "0.00" ? "" : v
 		const p = scPreview(label)[column] || ""
 		if (p) return p
 		return v === "0" || v === "0.0" || v === "0.00" ? "" : v
@@ -5656,6 +7876,9 @@ SERVICES_MAIN = """
 	// made in one turn of the event loop are merged and sent once; a newer request aborts the one before it, and only the
 	// newest answer loads the list again. Every write carries the client id and the next number of the shared write sequence
 	// of /v1/enginex/ui (X-UI-Client-Id, X-UI-Write-Seq), like the settings queue, so the gateway refuses a late one.
+	// #579: a sort control is pressed, and Engine has not sorted yet (LIST_TOP). A streamed list is asked for again, and is not here while scListLoads.
+	signal scListSorts()
+	readonly property bool scListLoads: scSortReload || scSortXhr !== null || scSortAgain.running
 	property int scSaveSeq: 0
 	property int scSortGen: 0
 	property int scSortTries: 0
@@ -5663,10 +7886,15 @@ SERVICES_MAIN = """
 	property var scSortWant: ({})
 	property var scSortXhr: null
 	property var scSortCollection: null
+	// #579: the choice that orders the streamed lists, as GET /v1/enginex/ui says it and as the DJ makes it here.
+	property string scStreamSortRole: ""
+	property string scStreamSortOrder: "asc"
 	function scQueueSortSave(role, order, reload, collection) {
 		const want = scSortWant
 		if (role) want.streamSortRole = role === "playOrder" ? "default" : role
 		if (order) want.streamSortOrder = order === "desc" ? "desc" : "asc"
+		if (role && typeof scStreamSortRole !== "undefined") scStreamSortRole = want.streamSortRole
+		if (order && typeof scStreamSortOrder !== "undefined") scStreamSortOrder = want.streamSortOrder
 		if (reload) {
 			scSortReload = true
 			if (collection) scSortCollection = collection
@@ -5718,22 +7946,119 @@ SERVICES_MAIN = """
 	function scReloadStreamList(collection) {
 		const lib = typeof Planck !== "undefined" && Planck ? Planck.librarianController : null
 		if (!lib) return
+		// #580: Engine searches with a controller of its own that has no refresh, and the same words set again ask nothing: what a linked
+		// player's search found is asked for again by changing its words and back, so that the sort menu works on it as on a list.
+		const shown = Planck.getProperty && Planck.getProperty("/Client/Librarian/Collections")
+		// (Back only once that search is answered: both changes in one turn can leave Engine with nothing.)
+		if (typeof root !== "undefined" && root && root.scScope === "rekordbox" && shown && shown.translator && shown.translator.string === CollectionNameStreamingSearch) {
+			const search = Planck.getProperty("/Client/Librarian/StreamingCollection/Search")
+			const now = search && search.translator ? String(search.translator.string) : ""
+			const words = scSearchBack.running && now.trim() === scSearchBack.words.trim() ? scSearchBack.words : now
+			if (words) {
+				search.translator.string = now === words + " " ? words + "  " : words + " "
+				scSearchBack.words = words
+				scSearchBack.left = 40
+				scSearchBack.restart()
+			}
+			return
+		}
 		const cc = collection || lib.currentCollectionController
 		const ctrl = lib.streamingInterfaceController
-		if (cc && cc.isCurrentCollectionStreamingPlaylist && ctrl && typeof ctrl.refreshStreamingTracklist === "function")
-			ctrl.refreshStreamingTracklist()
+		// #579: whether the list can be asked for again says what Engine goes by for a pull at the list (TrackList.qml). isCurrentCollectionStreamingPlaylist
+		// is false in every playlist that was opened, so no list ever came again: each showed the order of the choice before.
+		const p = Planck.getProperty && Planck.getProperty("/Client/Librarian/Collections")
+		const lists = p && p.translator && p.translator.string === CollectionNameStreamingFiles ? lib.streamingFilesController : lib.streamingPlaylistsController
+		if (!cc || !(cc.isCurrentCollectionStreamingPlaylist || cc.isCurrentCollectionStreaming && lists && lists.canRefreshTracklist)) return
+		if (!ctrl || typeof ctrl.refreshStreamingTracklist !== "function") return
+		// Engine asks for the list itself when it is told to sort, and the save may be answered before that list is here.
+		if (ctrl.isTrackListUpdating) scSortAgain.wait(cc)
+		else ctrl.refreshStreamingTracklist()
+	}
+	Timer {
+		id: scSearchBack
+		property string words: ""
+		property int left: 0
+		interval: 150; repeat: true
+		onTriggered: {
+			const c = Planck.librarianController && Planck.librarianController.streamingInterfaceController
+			if (--left > 0 && c && c.isSearching) return
+			stop()
+			const search = Planck.getProperty("/Client/Librarian/StreamingCollection/Search")
+			if (search && search.translator && String(search.translator.string).trim() === words.trim()) search.translator.string = words
+		}
+	}
+	// #579: what the sort menu and the column beside a title need of the linked player's list on show: whether it has a play order
+	// and years, and the values of the rows on screen ("column:id" -> text; scRbxValuesRev moves when they do).
+	property var scRbxList: ({playOrder: false, year: false})
+	property var scRbxValues: ({})
+	property int scRbxValuesRev: 0
+	property var scRbxWanted: ({})
+	property string scRbxColumn: ""
+	property var scRbxXhr: null
+	function scRbxAsk(column, id) {
+		if (column) {
+			if (column !== scRbxColumn) scRbxWanted = ({})
+			scRbxColumn = column
+			scRbxWanted[id] = true
+		}
+		Qt.callLater(scRbxFetch)
+	}
+	function scRbxFetch() {
+		if (scRbxXhr) return // its answer asks for what was wanted meanwhile
+		const column = scRbxColumn
+		const ids = Object.keys(scRbxWanted).slice(0, 200)
+		for (const id of ids) delete scRbxWanted[id]
+		const x = new XMLHttpRequest()
+		scRbxXhr = x
+		x.open("GET", "http://127.0.0.1:8080/v1/enginex/rekordbox/list?column=" + encodeURIComponent(column) + "&ids=" + ids.join(","), true)
+		x.onreadystatechange = function() {
+			if (x.readyState !== 4) return
+			scRbxXhr = null
+			if (x.status === 200) scRbxReply(column, x.responseText)
+			if (Object.keys(scRbxWanted).length) Qt.callLater(scRbxFetch)
+		}
+		x.send()
+	}
+	function scRbxReply(column, body) {
+		let v = null
+		try { v = JSON.parse(body) } catch (e) { return }
+		if (!!v.playOrder !== scRbxList.playOrder || !!v.year !== scRbxList.year) scRbxList = {playOrder: !!v.playOrder, year: !!v.year}
+		let changed = false
+		for (const id in v.values) {
+			if (scRbxValues[column + ":" + id] === v.values[id]) continue
+			scRbxValues[column + ":" + id] = v.values[id]
+			changed = true
+		}
+		if (changed) scRbxValuesRev++
+	}
+	Timer {
+		id: scSortAgain
+		property var collection: null
+		property int left: 0
+		function wait(list) { if (list !== collection || left <= 0) left = 100; collection = list; restart() }
+		interval: 200
+		onTriggered: {
+			if (--left > 0 && Planck.librarianController.currentCollectionController === collection) root.scReloadStreamList(collection)
+			if (!running) left = 0
+		}
 	}
 
 	// Deck art for a streamed track: Engine hands the 7" deck / MicroDeck "" or image://streaming/, so ask the gateway by title+artist.
 	// Native song-name bindings invalidate on track changes; retry only while metadata is missing.
-	function scDeckArtUrl(deck, path, tick, metadata) {
+	// The gateway answers a cover that is slow to come with 404 after a second and a half. A row of a list asks again by itself; a deck's
+	// picture asks once more here, and that request waits for the cover (missed: the address that failed, scDeckArtMissed).
+	function scDeckArtUrl(deck, path, tick, metadata, missed) {
 		const p = String(path || "")
 		if (p !== "" && p !== "image://streaming/") return p
 		const t = k => (root.scTr("/Engine/Deck" + deck + "/Track/" + k) || {})
 		if (!t("SongLoaded").state) return p
 		const title = scPlainTitle(t("SongName").string || "")
 		if (title === "") return p
-		return "http://127.0.0.1:8080/v1/enginex/art?song=" + encodeURIComponent(title) + "&artist=" + encodeURIComponent(t("ArtistName").string || "")
+		const url = "http://127.0.0.1:8080/v1/enginex/art?song=" + encodeURIComponent(title) + "&artist=" + encodeURIComponent(t("ArtistName").string || "")
+		return url === missed ? url + "&wait=1" : url
+	}
+	function scDeckArtMissed(deck, path, source, missed) { // a deck's Image reached Image.Error
+		return String(source).indexOf("&wait=1") < 0 ? scDeckArtUrl(deck, path, 0, "", "") : missed
 	}
 	function scDeckArtPending(deck, path, url) {
 		if (path !== "" && path !== "image://streaming/") return false
@@ -5762,6 +8087,19 @@ SERVICES_MAIN = """
 		scArtMisses = misses
 		scArtMissGen = (scArtMissGen + 1) & 0xffffff
 		if (scArtGatewayGen < 0) scRowArtCheck()
+		scArtLate.left = 2
+		scArtLate.restart()
+	}
+	// A cover that took longer than the gateway lets a row wait (a second and a half) is there a little later: two looks at its count.
+	Timer {
+		id: scArtLate
+		property int left: 0
+		interval: 2500
+		onTriggered: {
+			scArtCheckedAt = 0
+			scRowArtCheck()
+			if (--left > 0) restart()
+		}
 	}
 	function scRowArtCheck() {
 		const now = Date.now()
@@ -5909,7 +8247,7 @@ SERVICES_MAIN = """
 			if (!root.scUiLoaded) return
 			let x = root.scMidiXhr
 			if (!x) {
-				x = new XMLHttpRequest()
+				x = new XMLHttpRequest() // kept: one object for good
 				root.scMidiXhr = x
 				x.onreadystatechange = function() {
 					if (x.readyState !== 4) return
@@ -5975,8 +8313,8 @@ SERVICES_MAIN = """
 	}
 	// #305: every service rides Engine's TIDAL slot, so a deck's track reports the source "TIDAL" whoever it comes from, and Engine passes
 	// nothing else about a loaded track to QML. scSwapStemmed records a service per deck as the track loads: the slot's own backend (the
-	// selected service then; real TIDAL under the tidal scope while a TIDAL account is paired, whatever the gateway would say of a
-	// coinciding id), which the gateway's answer to the lookup scSwapStemmed makes then replaces with the track's own (the gateway also
+	// selected service then; real TIDAL under the tidal scope while a TIDAL account is paired, unless the gateway says the load is its own,
+	// #513), which the gateway's answer to the lookup scSwapStemmed makes then replaces with the track's own (the gateway also
 	// plays its known tracks in the tidal scope when no TIDAL account is paired, so there its valid answer counts). The deck header draws that service's mark (the same
 	// icons as the Source list and the login dialogs); only a deck with no record (a track already loaded when the UI started) falls back to
 	// the selected service.
@@ -5999,10 +8337,17 @@ SERVICES_MAIN = """
 	}
 	function scSlotIcon(source, deck) {
 		// A shadow deck's copy is a local file (no source): it shows the mark of the service its source deck plays from.
-		const shadow = !source && deck > 0 && scShadowHead[deck] ? scShadowHead[deck].service || "" : ""
+		const shadow = !source && deck > 0 ? scShadowHeadOf(deck).service || "" : ""
 		if (shadow) return shadow === "tidal" || scServices.some(v => v.id === shadow) ? scIcon(shadow) : ""
 		const id = scOwnService(deck) || scScope
 		return source === "TIDAL" && id && id !== "tidal" ? scIcon(id) : ""
+	}
+	// What the gateway says about a row ("SoundCloud [130 BPM 6A]", labelWithBPM). Engine 5.4.0 has it in the row's label and calls every row
+	// of the slot "TIDAL" in providerName, where the text stood before. A label that names none of our services is a record company's.
+	function scRowLabel(m) {
+		if (!m || !(m.providerName || m.providerIconUri)) return "" // a song of a drive, whatever its record company is called
+		const l = String(m.label || ""), name = l.split(" [")[0]
+		return scRowLabels.hasOwnProperty(name) || scServices.some(v => v.name === name) ? l : String(m.providerName || "")
 	}
 	// #305: a browse row's mark. Engine draws the TIDAL slot's mark on every row the gateway serves (providerIconUri), so a row of another
 	// service says TIDAL. The gateway names a row's own service in its provider label ("Deezer [128 BPM 8A]", labelWithBPM: the same
@@ -6313,7 +8658,7 @@ SERVICES_MAIN = """
 			}
 			if (typeof scUiPending !== "undefined" && scUiPending > 0) return
 			if (!scUiPoll) {
-				scUiPoll = new XMLHttpRequest()
+				scUiPoll = new XMLHttpRequest() // kept: one object for good
 				scUiPoll.onreadystatechange = scUiPollReply
 			}
 			if (scUiPoll.readyState !== 0 && scUiPoll.readyState !== 4) {
@@ -6327,6 +8672,9 @@ SERVICES_MAIN = """
 			if (typeof scUiWriteGen !== "undefined") scUiPollGen = scUiWriteGen
 			if (typeof root !== "undefined" && root) root.scUiPollEpochGen = root.scUiEpochGen || 0
 			scUiPoll.open("GET", "http://127.0.0.1:8080/v1/enginex/ui")
+			if (typeof scUiPoll.setRequestHeader === "function" && typeof scUiEtag !== "undefined" && scUiEtag && !scScopePending && scUiPollScope === scScope && Date.now() - scUiAppliedAt < 30000 && !(typeof root !== "undefined" && root && root.scPendingTap)) {
+				scUiPoll.setRequestHeader("If-None-Match", scUiEtag)
+			}
 			scUiPoll.send()
 			return
 		}
@@ -6334,6 +8682,7 @@ SERVICES_MAIN = """
 		const fxChange = query && (query.indexOf("fxUnit=") === 0 || query.indexOf("fxMode=") === 0)
 		if (query && !scopeChange && !fxChange && typeof scUiQueue !== "undefined") {
 			scUiWriteGen++
+			if (typeof scUiEtag !== "undefined") scUiEtag = ""
 			if (typeof scApplyQuery === "function") scApplyQuery(query)
 			const eq = query.indexOf("=")
 			const canCoalesce = !done && !onSend && eq > 0 && query.indexOf("&") < 0 && scUiQueue.length > 0 && !scUiQueue[scUiQueue.length - 1].done && !scUiQueue[scUiQueue.length - 1].onSend
@@ -6499,11 +8848,66 @@ SERVICES_MAIN = """
 	property int scUsbPrepareDone: 0
 	property int scUsbPrepareTotal: 0
 	property string scUsbPrepareError: ""
+	property string scUsbPrepareMount: "" // the preparing drive's mount point: its Source list row's id (role 257)
+	property real scUsbPrepareUpdatedAt: 0 // the service last confirmed scUsbPreparing (an applied reply, a 304 or an unchanged digest)
+	property real scUsbPrepareBlockSince: 0 // the current loading/publishing stretch began
+	property int scUsbPrepareExpiryTick: 0
+	// Polls run every 3 s while preparing and scCall resends one that hangs after 10 s, so a live
+	// service confirms at least every ~13 s: 15 s is five missed polls and still frees the row soon
+	// after stream-sync stops answering (it drops its own status after 30 s).
+	readonly property int scUsbPrepareFreshnessMs: 15000
+	// Last resort against a service that never leaves loading/publishing: rb-bridge's remount gives the
+	// remove 15 s, Engine's handles 10 s and the mount (fsck plus the 20 s mount hook) 60 s, and an
+	// import's own publishing note lasts at most the 30 s the service keeps a status (#301).
+	readonly property int scUsbPrepareBlockMaxMs: 180000
+	function scUsbPrepareBlocks(state) { return state === "loading" || state === "publishing" }
+	function scUsbPrepareBlocking() { return scUsbPreparing && scUsbPrepareBlocks(scUsbPrepareState) }
+	// scApply took a reply: it confirms the state, and a loading/publishing stretch starts or goes on.
+	// Another drive's preparation is a new stretch.
+	function scUsbPrepareStamp(wasBlocking, mount) {
+		const now = Date.now(), sameDrive = scUsbPreparePath(mount) === scUsbPreparePath(scUsbPrepareMount)
+		scUsbPrepareMount = scUsbPreparing ? String(mount || "") : ""
+		scUsbPrepareUpdatedAt = scUsbPreparing ? now : 0
+		if (!scUsbPrepareBlocking()) scUsbPrepareBlockSince = 0
+		else if (!wasBlocking || !sameDrive || scUsbPrepareBlockSince <= 0 || scUsbPrepareBlockSince > now) scUsbPrepareBlockSince = now
+		scUsbPrepareExpiryTick++
+	}
+	// The service still reports the state this UI holds: keep its block fresh.
+	function scUsbPrepareConfirm() {
+		if (!scUsbPreparing) return
+		const now = Date.now()
+		scUsbPrepareUpdatedAt = now
+		if (scUsbPrepareBlockSince > now) scUsbPrepareBlockSince = now // the wall clock went back
+		scUsbPrepareExpiryTick++
+	}
+	// Only the short loading/publishing handoff blocks; waiting and importing keep the old library usable.
+	// A clock that went back counts as expired: the row must never stay blocked for good.
+	// A status that names no drive (an older service) blocks nothing rather than every row.
+	function scUsbSourceInputIsBlocked() {
+		if (!scUsbPreparing || !scUsbPrepareMount || !scUsbPrepareBlocks(scUsbPrepareState) || root.scUsbPrepareExpiryTick < 0) return false
+		const now = Date.now(), age = now - scUsbPrepareUpdatedAt, held = now - scUsbPrepareBlockSince
+		return scUsbPrepareUpdatedAt > 0 && age >= 0 && age < scUsbPrepareFreshnessMs &&
+			scUsbPrepareBlockSince > 0 && held >= 0 && held < scUsbPrepareBlockMaxMs
+	}
+	readonly property bool scUsbSourceInputBlocked: scUsbSourceInputIsBlocked()
+	function scUsbPreparePath(p) {
+		let s = String(p || "")
+		while (s.length > 1 && s[s.length - 1] === "/") s = s.slice(0, -1)
+		return s
+	}
+	// Only the row of the drive being prepared: another drive, a Link source and streaming stay tappable (B2B).
+	function scUsbSourceRowBlocked(id) {
+		return root.scUsbSourceInputBlocked && scUsbPreparePath(id) !== "" && scUsbPreparePath(id) === scUsbPreparePath(root.scUsbPrepareMount)
+	}
 	readonly property var scBrowseProp: Planck.getProperty("/GUI/ShowBrowseView")
 	function scBrowserVisible() {
 		return !!(root.scBrowseProp && root.scBrowseProp.translator && root.scBrowseProp.translator.state) ||
 			!!(typeof PlanckGUI !== "undefined" && PlanckGUI.views && PlanckGUI.views.sourceScreenView && PlanckGUI.views.sourceScreenView.visible)
 	}
+	Connections { target: root.scBrowseProp ? root.scBrowseProp.translator : null; ignoreUnknownSignals: true; function onStateChanged() { if (target && target.state) root.scNotifyUIBusy("browse") } }
+	Connections { target: root.scTr("/GUI/Decks/Deck/Layer"); ignoreUnknownSignals: true; function onIndexChanged() { root.scNotifyUIBusy("layer") } }
+	Connections { target: root.scTr("/GUI/Decks/DeckLeft/Layer"); ignoreUnknownSignals: true; function onIndexChanged() { root.scNotifyUIBusy("layer") } }
+	Connections { target: root.scTr("/GUI/Decks/DeckRight/Layer"); ignoreUnknownSignals: true; function onIndexChanged() { root.scNotifyUIBusy("layer") } }
 	// Digits in groups of three. Not a zero-width global replace: Qt 6.7.2's V4 engine puts the separator in twice for that ("6,,031").
 	function scFormatCount(n) {
 		const s = "" + (n > 0 ? (n - (n % 1)) : 0)
@@ -6513,16 +8917,18 @@ SERVICES_MAIN = """
 		return out
 	}
 	function scUsbLoadingText() {
-		if (root.scUsbPrepareError) return root.scT(root.scUsbPrepareError)
+		// The newer models' card slot is a USB reader inside, so an SD card there looks like a stick to the service (discussion 554):
+		// no word for either kind.
+		if (root.scUsbPrepareError) return root.scT(String(root.scUsbPrepareError).replace(/^(USB|SD card) conversion /, "Loading "))
 		// A first import too large for the mount goes on after it, and a remount opens it (#301);
 		// Waiting keeps the existing banner visible until publication is safe.
 		if (root.scUsbPrepareState === "publishing") return root.scT("Opening rekordbox library…")
 		if (root.scUsbPrepareState === "waiting") return root.scT("Waiting for other decks to finish…")
-		const base = root.scUsbPrepareState === "importing" ? root.scT("Importing rekordbox library…") :
-			root.scUsbPrepareKind === "sd" ? root.scT("Loading SD card…") : root.scT("Loading USB…")
+		const base = root.scUsbPrepareState === "importing" ? root.scT("Importing rekordbox library…") : root.scT("Loading…")
 		if (root.scUsbPrepareTotal > 0) return base + " (" + root.scFormatCount(root.scUsbPrepareDone) + " / " + root.scFormatCount(root.scUsbPrepareTotal) + ")"
 		return base
 	}
+	Timer { interval: 1000; repeat: true; running: root.scUsbPreparing; onTriggered: root.scUsbPrepareExpiryTick++ }
 	Timer { interval: 2000; repeat: true; running: root.scUsbPreparing && root.scBrowserVisible(); onTriggered: root.scCall() }
 	property var scUiPoll: null
 	property int scScopePending: 0
@@ -6530,7 +8936,66 @@ SERVICES_MAIN = """
 	property string scUiPollScope: ""
 	property real scUiPollAt: 0
 	property string scUiDigest: ""
+	property string scUiEtag: ""
 	property real scUiAppliedAt: 0
+	property real scUiBusyAt: 0
+	property var scUiBusyXhr: null
+	function scApplyPerformanceMode(mode) {
+		const cur = scPerformanceMode || "standard"
+		if (mode === cur) return
+		const needRestart = mode === "minimal" || mode === "ultra" || cur === "minimal" || cur === "ultra"
+		if (needRestart) scRestartCall("performanceMode=" + mode)
+		else scCall("performanceMode=" + mode)
+	}
+	// Short line for a feature the level has paused; empty on Standard.
+	function scPausedText() {
+		const m = scPerformanceMode
+		if (m !== "club" && m !== "minimal" && m !== "ultra") return ""
+		return scT(m === "club" ? "Paused by Performance Mode (Club)" : m === "minimal" ? "Paused by Performance Mode (Minimal)" : "Paused by Performance Mode (Ultra)")
+	}
+	// A level that pauses features asks first; Standard switches back at once. Cancel, or a prompt that cannot be shown, keeps the level.
+	function scSetPerformanceMode(mode) {
+		const cur = scPerformanceMode || "standard"
+		if (mode === cur) return
+		if (mode !== "club" && mode !== "minimal" && mode !== "ultra") { scApplyPerformanceMode(mode); return }
+		const keep = function() { scPerformanceMode = ""; scPerformanceMode = cur }
+		const title = scT(mode === "club" ? "Switch to Club?" : mode === "minimal" ? "Switch to Minimal?" : "Switch to Ultra?")
+		const first = scT(mode === "club" ? "Downloads, Stems, Live Stream, EngineX streaming and sign-ins, library analysis and Mods pause." : mode === "minimal" ? "Same as Club, and the EngineX extras on screen are hidden." : "The stock Engine screen. Bluetooth and SoundSwitch are off.")
+		const second = scT(mode === "ultra" ? "Engine restarts." : "USB/SD, rekordbox, Pro DJ Link and Engine Link keep working.")
+		const sep = scLang === "zh-Hans" || scLang === "zh-Hant" ? "" : "\\n"
+		const message = first + sep + second + sep + scT("Switch back any time in Settings → Device → Performance Mode.")
+		try {
+			let p = PlanckGUI.views.prompts.post({
+				id: "EngineXPerformanceConfirm",
+				type: Prompt.Info,
+				title: title,
+				options: [
+					{text: scT("Cancel"), role: Prompt.RejectRole},
+					{text: scT("Switch"), role: Prompt.AcceptRole}
+				]
+			})
+			if (!p || !p.finished || typeof p.finished.connect !== "function")
+				throw new Error("performance prompt unavailable")
+			p.message = message
+			p.finished.connect(function(role) {
+				if (role === Prompt.AcceptRole) scApplyPerformanceMode(mode)
+				else keep()
+			})
+		} catch (e) {
+			console.warn("EngineX: Performance Mode confirmation failed, keeping " + cur + ":", e)
+			keep()
+		}
+	}
+	function scNotifyUIBusy(kind) {
+		if (scPerformanceMode === "ultra") return
+		const now = Date.now()
+		if (now - scUiBusyAt < 800) return
+		scUiBusyAt = now
+		if (!scUiBusyXhr) scUiBusyXhr = new XMLHttpRequest() // kept: one object for good
+		else if (scUiBusyXhr.readyState !== 0 && scUiBusyXhr.readyState !== 4) return
+		scUiBusyXhr.open("POST", "http://127.0.0.1:8080/v1/enginex/ui-busy?kind=" + encodeURIComponent(kind || "browse"))
+		scUiBusyXhr.send()
+	}
 	property string scClientId: "qml-" + Date.now() + "-" + Math.floor(Math.random() * 1000000)
 	property int scUiWriteSeq: 0
 	property int scUiAppliedSeq: 0
@@ -6610,29 +9075,63 @@ SERVICES_MAIN = """
 			const val = decodeURIComponent(parts[i].slice(eq + 1))
 			const on = val === "1" || val === "true"
 			if (key === "lang" && val) scLang = val
+			else if (key === "keyboardLayout" && val && scKeyboardLayoutId(val) && scKeyboardLayoutHas(val)) scKeyboardLayout = val
 			else if (key === "waveform" && val) scWave = val
 			else if (key === "quality" && val) scQuality = val
 			else if (key === "neteaseMode" && val) scNeteaseMode = val
 			else if (key === "spotifySource" && val) scSpotifySource = val
 			else if (key === "stemsTarget" && val) scStemsTarget = val
+			else if (key === "stemsQuality") scStemsQuality = val === "high" ? "high" : "standard"
+			else if ((key === "performanceMode" || key === "performance_mode") && ["standard", "club", "minimal", "ultra"].indexOf(val) >= 0) scPerformanceMode = val
 			else if (key === "broadcast") scBroadcastOn = on
+			else if (key === "soundSwitchQuickAccess") scSoundSwitchQuickAccess = on
 			else if (key === "prolinkShare") scProlinkShare = on
 			else if (key === "remoteLoad") scRemoteLoad = on
 			else if (key === "bpmDecimals") scBpmDecimals = parseInt(val) === 1 ? 1 : 2
 			else if (key === "restoreBpmOnUnsync") scRestoreBpmOnUnsync = on
+			else if (key === "glideToOriginal") scGlideToOriginal = on
+			else if (key === "glideRate") { const r = parseFloat(val); if (scGlideRates.indexOf(r) >= 0) scGlideRate = r }
 			else if (key === "masterLimiter") scMasterLimiter = on
 			else if (key === "autoGain") scAutoGain = on
+			else if (key === "outputEq") scOutputEq = on
+			else if (key === "outputEqBooth") scOutputEqBooth = on
+			else if (key === "outputEqLow") scOutputEqLow = parseInt(val) || 0
+			else if (key === "outputEqMid") scOutputEqMid = parseInt(val) || 0
+			else if (key === "outputEqHigh") scOutputEqHigh = parseInt(val) || 0
+			else if (key === "headphoneGain") scHeadphoneGain = parseInt(val) || 0
+			else if (key === "micFx") scMicFx = ["reverb", "echo"].indexOf(val) >= 0 ? val : "off"
+			else if (key === "micFxAmount") scMicFxAmount = parseInt(val) || 0
+			else if (key === "micFxBeats" && val) scMicFxBeats = val
+			else if (key === "micFx2") scMic2Fx = ["off", "reverb", "echo"].indexOf(val) >= 0 ? val : "same"
+			else if (key === "micFx2Amount") scMic2FxAmount = parseInt(val) || 0
+			else if (key === "micEchoBeats") scMicEchoBeats = ["0.25", "0.5", "0.75", "1"].indexOf(val) >= 0 ? val : "off"
+			else if (key === "autoMix") scAutoMix = on
+			else if (key === "autoMixSync") scAutoMixSync = on
+			else if (key === "autoMixBars") scAutoMixBars = [2, 4, 8].indexOf(parseInt(val)) >= 0 ? parseInt(val) : 4
+			else if (key === "autoMixReturn") scAutoMixReturn = on
+			else if (key === "autoMixReturnBars") scAutoMixReturnBars = [4, 8, 16].indexOf(parseInt(val)) >= 0 ? parseInt(val) : 16
+			else if (key === "trackGain") scTrackGain = ["off", "0", "-3", "-6"].indexOf(val) >= 0 ? val : "off"
 			else if (key === "phonoA" || key === "phono_a") scPhonoA = scIsPlayerBoard ? (val || "line") : "line"
 			else if (key === "phonoB" || key === "phono_b") scPhonoB = scIsPlayerBoard ? (val || "line") : "line"
+			else if (key === "dvsDeck1" || key === "dvs_deck1") scDvsDeck1 = scDvsNormalize(val)
+			else if (key === "dvsStart1") scDvsStart1 = scDvsStartNormalize(val)
+			else if (key === "dvsDeck2" || key === "dvs_deck2") scDvsDeck2 = scDvsNormalize(val)
+			else if (key === "dvsStart2") scDvsStart2 = scDvsStartNormalize(val)
+			else if (key === "dvsDeck3" || key === "dvs_deck3") scDvsDeck3 = scDvsNormalize(val)
+			else if (key === "dvsStart3") scDvsStart3 = scDvsStartNormalize(val)
+			else if (key === "dvsDeck4" || key === "dvs_deck4") scDvsDeck4 = scDvsNormalize(val)
+			else if (key === "dvsStart4") scDvsStart4 = scDvsStartNormalize(val)
 			else if (key === "upfaderEcho") {
 				scUpfaderEcho = on
-				if (scHasMixer && scTransitionFxView && !!scTransitionFxView.enabled !== on)
+				if (scHasMixer && !scHasHardwareFaderFxButtons && scTransitionFxView && !!scTransitionFxView.enabled !== on)
 					scTransitionFxView.enabled = on
 			}
 			else if (key === "stemsEqMode") scStemsEqMode = on
+			else if (key === "eqModeBadges") scEqModeBadges = on
 			else if (key === "instantStems") scInstantStems = on
 			else if (key === "fxOffOnLoad") scFxOffOnLoad = on
 			else if (key === "hotCueParameterStems") scHotCueParameterStems = on
+			else if (key === "stemsFx") scStemsFx = on
 			else if (key === "pioneerFx") scPioneerFx = val || "off"
 			else if (key === "colorFxSlot") { if (["all", "per_sweep", "filter", "noise", "echo", "wash", "reverb"].indexOf(val) >= 0) scColorFxSlot = val }
 			else if (/^pioneerFx(Filter|Noise|Echo|Wash|Reverb)$/.test(key)) scSetCfxOverride(key.slice(9).toLowerCase(), val)
@@ -6640,6 +9139,11 @@ SERVICES_MAIN = """
 			else if (key === "fxTimeMs") scFxMsApply(scFxTimeMode, val)
 			else if (key === "fxSelectTimeoutMs") { const t = parseInt(val); if (!isNaN(t) && [0, 1500, 3000, 5000, 8000].indexOf(t) >= 0) scFxSelectTimeoutMs = t }
 			else if (key === "fxKnobStep") { const s = parseInt(val); if (!isNaN(s) && [1, 2, 3, 4, 6].indexOf(s) >= 0) scFxKnobStep = s }
+			else if (key === "reverbOffTail" || key === "reverb_off_tail") { if (["off", "5-8s", "8-12s", "follow"].indexOf(val) >= 0) scReverbOffTail = val }
+			else if (key === "jogNudgeCurve" || key === "jog_nudge_curve") { if (["stock", "cdj"].indexOf(val) >= 0) scNudgeCurve = scIsPlayerBoard ? val : "stock" }
+			else if (key === "jogNudgeMax" || key === "jog_nudge_max") { if (["100", "150", "200"].indexOf(val) >= 0) scNudgeMax = scIsPlayerBoard ? val : "100" }
+			else if (key === "srcMode" || key === "src_mode") { if (["sinc", "cubic", "direct"].indexOf(val) >= 0) scSrcMode = scIsPlayerBoard ? val : "sinc" }
+			else if (key === "trackSound") { if (["clean", "stock"].indexOf(val) >= 0) scTrackSound = val }
 			else if (key === "beatJumpPads") scBeatJumpPads = on
 			else if (key === "pitchBendBeatJump") scPitchBendBeatJump = on
 			else if (key === "fineTempoMode") scFineTempoMode = on
@@ -6661,7 +9165,11 @@ SERVICES_MAIN = """
 			else if (key === "consoleDecks") scShowConsole = scIsPlayerBoard && scFourDeckOn && on
 			else if (key === "shareDecks") scShareDecks = scIsPlayerBoard && on
 			else if (key === "rbLibraryView" && val) scRbLibraryView = val
+			else if (key === "readOnlyMedia" && val !== "") scReadOnlyMedia = scNormalizeReadOnlyMedia(val)
+			else if (key === "profileLoadMode" && ["ask", "always_yes", "always_no"].indexOf(val) >= 0) scProfileLoadMode = val
+			else if (key === "apfsShadow") scApfsShadow = on
 			else if (key === "analyzer" && (val === "beatgridx" || val === "engine")) scAnalyzer = val
+			else if (key === "analyzePlaylist") scAnalyzeButtons = on
 			else if (key === "aiBeatgrid") scAnalyzer = on ? "beatgridx" : "engine"
 			else if (key === "searchFields" || key === "search_fields") {
 				if (typeof scNormalizeSearchFields === "function") {
@@ -6706,9 +9214,10 @@ SERVICES_MAIN = """
 				if (["slip", "beatjump", "off"].indexOf(val) >= 0) root.scDeckBarAction = val
 			}
 			else if (key === "rollHideTriplets") root.scRollHideTriplets = on
+			else if (key === "beatFxHidden") root.scBeatFxHidden = val ? val.split(",").map(x => x.trim()).filter(Boolean) : []
 			else if (key.indexOf("padModeSlot") === 0 && key.length === 12) {
 				const idx = parseInt(key.slice(11)) - 1
-				const valid = ["Default", "CUES", "LOOPS", "AUTO", "ROLL", "SLICER", "FIXED", "SAMPLER", "STEMS", "BEAT_JUMP"]
+				const valid = root.scPadModeSlotAll
 				if (idx >= 0 && idx < 4 && valid.indexOf(val) >= 0) {
 					const next = (root.scPadModeSlots && root.scPadModeSlots.length === 4 ? root.scPadModeSlots : ["Default", "Default", "Default", "Default"]).slice()
 					next[idx] = val
@@ -6716,7 +9225,7 @@ SERVICES_MAIN = """
 				}
 			}
 			else if (key === "padModeSlots" && val) {
-				const valid = ["Default", "CUES", "LOOPS", "AUTO", "ROLL", "SLICER", "FIXED", "SAMPLER", "STEMS", "BEAT_JUMP"]
+				const valid = root.scPadModeSlotAll
 				const pm = val.split(",").map(s => s.trim()).filter(Boolean)
 				if (pm.length === 4 && pm.every(m => valid.indexOf(m) >= 0)) root.scPadModeSlots = pm
 			}
@@ -6991,8 +9500,23 @@ SERVICES_MAIN = """
 		x.send()
 	}
 	function scUiPollReply() {
-		if (scUiPoll.readyState !== 4 || scUiPoll.status !== 200) return
+		if (scUiPoll.readyState !== 4) return
+		if (scUiPoll.status === 304) {
+			if (typeof scUiPending !== "undefined" && (scUiPending > 0 || scUiPollGen !== scUiWriteGen)) return
+			if (typeof scUiDigest !== "undefined" && !scUiDigest) {
+				if (typeof scUiEtag !== "undefined") scUiEtag = ""
+				return
+			}
+			// The ETag is the body's digest: a 304 for the body applied last re-confirms its USB preparation.
+			if (typeof scUiEtag !== "undefined" && String(scUiEtag).split('"').join("") === scUiDigest && typeof scUsbPrepareConfirm === "function") scUsbPrepareConfirm()
+			scEnsureTidal(); if (typeof scDeckClockWatch === "function") scDeckClockWatch(); return
+		}
+		if (scUiPoll.status !== 200) return
 		if (typeof scUiPending !== "undefined" && (scUiPending > 0 || scUiPollGen !== scUiWriteGen)) return
+		if (typeof scUiEtag !== "undefined" && typeof scUiPoll.getResponseHeader === "function") {
+			const et = String(scUiPoll.getResponseHeader("ETag") || "").trim()
+			if (et) scUiEtag = et
+		}
 		const scopeStripped = !!(scScopePending || scUiPollScope !== scScope)
 		const _rp = typeof root !== "undefined" && root ? root : null
 		const reqEpochGen = _rp ? (_rp.scUiPollEpochGen || 0) : 0
@@ -7027,6 +9551,7 @@ SERVICES_MAIN = """
 		const digest = scUiPoll.getResponseHeader("X-UI-Digest") || "", now = Date.now()
 		if (!scopeStripped && !needTapSync && !epochChanged && digest && digest === scUiDigest && now - scUiAppliedAt < 30000 && (!revEnforced || (hdrRev > 0 && hdrRev >= (_rp.scUiRev || 0)))) {
 			if (revEnforced) { _rp.scUiLowPollCount = 0; _rp.scUiLowPollLast = 0 }
+			if (typeof scUsbPrepareConfirm === "function") scUsbPrepareConfirm()
 			scEnsureTidal(); if (typeof scDeckClockWatch === "function") scDeckClockWatch(); return
 		}
 		const prevScope = scScope
@@ -7126,6 +9651,8 @@ SERVICES_MAIN = """
 		else if ((_rp && _rp.scPendingTap) || sfRetry || !hasSources || !hasLogin) { scUiDigest = "" }
 	}
 	function scApply(v) {
+		// Guarded: the stamps live beside the gate, and a caller without them still applies the reply.
+		const prepWasBlocking = typeof scUsbPrepareStamp === "function" && scUsbPrepareBlocking()
 		scUsbPreparing = !!v.usbPreparing
 		const up = v.usbPrepare || null
 		scUsbPrepareKind = (up && up.kind) ? String(up.kind) : "usb"
@@ -7133,6 +9660,7 @@ SERVICES_MAIN = """
 		scUsbPrepareDone = (up && up.done) ? Number(up.done) : 0
 		scUsbPrepareTotal = (up && up.total) ? Number(up.total) : 0
 		scUsbPrepareError = (up && up.state === "error" && up.error) ? String(up.error) : ""
+		if (typeof scUsbPrepareStamp === "function") scUsbPrepareStamp(prepWasBlocking, (up && typeof up.mount === "string") ? up.mount : "")
 		if (v.fxSelectorAvailable !== undefined) {
 			scFxMasterBypassed = !!v.fxSelectorAvailable
 			scFxSelectorAvailable = scFxMasterBypassed && (Config.audio.fx.hasDJFx || Config.audio.fx.hasNHFx)
@@ -7140,13 +9668,30 @@ SERVICES_MAIN = """
 		if (v.colorFxAvailable !== undefined) scColorFxAvailable = !!v.colorFxAvailable
 		scEnsureTidal()
 		if (v.version) scVersion = v.version
+		if (v.version) scRelease = String(v.release || "")
 		if (v.buildTag !== undefined) scBuildTag = String(v.buildTag || "")
 		if (v.language) scLang = v.language
+		if (typeof scModsOffCheck === "function") scModsOffCheck(v)
+		const incomingKeyboardLayouts = v && Array.isArray(v.keyboardLayouts) ? v.keyboardLayouts : null
+		if (incomingKeyboardLayouts) {
+			let ids = []
+			for (let i = 0; i < incomingKeyboardLayouts.length; i++) {
+				const id = scKeyboardLayoutId(incomingKeyboardLayouts[i])
+				if (id && ids.indexOf(id) < 0) ids.push(id)
+			}
+			if (ids.indexOf("en_US") < 0) ids.unshift("en_US")
+			root.scKeyboardLayouts = ids
+		}
+		const keyboardLayouts = scKeyboardLayoutList()
+		if (v.keyboardLayout && scKeyboardLayoutHas(v.keyboardLayout)) scKeyboardLayout = v.keyboardLayout
+		else if (typeof scKeyboardLayout !== "string" || !scKeyboardLayoutHas(scKeyboardLayout)) scKeyboardLayout = "en_US"
 		if (v.waveform) scWave = v.waveform
 		scQuality = v.quality || "flac"
 		scNeteaseMode = v.neteaseMode || "official"
 		scSpotifySource = v.spotifySource || "auto"
 		scStemsTarget = v.stemsTarget || "official"
+		scStemsQuality = v.stemsQuality === "high" ? "high" : "standard"
+		if (v.performanceMode !== undefined) scPerformanceMode = ["standard", "club", "minimal", "ultra"].indexOf(String(v.performanceMode)) >= 0 ? String(v.performanceMode) : "standard"
 		scUpdateRepo = v.githubRepo || scUpdateRepo
 		if (v.accessCode) scAccessCode = v.accessCode
 		if (v.consoleUrl !== undefined) scConsoleUrl = v.consoleUrl || ""
@@ -7155,8 +9700,41 @@ SERVICES_MAIN = """
 		scLanStems = root.scLanStemsLine ? root.scLanStemsLine(root.scLanStemsInfo, scLang) : ""
 		scMasterLimiter = !!v.masterLimiter
 		scAutoGain = !!v.autoGain
+		scOutputEq = !!v.outputEq
+		scOutputEqBooth = !!v.outputEqBooth
+		if (typeof scSlidePending === "undefined" || !Object.keys(scSlidePending).length) { // not under the DJ's finger
+			scOutputEqLow = v.outputEqLow || 0
+			scOutputEqMid = v.outputEqMid || 0
+			scOutputEqHigh = v.outputEqHigh || 0
+			scHeadphoneGain = v.headphoneGain || 0
+			scMicFxAmount = v.micFxAmount === undefined ? 50 : v.micFxAmount
+			scMic2FxAmount = v.micFx2Amount === undefined ? 50 : v.micFx2Amount
+		}
+		scMicFx = ["reverb", "echo"].indexOf(String(v.micFx)) >= 0 ? String(v.micFx) : "off"
+		scMicFxBeats = String(v.micFxBeats || "0.5")
+		scMic2Fx = ["off", "reverb", "echo"].indexOf(String(v.micFx2)) >= 0 ? String(v.micFx2) : "same"
+		scMicEchoBeats = ["0.25", "0.5", "0.75", "1"].indexOf(String(v.micEchoBeats)) >= 0 ? String(v.micEchoBeats) : "off"
+		scTrackGain = ["off", "0", "-3", "-6"].indexOf(String(v.trackGain)) >= 0 ? String(v.trackGain) : "off"
+		scTrackGainLive = v.trackGainLive !== false
+		scAutoMixMod = !!v.autoMixMod
+		scAutoMixSync = v.autoMixSync !== false
+		scAutoMixBars = [2, 4, 8].indexOf(Number(v.autoMixBars)) >= 0 ? Number(v.autoMixBars) : 4
+		scAutoMixReturn = v.autoMixReturn !== false
+		scAutoMixReturnBars = [4, 8, 16].indexOf(Number(v.autoMixReturnBars)) >= 0 ? Number(v.autoMixReturnBars) : 16
+		if (v.autoMix && !scAutoMix && scAutoMixKnown && scAmContinue) scAmContinue.state = true // chosen in the Web Console: it stands on Continue
+		scAutoMix = !!v.autoMix
+		scAutoMixKnown = true
+		scTrackGainWatch = !!v.trackGainWatch
 		scPhonoA = scIsPlayerBoard ? (v.phonoA || "line") : "line"
 		scPhonoB = scIsPlayerBoard ? (v.phonoB || "line") : "line"
+		if (v.dvsDeck1 !== undefined) scDvsDeck1 = scDvsNormalize(v.dvsDeck1)
+		if (v.dvsStart1 !== undefined) scDvsStart1 = scDvsStartNormalize(v.dvsStart1)
+		if (v.dvsDeck2 !== undefined) scDvsDeck2 = scDvsNormalize(v.dvsDeck2)
+		if (v.dvsStart2 !== undefined) scDvsStart2 = scDvsStartNormalize(v.dvsStart2)
+		if (v.dvsDeck3 !== undefined) scDvsDeck3 = scDvsNormalize(v.dvsDeck3)
+		if (v.dvsStart3 !== undefined) scDvsStart3 = scDvsStartNormalize(v.dvsStart3)
+		if (v.dvsDeck4 !== undefined) scDvsDeck4 = scDvsNormalize(v.dvsDeck4)
+		if (v.dvsStart4 !== undefined) scDvsStart4 = scDvsStartNormalize(v.dvsStart4)
 		if (Array.isArray(v.featuresOff)) scFeaturesOff = v.featuresOff
 		if (v.shadowPausedFollow !== undefined) scHookFollows = v.shadowPausedFollow === true
 		scAutoAnalyze = !!v.autoAnalyze
@@ -7165,7 +9743,10 @@ SERVICES_MAIN = """
 		scProlinkShare = !!v.prolinkShare
 		scPlayer = !!v.player
 		scDeckClock = !!v.deckClock
+		scMaestroMod = v.maestroMod || ""
+		if (typeof scModTilesApply === "function") scModTilesApply(v.modTiles)
 		scFourDeckRole = scIsPlayerBoard && v.fourDeckWaveform ? (v.fourDeckRoleActive || "") : ""
+		if (typeof scSamplerOutput === "function") scSamplerOutput() // a list left by a power cut in the other layout
 		if (typeof scDeckClockWatch === "function") scDeckClockWatch()
 		scFourDeckOn = scIsPlayerBoard && !!v.fourDeckWaveform
 		scConsoleLine = scConsoleLineBoard && !!v.consoleLineView
@@ -7175,7 +9756,13 @@ SERVICES_MAIN = """
 		if (scViewReady && typeof scSyncLinkedWaveforms === "function") scSyncLinkedWaveforms("apply")
 		scShadowMode = v.shadowMode || "auto"
 		scRbLibraryView = v.rbLibraryView || "folders"
+		if (v.readOnlyMedia !== undefined) scReadOnlyMedia = scNormalizeReadOnlyMedia(v.readOnlyMedia)
+		else if (v.read_only_media !== undefined) scReadOnlyMedia = scNormalizeReadOnlyMedia(v.read_only_media)
+		if (v.profileLoadMode !== undefined && ["ask", "always_yes", "always_no"].indexOf(String(v.profileLoadMode)) >= 0)
+			scProfileLoadMode = String(v.profileLoadMode)
+		scApfsShadow = !!v.apfsShadow
 		scAnalyzer = v.analyzer === "beatgridx" ? "beatgridx" : "engine"
+		scAnalyzeButtons = !!v.analyzePlaylist
 		scKeepPlayhead(v.playhead || 0)
 		if (typeof scSyncSearchFields === "function") {
 			if (v && v.searchFields !== undefined) scSyncSearchFields(v.searchFields)
@@ -7189,16 +9776,23 @@ SERVICES_MAIN = """
 		scTidalSynthetic = !!v.tidalSynthetic
 		if (v.scope !== undefined) scScope = v.scope
 		scRekordboxName = v.rekordboxName || ""
+		// #579: not while a choice made here is on its way to the gateway: this answer may be from before it.
+		if (v.streamSortRole !== undefined && typeof scStreamSortRole !== "undefined" && typeof scSortWant !== "undefined" && !Object.keys(scSortWant).length) {
+			scStreamSortRole = v.streamSortRole
+			scStreamSortOrder = v.streamSortOrder === "desc" ? "desc" : "asc"
+		}
 		scWebdavOn = !!v.webdavOn
 		scNasOn = !!v.nasOn
 		if (JSON.stringify(v.webdav || []) !== JSON.stringify(scWebdav)) scWebdav = v.webdav || []
 		if (JSON.stringify(v.nas || []) !== JSON.stringify(scNasServers)) scNasServers = v.nas || []
 		if (JSON.stringify(v.linkedServers || []) !== JSON.stringify(scLinkedServers)) scLinkedServers = v.linkedServers || []
 		scBroadcastOn = !!v.broadcastEnabled
+		if (v.autoTracklist !== undefined) scAutoTracklist = !!v.autoTracklist
+		else if (v.auto_tracklist !== undefined) scAutoTracklist = v.auto_tracklist === "1" || v.auto_tracklist === 1 || v.auto_tracklist === true
 		scInstantStems = !!v.instantStems
 		const prevUpfaderEcho = scUpfaderEcho
 		scUpfaderEcho = !!v.upfaderEcho
-		if (scHasMixer && scTransitionFxView && (!scUiLoaded || scUpfaderEcho !== prevUpfaderEcho)) {
+		if (scHasMixer && !scHasHardwareFaderFxButtons && scTransitionFxView && (!scUiLoaded || scUpfaderEcho !== prevUpfaderEcho)) {
 			if (!!scTransitionFxView.enabled !== scUpfaderEcho)
 				scTransitionFxView.enabled = scUpfaderEcho
 		}
@@ -7208,6 +9802,8 @@ SERVICES_MAIN = """
 			scOutputWave = !!v.outputWaveform
 			if (v.cueCountdown !== undefined) scCueCountdown = !!v.cueCountdown
 			else if (v.cue_countdown !== undefined) scCueCountdown = v.cue_countdown !== "0" && v.cue_countdown !== 0 && v.cue_countdown !== false
+			if (v.pauseHiddenWaveforms !== undefined) scPauseHiddenWaveforms = !!v.pauseHiddenWaveforms
+			if (v.trackArrows !== undefined) scTrackArrows = !!v.trackArrows
 			if (v.driveProtect !== undefined) scDriveProtect = !!v.driveProtect
 			else if (v.drive_protect !== undefined) scDriveProtect = v.drive_protect !== "0" && v.drive_protect !== 0 && v.drive_protect !== false
 			if (v.transitionHints !== undefined) scTransitionHints = !!v.transitionHints
@@ -7219,6 +9815,10 @@ SERVICES_MAIN = """
 			else if (v.browser_dual_column !== undefined) scDualColumn = v.browser_dual_column === "1" || v.browser_dual_column === 1 || v.browser_dual_column === true
 			if (v.tracklistWaveform !== undefined) scTracklistWaveform = !!v.tracklistWaveform
 			else if (v.tracklist_waveform !== undefined) scTracklistWaveform = v.tracklist_waveform === "1" || v.tracklist_waveform === 1 || v.tracklist_waveform === true
+			if (v.tapWaveformToPreview !== undefined) scTapWaveformToPreview = !!v.tapWaveformToPreview
+			else if (v.tap_waveform_preview !== undefined) scTapWaveformToPreview = v.tap_waveform_preview === "1" || v.tap_waveform_preview === 1 || v.tap_waveform_preview === true
+			if (v.soundSwitchQuickAccess !== undefined) scSoundSwitchQuickAccess = !!v.soundSwitchQuickAccess
+			else if (v.sound_switch_quick_access !== undefined) scSoundSwitchQuickAccess = v.sound_switch_quick_access === "1" || v.sound_switch_quick_access === 1 || v.sound_switch_quick_access === true
 			if (v.syncGuardPct !== undefined) scSyncGuardPct = parseInt(v.syncGuardPct) || 0
 			else if (v.sync_guard_pct !== undefined) scSyncGuardPct = parseInt(v.sync_guard_pct) || 0
 			if (v.stagelinqTimeout !== undefined) scStagelinqTimeout = parseInt(v.stagelinqTimeout) || 5
@@ -7236,11 +9836,15 @@ SERVICES_MAIN = """
 			else if (v.led_brightness !== undefined) { const brt = parseInt(v.led_brightness) || 100; scLedBrightness = brt; if (typeof scLedBrightnessSaved !== "undefined") scLedBrightnessSaved = brt }
 			if (v.uiScale !== undefined) scUIScale = parseInt(v.uiScale) || 100
 			else if (v.ui_scale !== undefined) scUIScale = parseInt(v.ui_scale) || 100
+			if (v.eqModeBadges !== undefined) scEqModeBadges = !!v.eqModeBadges
+			else if (v.eq_mode_badges !== undefined) scEqModeBadges = v.eq_mode_badges === "1" || v.eq_mode_badges === 1 || v.eq_mode_badges === true
 			if (v.stemsEqMode !== undefined) scStemsEqMode = !!v.stemsEqMode
 			else if (v.stems_eq_mode !== undefined) scStemsEqMode = v.stems_eq_mode === "1" || v.stems_eq_mode === 1 || v.stems_eq_mode === true
 			if (v.fxOffOnLoad !== undefined) scFxOffOnLoad = !!v.fxOffOnLoad
 			if (v.hotCueParameterStems !== undefined) scHotCueParameterStems = !!v.hotCueParameterStems
 			else if (v.hot_cue_parameter_stems !== undefined) scHotCueParameterStems = v.hot_cue_parameter_stems === "1" || v.hot_cue_parameter_stems === 1 || v.hot_cue_parameter_stems === true
+			if (v.stemsFx !== undefined) scStemsFx = !!v.stemsFx
+			else if (v.stems_fx !== undefined) scStemsFx = v.stems_fx === "1" || v.stems_fx === 1 || v.stems_fx === true
 			if (v.beatJumpPads !== undefined) scBeatJumpPads = !!v.beatJumpPads
 			else if (v.beat_jump_pads !== undefined) scBeatJumpPads = v.beat_jump_pads === "1" || v.beat_jump_pads === 1 || v.beat_jump_pads === true
 			if (v.pitchBendBeatJump !== undefined) scPitchBendBeatJump = !!v.pitchBendBeatJump
@@ -7251,6 +9855,8 @@ SERVICES_MAIN = """
 			else if (v.fine_tempo_range !== undefined) { const r = parseInt(v.fine_tempo_range); if (!isNaN(r) && [1, 2, 4, 6, 8].indexOf(r) >= 0) scFineTempoRange = r }
 			if (v.restoreBpmOnUnsync !== undefined) scRestoreBpmOnUnsync = !!v.restoreBpmOnUnsync
 			else if (v.restore_bpm_on_unsync !== undefined) scRestoreBpmOnUnsync = v.restore_bpm_on_unsync === "1" || v.restore_bpm_on_unsync === 1 || v.restore_bpm_on_unsync === true
+			if (v.glideToOriginal !== undefined) scGlideToOriginal = !!v.glideToOriginal
+			if (v.glideRate !== undefined) { const r = parseFloat(v.glideRate); if (scGlideRates.indexOf(r) >= 0) scGlideRate = r }
 			if (v.mixstreamFx && typeof v.mixstreamFx !== "string" && v.mixstreamFx.length === 4) {
 				if (v.mixstreamFx.every(x => root.scMixstreamFxAll.indexOf(x) >= 0) && !scSameItems(root.scMixstreamFx, v.mixstreamFx)) root.scMixstreamFx = v.mixstreamFx
 			} else if (typeof v.mixstream_fx === "string") {
@@ -7264,18 +9870,39 @@ SERVICES_MAIN = """
 			}
 			if (v.rollHideTriplets !== undefined) root.scRollHideTriplets = !!v.rollHideTriplets
 			else if (v.roll_hide_triplets !== undefined) root.scRollHideTriplets = v.roll_hide_triplets === "1" || v.roll_hide_triplets === 1 || v.roll_hide_triplets === true || String(v.roll_hide_triplets).toLowerCase() === "true"
+			if (Array.isArray(v.beatFxHidden)) { if (!scSameItems(root.scBeatFxHidden, v.beatFxHidden)) root.scBeatFxHidden = v.beatFxHidden.map(String) }
+			else if (typeof v.beatfx_hidden === "string") {
+				const bh = v.beatfx_hidden.split(",").map(x => x.trim()).filter(Boolean)
+				if (!scSameItems(root.scBeatFxHidden, bh)) root.scBeatFxHidden = bh
+			}
+			const bfxAll = root.scBeatFxAll || []
+			if (Array.isArray(v.beatFxNames) && bfxAll.length && v.beatFxNames.join("|") !== bfxAll.join("|")) {
+				root.scBeatFxReported = ""
+				root.scBeatFxReport()
+			}
 			if (v.padModeSlots && typeof v.padModeSlots !== "string" && v.padModeSlots.length === 4) {
 				if (v.padModeSlots.every(x => root.scPadModeSlotAll.indexOf(x) >= 0) && !scSameItems(root.scPadModeSlots, v.padModeSlots)) root.scPadModeSlots = v.padModeSlots
 			} else if (typeof v.pad_mode_slots === "string") {
 				const pm = v.pad_mode_slots.split(",").map(s => s.trim()).filter(Boolean)
 				if (pm.length === 4 && pm.every(x => root.scPadModeSlotAll.indexOf(x) >= 0) && !scSameItems(root.scPadModeSlots, pm)) root.scPadModeSlots = pm
 			}
+			if (v.customPadsSplit !== undefined) root.scCustomPadsSplit = !!v.customPadsSplit
+			if (v.customPads && typeof v.customPads !== "string") root.scTakeCustomPads(v.customPads)
 			scFxMsApply(v.fxTimeMode !== undefined ? v.fxTimeMode : v.fx_time_mode,
 			            v.fxTimeMs !== undefined ? v.fxTimeMs : v.fx_time_ms)
 			if (v.fxSelectTimeoutMs !== undefined) { const t = parseInt(v.fxSelectTimeoutMs); if (!isNaN(t) && [0, 1500, 3000, 5000, 8000].indexOf(t) >= 0) scFxSelectTimeoutMs = t }
 			else if (v.fx_select_timeout_ms !== undefined) { const t = parseInt(v.fx_select_timeout_ms); if (!isNaN(t) && [0, 1500, 3000, 5000, 8000].indexOf(t) >= 0) scFxSelectTimeoutMs = t }
 			if (v.fxKnobStep !== undefined) { const s = parseInt(v.fxKnobStep); if (!isNaN(s) && [1, 2, 3, 4, 6].indexOf(s) >= 0) scFxKnobStep = s }
 			else if (v.fx_knob_step !== undefined) { const s = parseInt(v.fx_knob_step); if (!isNaN(s) && [1, 2, 3, 4, 6].indexOf(s) >= 0) scFxKnobStep = s }
+			if (v.reverbOffTail !== undefined) { if (["off", "5-8s", "8-12s", "follow"].indexOf(v.reverbOffTail) >= 0) scReverbOffTail = v.reverbOffTail }
+			else if (v.reverb_off_tail !== undefined) { if (["off", "5-8s", "8-12s", "follow"].indexOf(v.reverb_off_tail) >= 0) scReverbOffTail = v.reverb_off_tail }
+			if (v.jogNudgeCurve !== undefined) { if (["stock", "cdj"].indexOf(v.jogNudgeCurve) >= 0) scNudgeCurve = scIsPlayerBoard ? v.jogNudgeCurve : "stock" }
+			else if (v.jog_nudge_curve !== undefined) { if (["stock", "cdj"].indexOf(v.jog_nudge_curve) >= 0) scNudgeCurve = scIsPlayerBoard ? v.jog_nudge_curve : "stock" }
+			if (v.jogNudgeMax !== undefined) { if (["100", "150", "200"].indexOf(String(v.jogNudgeMax)) >= 0) scNudgeMax = scIsPlayerBoard ? String(v.jogNudgeMax) : "100" }
+			else if (v.jog_nudge_max !== undefined) { if (["100", "150", "200"].indexOf(String(v.jog_nudge_max)) >= 0) scNudgeMax = scIsPlayerBoard ? String(v.jog_nudge_max) : "100" }
+			if (v.srcMode !== undefined) { if (["sinc", "cubic", "direct"].indexOf(v.srcMode) >= 0) scSrcMode = scIsPlayerBoard ? v.srcMode : "sinc" }
+			else if (v.src_mode !== undefined) { if (["sinc", "cubic", "direct"].indexOf(v.src_mode) >= 0) scSrcMode = scIsPlayerBoard ? v.src_mode : "sinc" }
+			if (["clean", "stock"].indexOf(v.trackSound) >= 0) scTrackSound = v.trackSound
 			if (v.pioneerFx !== undefined) scPioneerFx = v.pioneerFx || "off"
 			else if (v.pioneer_fx !== undefined) scPioneerFx = v.pioneer_fx || "off"
 			if (v.colorFxSlot !== undefined) { if (["all", "per_sweep", "filter", "noise", "echo", "wash", "reverb"].indexOf(v.colorFxSlot) >= 0) scColorFxSlot = v.colorFxSlot }
@@ -7306,6 +9933,7 @@ SERVICES_MAIN = """
 		if (typeof scSyncBpmDecimals === "function") scSyncBpmDecimals()
 		if (typeof scSyncMixstreamFxSlots === "function") scSyncMixstreamFxSlots()
 		if (typeof scSyncPadModeSlots === "function") scSyncPadModeSlots()
+		if (typeof scSyncCustomPads === "function") scSyncCustomPads()
 		if (!wasUiLoaded) {
 		if (v.crossfaderReverse === true) scSetCrossfaderReverse(true)
 			scWatchStemsEq()
@@ -7331,6 +9959,11 @@ SERVICES_MAIN = """
 			scPostTimeZone(scPendingTimeZone)
 		}
 		scProbeCueClocks()
+		scMediaRoSync()
+	}
+	function scModTilesApply(tiles) { // a new list makes every tile anew, so an equal one keeps them
+		if (!Array.isArray(tiles)) tiles = []
+		if (JSON.stringify(tiles) !== JSON.stringify(scModTiles)) scModTiles = tiles
 	}
 	function scSameItems(a, b) {
 		if (a === b) return true
@@ -7354,27 +9987,52 @@ SERVICES_MAIN = """
 		scCueCountdown = true // default on: only an explicit cue_countdown=0 turns it off
 		scBandFeedback = false
 		scOutputWave = false
+		root.scKeyboardLayout = "en_US"
+		root.scKeyboardLayouts = ["en_US"]
 		root.scDriveProtect = true // default on: only an explicit drive_protect=0 turns it off
+		root.scPauseHiddenWaveforms = @PAUSE_HIDDEN_WAVEFORMS_DEFAULT@
+		root.scTrackArrows = true
 		scBpmDecimals = 2
 		scTracklistWaveform = true
+		scTapWaveformToPreview = false
+		root.scSoundSwitchQuickAccess = false
+		root.scEqModeBadges = false
 		root.scRbLibraryView = "folders"
+		root.scReadOnlyMedia = "normal"
+		root.scProfileLoadMode = "ask"
+		root.scApfsShadow = false
 		root.scAnalyzer = "engine" // default: only analysis_engine=beatgridx selects BeatGridX; 5.4.0.2's ai_beatgrid is ignored, as in the hook (#10)
+		root.scAnalyzeButtons = false // only analyze_playlist=1 turns it on
 		root.scReverseJogLeft = false
 		root.scReverseJogRight = false
 		root.scSdHighSpeed = false
 		root.scStemsTarget = "official"
+		root.scStemsQuality = "standard"
+		root.scPerformanceMode = "standard"
 		root.scPhonoA = "line"
 		root.scPhonoB = "line"
+		root.scDvsDeck1 = "off"
+		root.scDvsDeck2 = "off"
+		root.scDvsDeck3 = "off"
+		root.scDvsDeck4 = "off"
+		root.scDvsStart1 = root.scDvsStart2 = root.scDvsStart3 = root.scDvsStart4 = 10
 		root.scHotCueParameterStems = false
+		root.scStemsFx = false
 		root.scBeatJumpPads = false // off unless beat_jump_pads=1, on the four players too (they have physical Beat Jump buttons)
 		root.scDeckBarAction = "slip"
+		root.scTrackGain = "off"
+		root.scAutoMix = false; root.scAutoMixSync = true; root.scAutoMixBars = 4; root.scAutoMixReturn = true; root.scAutoMixReturnBars = 16
 		root.scRollHideTriplets = false
+		root.scBeatFxHidden = []
 		root.scPadModeSlots = ["Default", "Default", "Default", "Default"]
+		root.scCustomPads = root.scCustomPadsDefault
+		root.scCustomPadsSplit = false
 		root.scShadowDebug = false
 		root.scPioneerFxFilter = root.scPioneerFxNoise = root.scPioneerFxEcho = root.scPioneerFxWash = root.scPioneerFxReverb = "off" // only styles are saved
 		let searchFields = ["song", "artist"]
 		root.scStagelinqTimeout = 5 // never written at 5 s (stock)
 		let restoreBpm = false // assigned once below: no Off/On blink on the controller's centre LED
+		let glide = false, glideRate = 1 // Glide to Original Tempo: a key the Web Console removed means its default
 		scTransitionHints = true
 		scHintSeconds = 15
 		scHintSize = 1
@@ -7385,12 +10043,21 @@ SERVICES_MAIN = """
 			const val = line.slice(eq + 1).trim()
 			if (key === "browser_dual_column") root.scDualColumn = val === "1"
 			else if (key === "tracklist_waveform") root.scTracklistWaveform = val !== "0" && val !== "false"
+			else if (key === "tap_waveform_preview") root.scTapWaveformToPreview = val === "1" || val.toLowerCase() === "true" // as Go reads it
+			else if (key === "sound_switch_quick_access") root.scSoundSwitchQuickAccess = val === "1" || val === "true"
 			else if (key === "analysis_engine" && (val === "beatgridx" || val === "engine")) root.scAnalyzer = val
+			else if (key === "analyze_playlist") root.scAnalyzeButtons = val === "1"
 			else if (key === "rb_library_view") root.scRbLibraryView = (val === "folders" || val === "merged" || val === "device" || val === "onelibrary") ? val : "folders"
+			else if (key === "read_only_media") root.scReadOnlyMedia = root.scNormalizeReadOnlyMedia(val)
+			else if (key === "profile_load_mode" && ["ask", "always_yes", "always_no"].indexOf(val) >= 0) root.scProfileLoadMode = val
+			else if (key === "apfs_shadow") root.scApfsShadow = val === "1" || val.toLowerCase() === "true"
 			else if (key === "cue_countdown") root.scCueCountdown = val !== "0"
 			else if (key === "band_feedback") root.scBandFeedback = val === "1"
 			else if (key === "output_waveform") root.scOutputWave = val === "1"
+			else if (key === "keyboard_layout" && root.scKeyboardLayoutId(val)) root.scKeyboardLayout = val
 			else if (key === "drive_protect") root.scDriveProtect = val !== "0" && val !== "false"
+			else if (key === "pause_hidden_waveforms") root.scPauseHiddenWaveforms = val !== "0" && val.toLowerCase() !== "false"
+			else if (key === "track_arrows") root.scTrackArrows = val !== "0" && val.toLowerCase() !== "false"
 			else if (key === "transition_hints") root.scTransitionHints = val !== "0"
 			else if (key === "hint_seconds") root.scHintSeconds = root.scHintSecondsOf(val)
 			else if (key === "hint_size") root.scHintSize = root.scHintSizeOf(val)
@@ -7402,33 +10069,62 @@ SERVICES_MAIN = """
 			else if (key === "jog_invert_right") root.scReverseJogRight = val === "1" || val === "true"
 			else if (key === "sd_high_speed") root.scSdHighSpeed = val === "1" || val === "true"
 			else if (key === "stems_target") root.scStemsTarget = ["official", "auto", "lan", "server", "local"].indexOf(val) >= 0 ? val : "official"
-			else if (key === "phono_a") root.scPhonoA = root.scIsPlayerBoard && ["line", "2mv", "5mv", "10mv", "20mv"].indexOf(val) >= 0 ? val : "line"
-			else if (key === "phono_b") root.scPhonoB = root.scIsPlayerBoard && ["line", "2mv", "5mv", "10mv", "20mv"].indexOf(val) >= 0 ? val : "line"
+			else if (key === "stems_quality") root.scStemsQuality = val === "high" ? "high" : "standard"
+			else if (key === "performance_mode") root.scPerformanceMode = ["standard", "club", "minimal", "ultra"].indexOf(val) >= 0 ? val : "standard"
+			else if (key === "phono_a") root.scPhonoA = root.scIsPlayerBoard && ["line", "1.228v", "0.316v", "2mv", "5mv", "10mv", "20mv"].indexOf(val) >= 0 ? val : "line"
+			else if (key === "phono_b") root.scPhonoB = root.scIsPlayerBoard && ["line", "1.228v", "0.316v", "2mv", "5mv", "10mv", "20mv"].indexOf(val) >= 0 ? val : "line"
+			else if (key === "dvs_deck1") root.scDvsDeck1 = root.scDvsNormalize(val)
+			else if (key === "dvs_start1") root.scDvsStart1 = root.scDvsStartNormalize(val)
+			else if (key === (root.scDvsMics ? "dvs_mics" : "dvs_deck2")) root.scDvsDeck2 = root.scDvsNormalize(val)
+			else if (key === "dvs_start2") root.scDvsStart2 = root.scDvsStartNormalize(val)
+			else if (key === "dvs_deck3") root.scDvsDeck3 = root.scDvsNormalize(val)
+			else if (key === "dvs_start3") root.scDvsStart3 = root.scDvsStartNormalize(val)
+			else if (key === "dvs_deck4") root.scDvsDeck4 = root.scDvsNormalize(val)
+			else if (key === "dvs_start4") root.scDvsStart4 = root.scDvsStartNormalize(val)
 			else if (key === "led_brightness") { const brt = parseInt(val) || 100; root.scLedBrightness = brt; if (typeof root.scLedBrightnessSaved !== "undefined") root.scLedBrightnessSaved = brt }
 			else if (key === "ui_scale") root.scUIScale = parseInt(val) || 100
 			else if (key === "stems_eq_mode") root.scStemsEqMode = val === "1"
+			else if (key === "eq_mode_badges") root.scEqModeBadges = val === "1" || val.toLowerCase() === "true" // as Go reads it
 			else if (key === "fx_off_on_load") root.scFxOffOnLoad = val === "1" || val === "true"
 			else if (key === "hot_cue_parameter_stems") root.scHotCueParameterStems = val === "1" || val === "true"
+			else if (key === "stems_fx") root.scStemsFx = val === "1"
 			else if (key === "beat_jump_pads") root.scBeatJumpPads = val === "1"
 			else if (key === "pitch_bend_beat_jump") root.scPitchBendBeatJump = val === "1" || val === "true"
 			else if (key === "fine_tempo_mode") root.scFineTempoMode = val === "1" || val === "true"
 			else if (key === "fine_tempo_range") { const r = parseInt(val); if (!isNaN(r) && [1, 2, 4, 6, 8].indexOf(r) >= 0) root.scFineTempoRange = r }
 			else if (key === "restore_bpm_on_unsync") restoreBpm = val === "1" || val === "true"
+			else if (key === "glide_to_original") glide = val === "1" || val === "true"
+			else if (key === "glide_rate") { const r = parseFloat(val); if (root.scGlideRates.indexOf(r) >= 0) glideRate = r }
 			else if (key === "mixstream_fx") {
 				const fx = val.split(",").map(s => s.trim()).filter(Boolean)
 				if (fx.length === 4 && fx.every(x => root.scMixstreamFxAll.indexOf(x) >= 0)) root.scMixstreamFx = fx
 			}
+			else if (key === "auto_mix") root.scAutoMix = val === "1"
+			else if (key === "auto_mix_sync") root.scAutoMixSync = val !== "0"
+			else if (key === "auto_mix_bars") root.scAutoMixBars = ["2", "4", "8"].indexOf(val) >= 0 ? parseInt(val) : 4
+			else if (key === "auto_mix_return") root.scAutoMixReturn = val !== "0"
+			else if (key === "auto_mix_return_bars") root.scAutoMixReturnBars = ["4", "8", "16"].indexOf(val) >= 0 ? parseInt(val) : 16
+			else if (key === "track_gain") root.scTrackGain = ["off", "0", "-3", "-6"].indexOf(val) >= 0 ? val : "off"
 			else if (key === "deck_bar_action") root.scDeckBarAction = ["slip", "beatjump", "off"].indexOf(val) >= 0 ? val : "slip"
 			else if (key === "roll_hide_triplets") root.scRollHideTriplets = val === "1" || val.toLowerCase() === "true"
+			else if (key === "beatfx_hidden") root.scBeatFxHidden = val.split(",").map(x => x.trim()).filter(Boolean)
 			else if (key === "pad_mode_slots") {
 				const pm = val.split(",").map(s => s.trim()).filter(Boolean)
 				if (pm.length === 4 && pm.every(x => root.scPadModeSlotAll.indexOf(x) >= 0)) root.scPadModeSlots = pm
 			}
+			else if (key === "custom_pads") root.scTakeCustomPads(val.split(","))
+			else if (key === "custom_pads_split") root.scCustomPadsSplit = val === "1"
 			else if (key === "fx_time_mode" && line.trim().indexOf("fx_time_mode=") === 0) fxMode = line.trim().slice(13) === "ms" ? "ms" : "beats"
 			else if (key === "fx_time_ms" && line.trim().indexOf("fx_time_ms=") === 0) fxMs = scFxMsInteger(line.trim().slice(11))
 			else if (key === "fx_select_timeout_ms") { const t = parseInt(val); if (!isNaN(t) && [0, 1500, 3000, 5000, 8000].indexOf(t) >= 0) root.scFxSelectTimeoutMs = t }
 			else if (key === "fx_knob_step") { const s = parseInt(val); if (!isNaN(s) && [1, 2, 3, 4, 6].indexOf(s) >= 0) root.scFxKnobStep = s }
+			else if (key === "reverb_off_tail") { if (["off", "5-8s", "8-12s", "follow"].indexOf(val) >= 0) root.scReverbOffTail = val }
+			else if (key === "jog_nudge_curve") { if (["stock", "cdj"].indexOf(val) >= 0) root.scNudgeCurve = root.scIsPlayerBoard ? val : "stock" }
+			else if (key === "jog_nudge_max") { if (["100", "150", "200"].indexOf(val) >= 0) root.scNudgeMax = root.scIsPlayerBoard ? val : "100" }
+			else if (key === "src_mode") { if (["sinc", "cubic", "direct"].indexOf(val) >= 0) root.scSrcMode = root.scIsPlayerBoard ? val : "sinc" }
+			else if (key === "track_sound") { if (["clean", "stock"].indexOf(val) >= 0) root.scTrackSound = val }
 			else if (key === "pioneer_fx") root.scPioneerFx = val || "off"
+			else if (key === "auto_tracklist") root.scAutoTracklist = val === "1" || val === "true"
 			else if (key === "color_fx_slot") { if (["all", "per_sweep", "filter", "noise", "echo", "wash", "reverb"].indexOf(val) >= 0) root.scColorFxSlot = val }
 			else if (/^pioneer_fx_(filter|noise|echo|wash|reverb)$/.test(key)) root.scSetCfxOverride(key.slice(11), val)
 			else if (key === "debug_telemetry") root.scShadowDebug = val === "1" || val === "true"
@@ -7438,38 +10134,132 @@ SERVICES_MAIN = """
 			}
 		}
 		root.scRestoreBpmOnUnsync = restoreBpm
+		root.scGlideToOriginal = glide
+		root.scGlideRate = glideRate
 		if (typeof scSyncReverseJog === "function") scSyncReverseJog(true)
 		if (typeof scSyncBpmDecimals === "function") scSyncBpmDecimals()
 		if (typeof scSyncMixstreamFxSlots === "function") scSyncMixstreamFxSlots()
 		if (typeof scSyncPadModeSlots === "function") scSyncPadModeSlots()
+		if (typeof scSyncCustomPads === "function") scSyncCustomPads()
 		if (typeof scSyncSearchFields === "function") scSyncSearchFields(searchFields)
 		scFxMsApply(fxMode, fxMs)
+		if (typeof scMediaRoSync === "function") scMediaRoSync()
+	}
+	function scDeckAudibleOnMaster(d) {
+		if (root.scDeckLocked(d) || root.scShadowHeldBy(d)) return false
+		const play = root.scTr("/Engine/Deck" + d + "/PlayState"), line = root.scTr("/Engine/Mixer/Channel" + d + "/Line")
+		const level = root.scHasMixer ? root.scTr("/Engine/Mixer/Channel" + d + "/Crossfader/PostCrossfadeLevel") : null
+		return root.scHintAudible(play && play.state, level ? Number(level.value) : 0, line && line.state, !!level)
+	}
+	// A set's posts go out one at a time and in order. While stream-sync restarts or hangs they wait, and the timer below sends them
+	// again; it takes a post it already has as the same one.
+	function scSetPost(path) {
+		scSetPosts.push(path)
+		scSetWaiting = scSetPosts.length
+		scSetSend()
+	}
+	function scSetSend() {
+		const at = Date.now()
+		if (at - scSetBusy < 15000 || !scSetPosts.length) return
+		scSetBusy = at
+		const x = new XMLHttpRequest()
+		x.onreadystatechange = function() {
+			if (x.readyState !== 4 || scSetBusy !== at) return
+			scSetBusy = 0
+			if (x.status === 0 || x.status >= 500) return
+			scSetPosts.shift()
+			scSetWaiting = scSetPosts.length
+			scSetSend()
+		}
+		x.open("POST", "http://127.0.0.1:8080/v1/enginex/" + scSetPosts[0])
+		x.send()
+	}
+	// Where the WAV is now, in seconds. Engine's own record time (MM:SS, HH:MM:SS from an hour on) stands still while the recording
+	// is paused, as the WAV does.
+	function scRecSeconds() {
+		const t = root.scTr("/Engine/Mixer/Recorder/RecordTime"), f = root.scTr("/Engine/Mixer/Recorder/RecordTimeDecimals")
+		const dec = /\\d+/.exec(f ? f.string : "")
+		return String(t ? t.string : "").split(":").reduce((s, v) => s * 60 + (parseInt(v) || 0), 0) + (dec ? Number("0." + dec[0]) : 0)
+	}
+	// Engine's name for the file, then the one the DJ types. Engine empties it before it says the recording is saved.
+	function scRecNamed() {
+		const f = root.scTr("/Engine/Mixer/Recorder/FileName")
+		if (scRec && f && f.string) scRec.name = f.string
+	}
+	function scRecEnd(saved) {
+		scSetPost("tracklist?recorderActive=0&recording=" + scRec.id + (saved ? "&saved=1&name=" + encodeURIComponent(scRec.name) : ""))
+		scRec = null
+	}
+	// Engine keeps one recording from Start until the DJ saved it (Result) or cleared it (Ready). Its name is final only then.
+	function scRecorderStep() {
+		const c = root.scHasMixer ? Planck.recordingViewController : null
+		if (!c || !scUiLoaded) return
+		if (!scAutoTracklist) { if (scRec) scRecEnd(false); return }
+		const running = c.state === RecordingViewStateController.Recording || c.state === RecordingViewStateController.Paused
+		if (!scRecChecked) {
+			scRecChecked = true
+			if (!running) scSetPost("tracklist?recorderActive=0") // Engine went away in the middle of the last one
+		}
+		if (running && (!scRec || scRec.over)) {
+			if (scRec) scRecEnd(false)
+			const pos = scRecSeconds()
+			scRec = {id: Math.round(Date.now() - pos * 1000), name: "", over: false, tracks: {}}
+			scRecNamed()
+			for (const d in scAudibleSince) scAudibleSince[d].pos = pos
+			scSetPost("tracklist?recorderActive=1&recording=" + scRec.id)
+		} else if (scRec && !running) {
+			scRec.over = true
+			if (c.state === RecordingViewStateController.Result) scRecEnd(true)
+			else if (c.state === RecordingViewStateController.Ready || c.state === RecordingViewStateController.DriveSelect) scRecEnd(false)
+		}
 	}
 	function scSyncBroadcastMeta() {
-		if (!scBroadcastOn) return
-		const decks = (root.activeDecks || []).map(d => parseInt(d)).concat(root.scDeckList())
-		for (const d of decks) {
-			const play = Planck.getProperty("/Engine/Deck" + d + "/PlayState")
-			if (!(play && play.translator && play.translator.state)) continue
-			const pTitle = Planck.getProperty("/Engine/Deck" + d + "/Track/SongName")
-			const pArtist = Planck.getProperty("/Engine/Deck" + d + "/Track/ArtistName")
-			const title = scPlainTitle(pTitle && pTitle.translator ? pTitle.translator.string : "")
-			const artist = pArtist && pArtist.translator ? pArtist.translator.string : ""
+		if (!root.scHasMixer) return
+		if (!scBroadcastOn && !scAutoTracklist) { scAudibleSince = ({}); scReportedTracks = ({}); return }
+		const now = Date.now(), c = Planck.recordingViewController
+		const rec = scRec && !scRec.over ? scRec : null, pos = rec ? scRecSeconds() : 0
+		const writing = !!rec && c.state === RecordingViewStateController.Recording
+		for (let d = 1; d <= 4; d++) {
+			if (!scDeckAudibleOnMaster(d)) { delete scAudibleSince[d]; delete scReportedTracks[d]; if (rec) delete rec.tracks[d]; continue }
+			const pTitle = root.scTr("/Engine/Deck" + d + "/Track/SongName")
+			const pArtist = root.scTr("/Engine/Deck" + d + "/Track/ArtistName")
+			const title = scPlainTitle(pTitle ? pTitle.string : "")
+			const artist = pArtist ? pArtist.string : ""
 			if (!title && !artist) continue
-			const key = artist + " - " + title
-			if (key === scLastBroadcastTrack) return
-			scLastBroadcastTrack = key
-			const x = new XMLHttpRequest()
-			x.open("POST", "http://127.0.0.1:8080/v1/enginex/broadcast/metadata?artist=" + encodeURIComponent(artist) + "&title=" + encodeURIComponent(title))
-			x.send()
-			return
+			const sig = artist + "\t" + title
+			if (!scAudibleSince[d] || scAudibleSince[d].sig !== sig) scAudibleSince[d] = {sig: sig, at: now, pos: pos}
+			const news = scReportedTracks[d] !== sig, recNews = writing && rec.tracks[d] !== sig
+			if (now - scAudibleSince[d].at < 1500 || !news && !recNews) continue
+			scReportedTracks[d] = sig
+			if (recNews) rec.tracks[d] = sig
+			if (news) scLastBroadcastTrack = artist + " - " + title
+			const pBpm = root.scTr("/Engine/Deck" + d + "/CurrentBPM") || root.scTr("/Engine/Deck" + d + "/OriginalBPM")
+			const pKey = root.scTr("/Engine/Deck" + d + "/Track/CurrentKey")
+			const pUri = root.scTr("/Engine/Deck" + d + "/Track/TrackUri")
+			const bpm = pBpm && pBpm.unnormalized > 0 ? pBpm.unnormalized : 0
+			const keyName = pKey ? pKey.string || "" : ""
+			const uri = pUri ? pUri.string || "" : ""
+			const isStream = /\\/stream\\/|tidal|deezer|soundcloud|netease|spotify|beatport/i.test(uri) ? "1" : "0"
+			scSetPost("broadcast/metadata?artist=" + encodeURIComponent(artist) +
+				"&title=" + encodeURIComponent(title) + "&deck=" + d + "&bpm=" + encodeURIComponent(bpm ? bpm.toFixed(2) : "") +
+				"&key=" + encodeURIComponent(keyName) + "&streaming=" + isStream + "&onsetMs=" + scAudibleSince[d].at +
+				(recNews ? "&recording=" + rec.id + "&recPos=" + scAudibleSince[d].pos.toFixed(1) + (news ? "" : "&recOnly=1") : ""))
 		}
 	}
 	Timer {
-		interval: 2000; repeat: true
-		running: root.scBroadcastOn
-		onTriggered: root.scSyncBroadcastMeta()
+		interval: 1000; repeat: true
+		running: root.scHasMixer && (root.scBroadcastOn || root.scAutoTracklist || !!root.scRec || root.scSetWaiting > 0)
+		onTriggered: { root.scRecorderStep(); root.scSyncBroadcastMeta(); root.scSetSend() }
 	}
+	Connections {
+		target: root.scHasMixer ? Planck.recordingViewController : null
+		function onStateChanged() { root.scRecorderStep() }
+	}
+	Connections {
+		target: root.scHasMixer ? root.scTr("/Engine/Mixer/Recorder/FileName") : null
+		function onStringChanged() { root.scRecNamed() }
+	}
+
 	// Settings and the Control Center selector both switch the palette here.
 	function scSetWave(id) {
 		if (id === "rgb" && scWave !== "rgb") {
@@ -7477,7 +10267,7 @@ SERVICES_MAIN = """
 				type: Prompt.Default,
 				title: "RGB Waveform Creation",
 				message: "RGB Waveforms and Track Overviews will be built when loading to deck.",
-				options: Prompt.Ok
+				options: [{text: scT("OK"), role: Prompt.AcceptRole}]
 			})
 		}
 		scWave = id
@@ -7503,20 +10293,31 @@ SERVICES_MAIN = """
 	}
 	// Every service is backed by Engine's TIDAL provider; the gateway follows the scope.
 @TIDAL_OPEN@
+	// #451: one look at the carrier a little after the first EngineX status (scCarrierRecover).
+	property bool scCarrierChecked: false
+	Timer {
+		interval: 12000; repeat: false
+		running: root.scUiLoaded && !root.scCarrierChecked
+		onTriggered: {
+			root.scCarrierChecked = true
+			if (typeof root.scCarrierRecover === "function") root.scCarrierRecover()
+		}
+	}
 	// Engine's own login and pairing prompts for that provider belong to a tap on a
 	// service in the source list. Engine also raises them by itself, for instance
 	// after a restart with TIDAL last shown or for a track from an old TIDAL login,
 	// and then asked to log in to TIDAL again and again (#48). Close those as the
 	// cross would.
 	property double scAskedAt: 0
+	function scServiceAsked() { return Date.now() - scAskedAt < 10000 } // #570: Engine refuses a service within a moment of the tap
 	// The local gateway logs Engine's TIDAL client in at once for every other service,
 	// so its login, pairing and "Connecting to" boxes would only flash up with the
 	// TIDAL name. They stay closed unless TIDAL itself is open.
 	function scQuiet() { return scSources.indexOf("tidal") < 0 || (scScope !== "" && scScope !== "tidal") }
-	// #323: those guards and the scope's logo are for the providers the pack carries or hides (Engine's TIDAL slot, which every EngineX service
-	// rides; SoundCloud and Beatport LINK, which ours replace). Any other provider (Engine's own Apple Music) signs in as stock does, whatever
+	// #323 / #484: those guards and the scope's logo are for the providers the pack carries or hides (Engine's TIDAL slot, which every EngineX service
+	// rides; Beatport LINK, which ours replaces). Any other provider (Engine's own Apple Music and SoundCloud, for Go+) signs in as stock does, whatever
 	// scope is selected; a provider the dialog does not name stays ours.
-	function scCarries(provider) { return !provider || /^(tidal|soundcloud|beatport)/i.test(String(provider.name)) }
+	function scCarries(provider) { return !provider || /^(tidal|beatport)/i.test(String(provider.name)) }
 	function scBranded(provider) { return scCarries(provider) && scScope !== "" && scScope !== "tidal" }
 	function scUnasked(provider) {
 		if (Date.now() - scAskedAt < 120000) return false
@@ -7778,6 +10579,12 @@ SERVICES_MAIN = """
 	}
 	// The playlists are one level down; open them so a source never looks empty.
 	property int scEnterTries: 0
+	property bool scEnterSeen: false // the browser has been on streaming since the tap
+	property Item scStreamingLists: null // the browser's list of a service's playlists, as long as there is one (StreamingPlaylists.qml)
+	function scStreamingChosen() {
+		const p = Planck.getProperty("/Client/Librarian/CollectionCategories")
+		return !!p && !!p.translator && p.translator.string === "Streaming"
+	}
 	property bool scSelectPending: false
 	// #434: the latest rekordbox navigation request (see scRbxNavigate) and its sequence number.
 	property int scRbxNavSeq: 0
@@ -7875,20 +10682,26 @@ SERVICES_MAIN = """
 		interval: 300; repeat: true
 		onTriggered: {
 @TIDAL_PAIRING@
+			// The DJ has gone to a drive meanwhile: that drive can have a list of the same name.
+			const streaming = scStreamingChosen()
+			if (scEnterSeen && !streaming) { scSelectPending = false; stop(); return }
+			scEnterSeen = streaming
 			if (scSelectPending) scSelectPending = !scSelectTidal()
 			// #435: the old provider's delegates can remain enabled during selection.
 			const carrier = Planck.librarianController.streamingInterfaceController
-			if (scSelectPending || !carrier || String(carrier.selectedProviderName || "").toLowerCase() !== "tidal") {
+			if (scSelectPending || !streaming || !carrier || String(carrier.selectedProviderName || "").toLowerCase() !== "tidal") {
 				if (--scEnterTries <= 0) stop()
 				return
 			}
-			const row = scFindMyPlaylists(uiContainer)
+			const row = scStreamingLists ? scFindMyPlaylists(scStreamingLists) : null
 			if (row && row.enabled !== false) row.push()
 			if ((row && row.enabled !== false) || --scEnterTries <= 0) stop()
 		}
 	}
 	Timer {
-		interval: 3000; running: true; repeat: true; triggeredOnStart: true
+		id: scUiPollTimer
+		interval: (!root.scUiLoaded || (typeof PlanckGUI !== "undefined" && PlanckGUI.views && PlanckGUI.views.controlCenter && PlanckGUI.views.controlCenter.isOpen) || root.scUsbPreparing || root.scPendingTap !== "" || root.scLogin !== "") ? 3000 : (root.scPerformanceMode === "ultra" ? 15000 : 8000)
+		running: true; repeat: true; triggeredOnStart: true
 		onTriggered: scCall("")
 	}
 	// Remote Load (LAN API, off by default): while the switch is on, tell webui
@@ -8111,7 +10924,7 @@ SERVICES_MAIN = """
 		root.scHintTick(now)
 		let x = scRemoteXhr
 		if (!x) {
-			x = new XMLHttpRequest()
+			x = new XMLHttpRequest() // kept: one object for good
 			x.onreadystatechange = root.scRemoteReply
 			scRemoteXhr = x
 		}
@@ -8223,6 +11036,9 @@ SERVICES_MAIN = """
 	readonly property real scStemOwn: scStemRendering ? Math.max(0, Math.min(1, scStemProgress * scStemTotal - scStemDone)) : 0
 	// A streamed row's Stems are in Engine's queue: rendered now, or waiting in it.
 	readonly property bool scStemStreamed: Object.keys(scStemRows).some(id => scStemRows[id] >= 1 && scStemPlace(scStemRows[id], scStemTotal, scStemDone) !== "")
+	// Some row has a mark: the track list asks for each row's state only then, or while Engine renders. A download runs, and can fail,
+	// with Engine's queue empty.
+	readonly property bool scStemMarked: Object.keys(scStemRows).length > 0
 	property var scStemSeen: null // when and where the rendering track's progress was first seen
 	property string scStemLeft: ""
 	property var scStemFailAt: ({})
@@ -8262,12 +11078,14 @@ SERVICES_MAIN = """
 			scStemFailed.interval = 10000
 		}
 	}
-	// A streamed track's Stems for Engine's queue, `rows` its marked rows.
+	// A streamed track's Stems for Engine's queue, `rows` its marked rows. Every way this can end without a render only takes the row's
+	// mark off, so each writes one journal line: without it a downloaded log cannot tell which step stopped (#451).
 	function scStemHand(id, rows) {
 		scStemNext = scStemNext.concat([{id: String(id), rows: rows}])
 		scStemSend()
 	}
 	function scStemSend() {
+		if (!scStemClaim && scStemNext.length && !scStemQueue) console.warn("EngineX stems step=no-queue track=" + scStemNext[0].id)
 		if (scStemClaim || !scStemNext.length || !scStemQueue) return
 		const next = scStemNext[0]
 		scStemNext = scStemNext.slice(1)
@@ -8275,6 +11093,7 @@ SERVICES_MAIN = """
 		const total = scStemQueue.totalRenderStemsQueueCount || 0, left = scStemQueue.renderStemsQueueCount || 0
 		scStemAsked[next.id] = next.rows
 		scStemClaim = {id: next.id, total: total, left: left, heard: scStemHeard}
+		console.warn("EngineX stems step=hand track=" + next.id + " queue=" + left + "/" + total)
 		scStemQueue.startRenderTracks(next.id)
 		scStemRefused.restart()
 		Qt.callLater(scStemSettle)
@@ -8291,7 +11110,16 @@ SERVICES_MAIN = """
 	function scStemQueued(track) {
 		const lib = "/data/AppDataUser/AIR Music Technology/Engine/Engine Library/"
 		const id = track.indexOf(lib) === 0 ? (/^\\d+/.exec(track.slice(lib.length)) || [""])[0] : ""
-		if (!(id in scStemAsked)) return
+		if (!(id in scStemAsked)) {
+			// Engine named another track while ours waits for its name. Reporters post these logs, so Engine's own text never goes in (it
+			// holds a folder, and could hold a file name): only the number it named, when the text has the known "<number> <uuid>" form,
+			// and whether the folder is the internal library's.
+			if (scStemClaim) {
+				const named = /\\/(\\d+)(?:[ \\x00-\\x1f\\x7f][0-9a-f-]*[ \\x00-\\x1f\\x7f]*)?$/i.exec(track)
+				console.warn("EngineX stems step=queued-other want=" + scStemClaim.id + " got=" + (named ? named[1] : "none") + " internal=" + (track.indexOf(lib) === 0 ? "yes" : "no"))
+			}
+			return
+		}
 		scStemMark(scStemAsked[id], scStemQueue.totalRenderStemsQueueCount || 1)
 		delete scStemAsked[id]
 		if (scStemClaim && scStemClaim.id === id) {
@@ -8320,6 +11148,7 @@ SERVICES_MAIN = """
 			scStemClaim = {id: c.id, total: total, left: left, heard: scStemHeard}
 			return
 		}
+		console.warn("EngineX stems step=refused track=" + c.id + " queue=" + left + "/" + total)
 		scStemMark(scStemAsked[c.id] || [], "")
 		scStemClaim = null
 		scStemSend()
@@ -8345,12 +11174,18 @@ SERVICES_MAIN = """
 	// A track list row's state, by Engine's id for the row.
 	// Engine serializes getTrackUrisFromUniversalIds lines as QUrl("<file>?databaseUuid=...&trackId=...&uri=<uri>#<encoded(uri)>").
 	function scStemState(uid) {
-		if (!uid || (typeof root !== "undefined" && root && root.scScope === "tidal" && root.scTidalLoggedIn)) return ""
+		const official = typeof scStemOfficialIds !== "undefined" ? scStemOfficialIds : null // #513: official rows on their way
+		if (!uid || (typeof root !== "undefined" && root && root.scScope === "tidal" && root.scTidalLoggedIn && !(official && official.any))) return ""
 		const rows = scStemRows
 		let any = false
 		for (const k in rows) { any = true; break }
 		if (!any) return ""
 		const total = scStemTotal, done = scStemDone
+		if (official && official.any) {
+			const gid = official[scOfficialUri(uid)]
+			if (gid) return scStemPlace(rows[gid], total, done)
+			if (root.scScope === "tidal" && root.scTidalLoggedIn) return ""
+		}
 		const m = /(?:^|[?&\\r\\n])uri=streaming:\\/\\/TIDAL\\/Track\\/(\\d+)(?:#streaming%3A%2F%2FTIDAL%2FTrack%2F\\1)?(?:$|[\\r\\n])/.exec(Planck.librarianController.collectionController.getTrackUrisFromUniversalIds([uid]) || "")
 		return m ? scStemPlace(rows[m[1]], total, done) : ""
 	}
@@ -8378,6 +11213,8 @@ SERVICES_MAIN = """
 	onScStemCountChanged: {
 		console.warn("EngineX stems queue=" + scStemCount + "/" + scStemTotal + " progress=" + Math.round(scStemProgress * 100) + "% rows=" + JSON.stringify(scStemRows))
 		Qt.callLater(scStemSettle)
+		scStreamSoon.left = 3
+		scStreamSoon.restart()
 	}
 	onScStemRenderingChanged: console.warn("EngineX stems step=" + (scStemRendering ? "render" : "idle") + " queue=" + scStemCount + "/" + scStemTotal + " rows=" + Object.keys(scStemRows).length)
 	// The tapped row says the download failed for a while, then shows its length again.
@@ -8391,16 +11228,72 @@ SERVICES_MAIN = """
 		id: scStemRefused
 		interval: 30000
 		onTriggered: {
+			if (root.scStemClaim) console.warn("EngineX stems step=no-answer track=" + root.scStemClaim.id + " queue=" + root.scStemCount + "/" + root.scStemTotal)
 			if (root.scStemClaim) root.scStemMark(root.scStemAsked[root.scStemClaim.id] || [], "")
 			root.scStemClaim = null
 			root.scStemSend()
 		}
 	}
+	// #513: a track of Engine's own streaming services (TIDAL with the DJ's account, Apple Music, SoundCloud, Amazon Music). Engine makes no
+	// Stems of a streamed track and hands out no file, so stream-sync finds the same recording on a service the DJ is signed in to, as for
+	// Spotify, and that file is rendered by the selected Stems target (this deck, a LAN Computer, a Server). Loading the official track then
+	// loads the stemmed copy (scSwapOfficial). The row's own uri is the key; the marks and the queue use the gateway id it gets.
+	property var scStemOfficialIds: ({}) // uri -> gateway id, plus `any` once there is one
+	function scOfficialUri(uid) {
+		const c = Planck.librarianController && Planck.librarianController.collectionController
+		const m = c && c.getTrackUrisFromUniversalIds ? /(?:^|[?&\\r\\n])uri=(streaming:\\/\\/[^#&\\r\\n]*)/i.exec(String(c.getTrackUrisFromUniversalIds([uid]) || "")) : null
+		try { return m ? decodeURIComponent(m[1]) : "" } catch (e) { return m[1] }
+	}
+	// Why a tap or a drop on Stems came to nothing: one prompt for a burst of rows that fail alike.
+	readonly property string scStemTooMany: "Too many tracks at once. Add the rest again when these are done."
+	property var scStemSaidAt: ({})
+	function scStemSay(text) {
+		const now = Date.now()
+		if (now - (scStemSaidAt[text] || 0) < 10000) return
+		scStemSaidAt[text] = now
+		scReNotice(text, false)
+	}
+	// Rows dropped on the Stems list: an official one goes the same way as its swipe; every other row keeps its path.
+	function scStemDropped(info) {
+		const uri = scOfficialUri(info.uniqueID)
+		if (!uri || (/^streaming:\\/\\/tidal\\//i.test(uri) && !(root.scScope === "tidal" && root.scTidalLoggedIn && !root.scTidalSynthetic))) return false
+		const taken = root.scStemOfficial(uri, info.trackName, info.artist, info.trackLength)
+		if (taken === "busy" && root.scStemSay) root.scStemSay(root.scStemTooMany)
+		return !!taken
+	}
+	// A dropped row of Engine's TIDAL slot while another service is open: TIDAL's own track or a row of any EngineX service. With the DJ's TIDAL
+	// login on the deck the gateway tells which (rowOfTidalSlot).
+	function scStemAnyRow(info) {
+		const uri = root.scTidalLoggedIn ? scOfficialUri(info.uniqueID) : ""
+		return /^streaming:\\/\\/tidal\\//i.test(uri) && root.scStemOfficial(uri, info.trackName, info.artist, info.trackLength) || root.scStemStream(info.uniqueID)
+	}
+	// Returns true when the tap is taken, "busy" when too many are on their way, false for a row that is no official streaming track.
+	function scStemOfficial(uri, title, artist, length) {
+		try { uri = decodeURIComponent(String(uri || "")) } catch (e) {}
+		if (!/^streaming:\\/\\/(?!dropbox\\/|eaas\\/)[^\\/]+\\/Track\\/./i.test(uri) || !title) return false
+		if (root.scPerfBlocksOptional) { root.scReNotice(root.scPausedText(), false); return true }
+		if (Object.keys(root.scStemPending()).length >= root.scStemMax) { console.warn("EngineX stems step=queue-full"); return "busy" }
+		const x = new XMLHttpRequest()
+		x.open("GET", "http://127.0.0.1:8080/v1/enginex/stems/official?uri=" + encodeURIComponent(uri) + "&title=" + encodeURIComponent(title)
+			+ "&artist=" + encodeURIComponent(artist || "") + "&length=" + encodeURIComponent(length || ""))
+		x.onreadystatechange = function() {
+			if (x.readyState !== 4) return
+			let id = 0
+			try { id = x.status === 200 ? JSON.parse(x.responseText).id : 0 } catch (e) {}
+			console.warn("EngineX stems step=official status=" + x.status + " id=" + id)
+			if (!(id > 0)) { root.scReNotice(root.scT(/TIDAL needs a new sign-in/.test(x.responseText) ? "TIDAL needs you to sign in again. Open TIDAL on this deck, then try again." : "Download failed"), false); return }
+			root.scStemOfficialIds = Object.assign({}, root.scStemOfficialIds, { any: true, [uri]: String(id) })
+			if (root.scStemStream("gid:" + id) === "busy" && root.scStemSay) root.scStemSay(root.scStemTooMany)
+		}
+		x.send()
+		return true
+	}
 	function scStemStream(uid) {
 		const lib = Planck.librarianController.collectionController
-		const m = /(?:^|[?&\\r\\n])uri=streaming:\\/\\/TIDAL\\/Track\\/(\\d+)(?:#streaming%3A%2F%2FTIDAL%2FTrack%2F\\1)?(?:$|[\\r\\n])/.exec(lib.getTrackUrisFromUniversalIds([uid]) || "")
+		const m = /^gid:(\\d+)$/.exec(String(uid)) || /(?:^|[?&\\r\\n])uri=streaming:\\/\\/TIDAL\\/Track\\/(\\d+)(?:#streaming%3A%2F%2FTIDAL%2FTrack%2F\\1)?(?:$|[\\r\\n])/.exec(lib.getTrackUrisFromUniversalIds([uid]) || "")
 		if (!m) return false
-		if (typeof root !== "undefined" && root && root.scScope === "tidal" && root.scTidalLoggedIn) return true
+		if (root.scPerfBlocksOptional) { root.scReNotice(root.scPausedText(), false); return true }
+		if (typeof root !== "undefined" && root && root.scScope === "tidal" && root.scTidalLoggedIn && !/^gid:/.test(String(uid))) return true
 		// The service's track id from the row's uri: every row of one track, in any list, has it (the rows' own ids are per list),
 		// so it is the one key of the row marks, the download and the queue.
 		const gid = m[1]
@@ -8426,6 +11319,10 @@ SERVICES_MAIN = """
 				console.warn("EngineX stems step=source-failed status=" + x.status)
 				root.scStemMark([gid], "fail")
 				if (!scStemFailed.running) { scStemFailed.interval = 10000; scStemFailed.restart() }
+				// An official row's file comes from a service the DJ signed in to: say what to check.
+				if (/^gid:/.test(String(uid)) && root.scStemSay) root.scStemSay(/TIDAL sends this track encrypted/.test(x.responseText) ? "TIDAL sends this track encrypted, so EngineX cannot make its Stems."
+					: /TIDAL needs a new sign-in/.test(x.responseText) ? "TIDAL needs you to sign in again. Open TIDAL on this deck, then try again."
+					: "No signed-in service could get this track. Check the network and Settings > Services.")
 				return
 			}
 			const reply = JSON.parse(x.responseText)
@@ -8449,6 +11346,10 @@ SERVICES_MAIN = """
 				scStemImport.url = url
 				scStemImport.path = reply.path
 				scStemImport.tries = 40
+				scStemImport.answer = 0
+				// The file's type from a fixed list, never a part of its name ("Mr.Title" has no type): the services save different ones
+				// (Beatport's AAC is .mp4, its lossless .flac).
+				console.warn("EngineX stems step=import id=" + gid + " type=" + (/\\.(mp4|m4a|aac|flac|mp3|ogg|wav|aiff?)$/i.exec(reply.path) || ["", "other"])[1].toLowerCase())
 				scStemImport.restart()
 			})
 		}
@@ -8571,7 +11472,7 @@ SERVICES_MAIN = """
 	// The track is not the one that was chosen (or Engine cannot say any more): nothing is acted on, and the DJ reopens the track.
 	// `afterRemoval`: its Stems were already removed and only the new analysis was held back.
 	function scReChanged(reqId, afterRemoval) {
-		if (reqId) scMgrReport(reqId, "failed", afterRemoval ? "render_not_started" : "identity")
+		if (reqId) scMgrReport(reqId, "failed", reqId === root.scMgrFirst ? "changed" : afterRemoval ? "render_not_started" : "identity")
 		else if (afterRemoval) scReNotice("This track changed after its Stems were removed. Open it again from the list and tap Stems to analyze it.")
 		else scReNotice("This track changed or could not be checked. Open it again from the list and try again.")
 	}
@@ -8621,7 +11522,7 @@ SERVICES_MAIN = """
 	}
 	function scReNotice(text, good) {
 		try {
-			PlanckGUI.views.prompts.post({type: good ? Prompt.Info : Prompt.Warning, title: scT("Stems"), message: scT(text), options: Prompt.Ok})
+			PlanckGUI.views.prompts.post({type: good ? Prompt.Info : Prompt.Warning, title: scT("Stems"), message: scT(text), options: [{text: scT("OK"), role: Prompt.AcceptRole}]})
 		} catch (e) {
 			console.warn("EngineX stems analyze again: " + text)
 		}
@@ -8633,6 +11534,7 @@ SERVICES_MAIN = """
 		if (base) return base
 		const stemmed = !!row && (row.stemState === 3 || (!!row.modelData && row.modelData.stems === 3))
 		if (!stemmed || row.isStreamingTrack || row.streamingProviderName || !(row.modelData && row.modelData.trackId > 0)) return base
+		if (scPerfBlocksOptional) { scReNotice(scPausedText(), false); return true }
 		const uid = String(row.modelData.trackId)
 		if (scReUri(uid).indexOf("streaming:") === 0) return base
 		return scReAsk(uid, render)
@@ -8685,7 +11587,7 @@ SERVICES_MAIN = """
 			})
 			if (!p || !p.finished || typeof p.finished.connect !== "function") throw new Error("prompt unavailable")
 			if (del) p.message = scT("Delete the Stems of this track? They are not analyzed again.")
-			else p.message = scT("This track already has Stems. Delete them and analyze the track again?")
+			else p.message = scT("This track already has Stems. Analyze it again? The old ones are replaced when the new ones are ready.")
 			p.finished.connect(function(role) {
 				if (scReAsking !== tok) return
 				scReAsking = ""
@@ -8711,18 +11613,29 @@ SERVICES_MAIN = """
 	// A player swipe is already confirmed. Pin its exact output before asking
 	// Engine to remove anything: on some players there is no tracksRemoved.
 	property var scRePreparing: null
+	// The server's check reads every Stems library on every drive: with two large drives it took 95 to 105 s. The deck
+	// waits while that request is still open (our own server answers it or drops it, and a dropped one ends here at
+	// once); it gives up only when the request has ended without an answer, or after scRePrepareMax. Each tick looks again.
+	readonly property int scRePrepareMax: 600000
 	Timer {
 		id: scRePrepareTimeout
 		interval: 15000
 		onTriggered: {
-			if (!root.scRePreparing) return
+			const p = root.scRePreparing
+			if (!p) return
+			if (p.xhr && p.xhr.readyState !== 4 && Date.now() - p.at < root.scRePrepareMax) {
+				scRePrepareTimeout.restart()
+				return
+			}
 			root.scRePreparing = null
+			// A request still open is ended: the server stops its check, and no late answer starts anything.
+			try { if (p.xhr && p.xhr.readyState !== 4) p.xhr.abort() } catch (e) {}
 			root.scReChanged("", false)
 		}
 	}
 	function scRePrepare(uid, render, pin) {
 		const action = render ? "recalculate" : "delete"
-		const pending = {uid: uid}
+		const pending = {uid: uid, at: Date.now(), xhr: null}
 		root.scRePreparing = pending
 		scRePrepareTimeout.restart()
 		const finish = function(req) {
@@ -8748,6 +11661,7 @@ SERVICES_MAIN = """
 		}
 		try {
 			const x = new XMLHttpRequest()
+			pending.xhr = x
 			x.open("POST", "http://127.0.0.1:8080/v1/enginex/stems/requests/player")
 			x.setRequestHeader("Content-Type", "application/json")
 			x.onreadystatechange = function() {
@@ -8851,7 +11765,7 @@ SERVICES_MAIN = """
 		try { busy = scReOccupancy(f.uid) } catch (e) {}
 		const q = root.scStemQueue
 		if (busy !== "" || !q || typeof q.startRenderTracks !== "function") {
-			scReRenderFailed(f.reqId)
+			scReRenderFailed(f.reqId, busy)
 			return
 		}
 		// The number may point to another song by now: nothing is rendered for a track that is not the one that was chosen.
@@ -8895,15 +11809,20 @@ SERVICES_MAIN = """
 		let busy = "unknown"
 		try { busy = scReOccupancy(r.uid) } catch (e) {}
 		const q = root.scStemQueue
-		if (busy !== "" || !q || typeof q.startRenderTracks !== "function") { scReRenderFailed(r.reqId); return }
+		if (busy !== "" || !q || typeof q.startRenderTracks !== "function") { scReRenderFailed(r.reqId, busy); return }
 		let cur = null
 		try { cur = scRePin(r.uid) } catch (e) {}
 		if (!scReSame(r.pin, cur)) { scReChanged(r.reqId, true); return }
 		scReStartRender(r.uid, r.reqId, r.pin)
 	}
-	function scReRenderFailed(reqId) {
-		if (reqId) scMgrReport(reqId, "failed", "render_not_started")
-		else scReNotice("The Stems were removed but the new analysis could not start. Tap Stems to analyze the track.")
+	// `busy` is what the decks were when that kept the render back. A song that had no Stems lost none: it has reasons of its own.
+	function scReRenderFailed(reqId, busy) {
+		if (reqId && reqId === root.scMgrFirst) {
+			if (busy === "loaded") scMgrReport(reqId, "skipped", "loaded")
+			else if (busy) scMgrReport(reqId, "failed", "deck_unknown")
+			else scMgrReport(reqId, "failed", "not_taken")
+		} else if (reqId) scMgrReport(reqId, "failed", "render_not_started")
+		else scReNotice("The new analysis could not start. The track keeps its old Stems.")
 	}
 	// Engine names each track it queues "<library>/<track id> <library uuid>" (enqueueTrackRenderJob). Only the exact track of the
 	// render just started confirms it, by library and number (scReQueueMatches); a console request then reports done / render_started.
@@ -8925,7 +11844,8 @@ SERVICES_MAIN = """
 	function scReRenderConfirmed(r) {
 		scReRenderTimeout.stop()
 		scReRender = null
-		if (r.reqId) scMgrReport(r.reqId, "done", "render_started")
+		if (r.reqId && r.reqId === root.scMgrFirst) scMgrReport(r.reqId, "done", "render_queued")
+		else if (r.reqId) scMgrReport(r.reqId, "done", "render_started")
 	}
 	// The wait for Engine to name the track is over. Names that did not match are judged once more, with the map of origins as it is now;
 	// a deck that never got the map is not a reason to say "could not start" (the map is fetched once, and the names judged again).
@@ -8995,9 +11915,10 @@ SERVICES_MAIN = """
 	// each request through the flow above. Nothing is kept across a restart. Exact identity: Engine itself must say that the universal id
 	// it is given is this library's (databaseUuid, trackId) track. A track on any deck is skipped; an unknown deck state fails closed.
 	// The request names the library's own track number. Engine's universal id is (library slot << 48) | that number (scStemSlot), so
-	// the plain number is only the universal id in slot 0. The deck tries it, and the id in every slot it has seen with this library's
-	// UUID (scStemSlots, learned from the rows it drew); each candidate counts only when Engine names exactly this library and number.
-	// Two candidates that both do (the same library in two slots) cannot be told apart: nothing is acted on.
+	// the plain number is only the universal id in slot 0. A universal id is a number QML holds exactly (scReParse), so there are 32
+	// slots, and every one is asked: Engine answers for a drive whether or not a row of it was ever drawn (#538; the slots learned
+	// from drawn rows missed a drive the DJ had not opened). Each candidate counts only when Engine names exactly this library and
+	// number. Two candidates that both do (the same library in two slots) cannot be told apart: nothing is acted on.
 	function scMgrIs(uid, want, tid) {
 		const p = scReParse(uid)
 		return !!p && p.uuid === want && p.tid === tid
@@ -9035,16 +11956,9 @@ SERVICES_MAIN = """
 		if (!(tid > 0) || Math.floor(tid) !== tid || tid >= 281474976710656 || !want) return {why: "identity"}
 		const pinned = scMgrPinOf(req)
 		if (!pinned) return {why: "identity"}
-		const cands = [String(tid)]
-		const slots = scStemSlots && typeof scStemSlots === "object" ? scStemSlots : {}
-		for (const k of Object.keys(slots)) {
-			const s = slots[k]
-			if (!s || s.uuid !== want || !(s.base > 0) || s.base % 281474976710656 !== 0) continue
-			const uid = String(s.base + tid)
-			if (cands.indexOf(uid) < 0) cands.push(uid)
-		}
 		let found = ""
-		for (const uid of cands) {
+		for (let slot = 0; slot < 32; ++slot) {
+			const uid = String(slot * 281474976710656 + tid)
 			if (!scMgrIs(uid, want, tid)) continue
 			// The same library and number in two slots cannot be told apart: nothing is acted on.
 			if (found) return {why: "identity"}
@@ -9054,13 +11968,15 @@ SERVICES_MAIN = """
 		const pin = scMgrPinned(found, pinned)
 		return pin ? {uid: found, pin: pin} : {why: "changed"}
 	}
+	property string scMgrFirst: "" // the request that makes a song's first Stems, the last one started (#549)
 	function scMgrStart(req) {
 		if (!req || !req.id) return
-		if (req.action !== "recalculate" && req.action !== "delete") { scMgrReport(req.id, "failed", "bad_action"); return }
+		const first = req.action === "render"
+		if (req.action !== "recalculate" && req.action !== "delete" && !first) { scMgrReport(req.id, "failed", "bad_action"); return }
 		if (scReFlow || scReRender) { scMgrReport(req.id, "failed", "busy"); return }
 		const q = root.scStemQueue
-		// A Delete needs only Engine's removal, as the deck's own Delete does (scReCheck); only Recalculate renders afterwards.
-		if (!q || typeof q.removeStemsFromDrive !== "function" || (req.action === "recalculate" && typeof q.startRenderTracks !== "function")) { scMgrReport(req.id, "failed", "unavailable"); return }
+		// A Delete needs only Engine's removal, as the deck's own Delete does (scReCheck); only Recalculate renders afterwards. First Stems need only the render.
+		if (!q || (!first && typeof q.removeStemsFromDrive !== "function") || (req.action !== "delete" && typeof q.startRenderTracks !== "function")) { scMgrReport(req.id, "failed", "unavailable"); return }
 		const hit = scMgrMaps(req)
 		if (!hit.uid) { scMgrReport(req.id, "failed", hit.why === "changed" ? "changed" : "identity"); return }
 		const uid = hit.uid
@@ -9070,6 +11986,13 @@ SERVICES_MAIN = """
 		// The number and library in the Stems file's own name, when that names another library (an Engine DJ Desktop export).
 		const origin = req.originTrackId > 0 && req.originUuid ? {id: parseInt(req.originTrackId), uuid: String(req.originUuid).trim().toLowerCase()} : null
 		hit.pin.origin = origin
+		if (first) {
+			// Nothing to remove: the way of a Recalculate from where its Stems are gone, the server's last look included.
+			root.scMgrFirst = String(req.id)
+			scReFlowPin = hit.pin
+			scReFinishRemoval({uid: uid, reqId: root.scMgrFirst, render: true}, false)
+			return
+		}
 		scReBegin(uid, req.action === "recalculate", req.id, hit.pin, origin)
 	}
 	// Asks the server whether a running Web Console request's track is still exactly the one verified when it was made, its drive's
@@ -9122,7 +12045,8 @@ SERVICES_MAIN = """
 		scMgrPolling = true
 		try {
 			const x = new XMLHttpRequest()
-			x.open("GET", "http://127.0.0.1:8080/v1/enginex/stems/requests/next")
+			// How many tracks Engine still has to make: the next one loses its old Stems only when its turn has come (#549).
+			x.open("GET", "http://127.0.0.1:8080/v1/enginex/stems/requests/next?left=" + (scStemTotal > 0 ? Math.max(1, scStemCount) : 0))
 			x.onreadystatechange = function() {
 				if (x.readyState !== 4) return
 				scMgrPolling = false
@@ -9153,6 +12077,41 @@ SERVICES_MAIN = """
 	property string scStemSrcEpoch: "" // names the server process that made it: a restarted server counts versions from 1 again
 	property var scStemSlots: ({}) // universal-id library slot -> {uuid, base, at}
 	property bool scStemSrcBusy: false
+	// #548: the songs whose Stems a computer has made without Engine, library uuid -> {track id: true}. Engine learns of them when the drive comes in the
+	// next time; until then its rows say "no Stems", although a deck that loads the song has them. null: there are none, and then no row asks for anything.
+	property var scStemMade: null
+	function scStemByComputer(uid) {
+		const id = Number(uid), all = scStemMade
+		if (!all || !(id > 0)) return false
+		const s = scStemSlot(id), lib = s.uuid ? all[s.uuid] : null
+		return !!lib && lib[String(id - s.base)] === true
+	}
+	// #513: the streamed rows whose Stems exist, by the title they show: a gateway row by its number, a row of Engine's own services as
+	// "<service>-<id>" (streamedStems in stream-sync). Engine knows nothing of them, so their rows had no Stems icon until they were loaded.
+	// null: there is none, and then no row asks for anything. A row asks Engine for its uri only when its title is in here.
+	property var scStreamStems: null // title -> {row id: what made its Stems, "" while that is not known}
+	// undefined: this streamed row has no Stems. Else what made them, a tag as in scStemSrc.
+	function scStreamStem(title, uid) {
+		const all = scStreamStems, name = String(title || "").trim()
+		const ids = all && name && Object.prototype.hasOwnProperty.call(all, name) ? all[name] : null
+		const m = ids && typeof ids === "object" ? /^streaming:\\/\\/([^\\/]+)\\/Track\\/(.+)$/i.exec(scOfficialUri(uid)) : null
+		if (!m) return undefined
+		const other = m[1].toLowerCase().replace(/ /g, "") + "-" + m[2]
+		for (const id of /^tidal$/i.test(m[1]) ? [m[2], other] : [other])
+			if (Object.prototype.hasOwnProperty.call(ids, id)) return String(ids[id] || "")
+		return undefined
+	}
+	// A render has ended: the icon comes with the next answers, not only with the next regular question. The first one makes stream-sync look.
+	Timer {
+		id: scStreamSoon
+		property int left: 0
+		interval: 2000
+		repeat: true
+		onTriggered: {
+			running = --left > 0
+			root.scStemSrcPoll()
+		}
+	}
 	function scStemSrcPoll() {
 		if (scStemSrcBusy || typeof XMLHttpRequest !== "function") return
 		scStemSrcBusy = true
@@ -9169,6 +12128,8 @@ SERVICES_MAIN = """
 				root.scStemSrcEpoch = typeof d.epoch === "string" ? d.epoch : ""
 				root.scStemOrigin = d.origins && typeof d.origins === "object" ? d.origins : {}
 				root.scStemSrc = d.libraries
+				root.scStemMade = d.computer && typeof d.computer === "object" && Object.keys(d.computer).length ? d.computer : null
+				root.scStreamStems = d.streams && typeof d.streams === "object" && Object.keys(d.streams).length ? d.streams : null
 				root.scStemSrcVer = d.version
 			}
 			x.send()
@@ -9205,14 +12166,16 @@ SERVICES_MAIN = """
 		return lib ? String(lib[String(id - s.base)] || "") : ""
 	}
 	// The label: a model or backend name. A model after the tag's colon (htdemucs:ft) is shown after the name.
-	function scStemSrcLabel(uid) {
-		const tag = scStemSrcTag(uid)
+	// Engine DJ Desktop Stems keep the stock icon with no extra word (#462 item 2); on-deck EngineX renders stay labelled (#478).
+	function scStemSrcLabel(uid) { return scStemSrcName(scStemSrcTag(uid)) }
+	function scStemSrcName(tag) {
 		if (!tag) return ""
 		const parts = tag.split(":")
-		const names = {htdemucs: "HTDemucs", engine: "Engine", hpss: "HPSS", stock: "Deck", desktop: "Desktop"}
+		const names = {htdemucs: "HTDemucs", engine: "Engine", hpss: "HPSS", stock: "Deck"}
 		if (!Object.prototype.hasOwnProperty.call(names, parts[0])) return ""
 		const name = names[parts[0]]
-		const model = parts.length > 1 ? parts.slice(1).join(":").slice(0, 10) : ""
+		// The model's own "htdemucs_" prefix is not repeated after the name: htdemucs_ft (the High quality) reads "HTDemucs ft".
+		const model = parts.length > 1 ? parts.slice(1).join(":").replace(/^htdemucs_/i, "").slice(0, 10) : ""
 		return scT(name) + (model ? " " + model : "")
 	}
 	// Engine asks before it removes a Stems file: confirmed only for the removal this flow itself started, once.
@@ -9345,20 +12308,28 @@ SERVICES_MAIN = """
 		property string url: ""
 		property string path: ""
 		property int tries: 0
+		property int answer: 0 // HTTP status of the last look-up that answered, 0 for none
+		property var looking: null // {x: request, path: its file}
 		property var trackIds: null
 		property var rows: [] // the gateway ids of the rows this import is for (root.scStemRows)
 		interval: 250; repeat: true
 		function render(id) {
 			if (!running) return // a slower reply after the render already started
+			console.warn("EngineX stems step=imported id=" + rows[0] + " track=" + id)
 			root.scStemHand(id, rows)
 			stop()
 		}
 		onTriggered: {
+			if (tries <= 0) console.warn("EngineX stems step=import-failed id=" + rows[0] + " lookup=" + answer)
 			if (tries-- <= 0) { root.scStemMark(rows, ""); stop(); return } // Engine did not import the file
-			const x = new XMLHttpRequest()
+			// One look-up at a time: the library can be busy for longer than a tick, and they would wait in a row for it.
+			if (looking && looking.path === path && looking.x.readyState > 0 && looking.x.readyState < 4) return
+			const x = new XMLHttpRequest(), asked = path // one about the last file must not count for the next
+			looking = {x: x, path: path}
 			x.open("GET", "http://127.0.0.1:8080/v1/enginex/stems/track-id?path=" + encodeURIComponent(path))
 			x.onreadystatechange = function() {
-				if (x.readyState !== 4) return
+				if (x.readyState !== 4 || path !== asked) return
+				answer = x.status
 				if (x.status === 200) {
 					const r = JSON.parse(x.responseText)
 					if (r.trackId > 0) render(r.trackId)
@@ -9383,12 +12354,34 @@ SERVICES_MAIN = """
 				const t = root.scHasMixer && root.scTr("/Engine/Deck" + deckIdx + "/Track/SongLoaded")
 				return !!(t && t.state)
 			}
-			onScFxLoadedChanged: if (scFxReady && scFxLoaded) root.scClearLoadedFx(deckIdx)
+            readonly property bool scFxLoading: {
+                const t = root.scHasMixer && root.scTr("/Engine/Deck" + deckIdx + "/Track/SongLoading")
+                return !!(t && t.state)
+            }
+            onScFxLoadingChanged: if (scFxReady && scFxLoading) root.scFxMarkTrackLoad()
+            onScFxLoadedChanged: if (scFxReady && scFxLoaded) {
+                root.scFxMarkTrackLoad()
+                root.scClearLoadedFx(deckIdx)
+            }
 			// Pads stay in Engine's own mode (HOT CUE) when a track loads (#71): they
 			// used to jump to STEMS for every stemmed track, which is every track.
 			readonly property QObjProperty pUri: Planck.getProperty("/Engine/Deck%1/Track/TrackUri".arg(deckIdx))
 			readonly property string uri: pUri && pUri.translator ? pUri.translator.string : ""
-			onUriChanged: root.scSwapStemmed(deckIdx, uri)
+			onUriChanged: {
+				root.scFxMarkTrackLoad()
+				scUriNew = true
+				root.scSwapStemmed(deckIdx, uri)
+			}
+			// The track a deck already holds, loaded again: Engine unloads and loads it, but its uri never changes (watched on 5.4.0). Without
+			// this, Stems made of the track on the deck did not come with the next load of it (#513).
+			property bool scUriNew: false
+			readonly property QObjProperty pSongLoaded: Planck.getProperty("/Engine/Deck%1/Track/SongLoaded".arg(deckIdx))
+			readonly property bool songLoaded: !!(pSongLoaded && pSongLoaded.translator && pSongLoaded.translator.state)
+			onSongLoadedChanged: {
+				if (!songLoaded) return
+				if (!scUriNew && /^streaming:/i.test(uri)) root.scSwapStemmed(deckIdx, uri)
+				scUriNew = false
+			}
 		}
 	}
 	property var scPriorityXhr: null
@@ -9404,7 +12397,7 @@ SERVICES_MAIN = """
 		const key = source + ":" + (deck || 0) + ":" + (hasPath ? path : net)
 		if (key === scPriorityLast) return
 		scPriorityLast = key
-		if (!scPriorityXhr) scPriorityXhr = new XMLHttpRequest()
+		if (!scPriorityXhr) scPriorityXhr = new XMLHttpRequest() // kept: one object for good
 		if (scPriorityXhr.readyState > 0 && scPriorityXhr.readyState < 4) scPriorityXhr.abort()
 		scPriorityXhr.open("POST", "http://127.0.0.1:8080/v1/enginex/rekordbox/priority")
 		scPriorityXhr.setRequestHeader("Content-Type", "application/json")
@@ -9414,15 +12407,17 @@ SERVICES_MAIN = """
 	// is swapped for that copy as it loads, so the deck has its Stems. Engine's
 	// own import finds the track it already imported; a playing deck is left alone.
 	function scSwapStemmed(deck, uri) {
-		// Every URI change (a load, an unload, the same track again) is a new load of the deck: an answer to an older one is dropped (#305).
+		// Every call (another URI, or the same track loaded again) is a new load of the deck: an answer to an older one is dropped (#305).
 		const load = root.scLoadSeq[deck] = (root.scLoadSeq[deck] || 0) + 1
 		const m = /^streaming:\\/\\/TIDAL\\/Track\\/(\\d+)$/.exec(uri)
 		const slot = root.scScope || "tidal" // what the slot's backend is as this track loads
-		// Real TIDAL's tracks: a gateway track of the same number is not this one. The scope must really be tidal: with no scope selected
-		// (TIDAL disabled in Sources keeps the pairing) the gateway can still be what plays, and "tidal" above is only the mark's default.
+		// Real TIDAL's tracks: a gateway track of the same number is not this one, unless the gateway says this load is its own (a row of
+		// another service in a playlist, #513). The scope must really be tidal: with no scope selected (TIDAL disabled in Sources keeps the
+		// pairing) the gateway can still be what plays, and "tidal" above is only the mark's default.
 		const real = root.scScope === "tidal" && root.scTidalLoggedIn
 		root.scNoteService(deck, m ? slot : "") // the last track's service must not outlive it
 		if (m && typeof root !== "undefined" && root && root.scStemRows && root.scStemRows[m[1]] === "fail") { if (root.scStemMark) root.scStemMark([m[1]], ""); if (root.scStemFailSweep) root.scStemFailSweep() }
+		if (root.scSwapOfficial && (real || (!m && /^streaming:/i.test(uri)))) root.scSwapOfficial(deck, uri, load)
 		if (!m) {
 			if (uri && root.scFourDeckRole === "") {
 				const np = Planck.getProperty("/Engine/Deck%1/Track/TrackNetworkPath".arg(deck))
@@ -9436,10 +12431,29 @@ SERVICES_MAIN = """
 			if (x.readyState !== 4 || root.scLoadSeq[deck] !== load) return
 			const cur = Planck.getProperty("/Engine/Deck%1/Track/TrackUri".arg(deck)) // the deck may have no listener (four-deck roles) while its track changes
 			if (!cur || !cur.translator || cur.translator.string !== uri) return
-			if (!real) root.scNoteService(deck, root.scServiceOf(x) || slot) // 404 (no stemmed copy) names the service too
-			if (x.status !== 200 || real || Planck.getProperty("/Engine/Deck%1/PlayState".arg(deck)).translator.state) return
+			const whose = x.getResponseHeader("X-Enginex-Load"), ours = !real || whose === "own"
+			if (ours) root.scNoteService(deck, whose === "tidal" ? "tidal" : root.scServiceOf(x) || slot) // 404 (no stemmed copy) names the service too
+			// No row of ours: a track of TIDAL's own offline library, loaded while another service is open (#513).
+			if (!real && x.status === 404 && !root.scServiceOf(x) && root.scSwapOfficial) root.scSwapOfficial(deck, uri, load)
+			if (x.status !== 200 || !ours || Planck.getProperty("/Engine/Deck%1/PlayState".arg(deck)).translator.state) return
 			const info = JSON.parse(x.responseText)
 			if (info.ready === false) return
+			Planck.getProperty("/Client/Librarian/AddToDatabaseAndLoadToDeck%1".arg(deck)).translator.url = "file://" + encodeURI(info.path).replace(/#/g, "%23").replace(/\\?/g, "%3F")
+		}
+		x.send()
+	}
+	// #513: the stemmed copy of an official streaming track, asked for by the uri Engine loads. Same rules as above: only this load, only once
+	// the Stems are ready, never on a playing deck.
+	function scSwapOfficial(deck, uri, load) {
+		const x = new XMLHttpRequest()
+		x.open("GET", "http://127.0.0.1:8080/v1/enginex/stems/local?uri=" + encodeURIComponent(uri))
+		x.onreadystatechange = function() {
+			if (x.readyState !== 4 || x.status !== 200 || root.scLoadSeq[deck] !== load) return
+			const cur = Planck.getProperty("/Engine/Deck%1/Track/TrackUri".arg(deck))
+			if (!cur || !cur.translator || cur.translator.string !== uri || Planck.getProperty("/Engine/Deck%1/PlayState".arg(deck)).translator.state) return
+			const info = JSON.parse(x.responseText)
+			if (info.ready !== true || !info.path) return
+			console.warn("EngineX stems step=official-swap deck=" + deck)
 			Planck.getProperty("/Client/Librarian/AddToDatabaseAndLoadToDeck%1".arg(deck)).translator.url = "file://" + encodeURI(info.path).replace(/#/g, "%23").replace(/\\?/g, "%3F")
 		}
 		x.send()
@@ -9459,7 +12473,7 @@ SERVICES_MAIN = """
 					console.warn("EngineX load step=carrier scope=" + root.scScope + " loggedIn=" + !!provider.loggedIn)
 					if (!provider.loggedIn && root.scTidalLogoutPending) {
 						root.scTidalLogoutPending = false
-						if (root.scScope !== "tidal") root.scGatewayLogin(tidalProvider)
+						if (root.scScope !== "tidal") root.scGatewayLogin(tidalProvider, true)
 					}
 				}
 			}
@@ -9467,10 +12481,149 @@ SERVICES_MAIN = """
 		}
 	}
 """
+# Perf wave 2: the deck-side default of the Web Console switch "Rest hidden waveforms"; keep equal to
+# uiPauseHiddenWaveformsDefault in pkg/webui/ui_settings.go (PauseHiddenWaveformsDefaultTest checks it).
+PAUSE_HIDDEN_WAVEFORMS_DEFAULT = True
+SERVICES_MAIN = SERVICES_MAIN.replace("@REQUESTS@", REQUESTS)
+SERVICES_MAIN = SERVICES_MAIN.replace("@PAUSE_HIDDEN_WAVEFORMS_DEFAULT@", "true" if PAUSE_HIDDEN_WAVEFORMS_DEFAULT else "false")
 
 USB_PREPARING_BANNER = """
 		// Like stock RetryingHint.qml: passive feedback. Modal prompts.post would
 		// steal live playback controls and focus (#142).
+		Popup {
+			id: scMediaRoPopup
+			objectName: "EngineX_ReadOnlyPrompt"
+			// Not `root`: that is the panel, which nearly every model has standing on its side (800x1280). Measured from its corner
+			// the question lay above the picture, and nobody ever saw it (#466).
+			parent: uiContainer
+			x: Math.round((uiContainer.width - width) / 2)
+			y: 56
+			width: Math.min(540, uiContainer.width - 48)
+			height: scMediaRoCol.implicitHeight + 36
+			padding: 0
+			z: ZValues.Modal
+			modal: false
+			dim: false
+			focus: false
+			closePolicy: Popup.NoAutoClose
+			visible: root.scMediaRoDrive !== ""
+			readonly property bool scRo: root.scMediaRoLast // the lit button is what happens when nobody answers
+			Component.onDestruction: root.scMediaRoStop()
+			Connections {
+				target: root
+				function onIsQuittingChanged() {
+					if (root.isQuitting) root.scMediaRoStop()
+				}
+			}
+			background: Rectangle {
+				radius: 14
+				color: Style.surface02Color
+				border.width: 2
+				border.color: Style.active01Color
+				MouseArea { anchors.fill: parent }
+			}
+			contentItem: Item {
+				implicitWidth: scMediaRoPopup.width
+				implicitHeight: scMediaRoCol.implicitHeight + 36
+				Column {
+					id: scMediaRoCol
+					anchors { left: parent.left; right: parent.right; top: parent.top; margins: 18 }
+					spacing: 16
+					Text {
+						objectName: "EngineX_ReadOnlyPrompt_Title"
+						width: parent.width
+						horizontalAlignment: Text.AlignHCenter
+						elide: Text.ElideMiddle
+						maximumLineCount: 2
+						wrapMode: Text.Wrap
+						text: root.scT("Use %1 read-only?").arg(root.scMediaRoDrive)
+						color: Style.font02Color
+						font.pixelSize: 22
+						font.family: root.robotoMediumFontLoader.name
+					}
+					Row {
+						width: parent.width
+						spacing: 16
+						readonly property real btnW: Math.floor((width - spacing) / 2)
+						Rectangle {
+							objectName: "EngineX_ReadOnlyPrompt_RO"
+							width: parent.btnW; height: 52; radius: 10
+							color: scRoBtnMa.pressed ? Style.surface01Color : scMediaRoPopup.scRo ? Style.active01Color : Style.surface03Color
+							border.width: 1; border.color: Style.disabled01Color
+							Text {
+								anchors.centerIn: parent
+								width: parent.width - 16
+								horizontalAlignment: Text.AlignHCenter
+								elide: Text.ElideRight
+								text: root.scT("Read-only")
+								color: scMediaRoPopup.scRo && !scRoBtnMa.pressed ? Style.surface01Color : Style.font02Color
+								font.pixelSize: 20
+								font.family: root.robotoMediumFontLoader.name
+							}
+							MouseArea { id: scRoBtnMa; anchors.fill: parent; onClicked: root.scMediaRoReply("ro") }
+						}
+						Rectangle {
+							objectName: "EngineX_ReadOnlyPrompt_Normal"
+							width: parent.btnW; height: 52; radius: 10
+							color: scNormBtnMa.pressed || scMediaRoPopup.scRo ? Style.surface03Color : Style.active01Color
+							Text {
+								anchors.centerIn: parent
+								width: parent.width - 16
+								horizontalAlignment: Text.AlignHCenter
+								elide: Text.ElideRight
+								text: root.scT("Normal")
+								color: scNormBtnMa.pressed || scMediaRoPopup.scRo ? Style.font02Color : Style.surface01Color
+								font.pixelSize: 20
+								font.family: root.robotoMediumFontLoader.name
+							}
+							MouseArea { id: scNormBtnMa; anchors.fill: parent; onClicked: root.scMediaRoReply("normal") }
+						}
+					}
+				}
+				Rectangle {
+					id: scMediaRoBar
+					objectName: "EngineX_ReadOnlyPrompt_Bar"
+					anchors { left: parent.left; bottom: parent.bottom; leftMargin: 12; bottomMargin: 4 }
+					height: 4; radius: 2
+					color: Style.active01Color
+					opacity: 0.7
+					width: Math.max(0, scMediaRoPopup.width - 24)
+					NumberAnimation on width {
+						id: scMediaRoBarAnim
+						running: scMediaRoPopup.visible
+						from: Math.max(0, scMediaRoPopup.width - 24)
+						to: 0
+						duration: root.scMediaRoTimeoutMs
+					}
+				}
+			}
+		}
+		// A turntable whose input is silent: the deck would stand there and nobody would know why (#333). Touches go through it.
+		Rectangle {
+			objectName: "EngineX_DvsMissingBanner"
+			enabled: false
+			visible: root.scDvsMissingShown && root.scDvsMissing !== ""
+			z: 900
+			anchors.horizontalCenter: parent.horizontalCenter
+			y: 70
+			height: scDvsMissingLabel.implicitHeight + 24
+			width: Math.min(parent.width - 32, 760)
+			radius: 8
+			color: Style.surface03Color
+			border.width: 1
+			border.color: Style.active01Color
+			Text {
+				id: scDvsMissingLabel
+				anchors.centerIn: parent
+				width: parent.width - 32
+				horizontalAlignment: Text.AlignHCenter
+				wrapMode: Text.WordWrap
+				text: "DVS: " + root.scDvsMissingText()
+				color: Style.font02Color
+				font.pixelSize: 20
+				font.family: root.robotoMediumFontLoader.name
+			}
+		}
 		Rectangle {
 			objectName: "EngineX_UsbPreparingBanner"
 			enabled: false
@@ -9483,7 +12636,7 @@ USB_PREPARING_BANNER = """
 			radius: 8
 			color: Style.surface03Color
 			border.width: 1
-			border.color: root.scUsbPrepareError !== "" ? (Style.errorColor || "#e05050") : Style.active01Color
+			border.color: root.scUsbPrepareError !== "" ? Style.error01Color : Style.active01Color
 			Text {
 				id: scUsbPreparingLabel
 				anchors.centerIn: parent
@@ -9808,7 +12961,7 @@ SOURCE_ENTER = """
         const row = available ? nav.availableSourceIndex : nav.connectedSourceIndex
         const name = row >= 0 ? String(model.data(model.index(row, 0), root.scSourceNameRole)).trim() : ""
         const streaming = root.scSourceTypeText(model, row) === "Streaming"
-        if (streaming && ["TIDAL", "Tidal", "SoundCloud", "Beatport LINK"].indexOf(name) >= 0) {
+        if (streaming && ["TIDAL", "Tidal", "Beatport LINK"].indexOf(name) >= 0) {
             if (root.scScope && root.scSources.indexOf(root.scScope) >= 0) root.scOpen(root.scScope)
             return
         }
@@ -9824,7 +12977,7 @@ SOURCE_FOOTER = """
 	readonly property var pScSourceIndex: Planck.getProperty("/Qml/ControlFocus/ScSourceIndex")
 	readonly property var pScSourceSelect: Planck.getProperty("/Qml/ControlFocus/ScSourceSelect")
 	function scHiddenSourceName(name, typeText) {
-		return typeText === "Streaming" && ["TIDAL", "Tidal", "SoundCloud", "Beatport", "Beatport LINK"].indexOf(String(name || "")) >= 0
+		return typeText === "Streaming" && ["TIDAL", "Tidal", "Beatport", "Beatport LINK"].indexOf(String(name || "")) >= 0
 	}
 	// EngineX's internal save drive (engine-ui-guard registers it with -extraDriveDir):
 	// Engine keeps streamed tracks' cues, loops and grids there and has nothing on it
@@ -10039,7 +13192,8 @@ SOURCE_FOOTER = """
 """
 
 # Connect New Sources, minus stock TIDAL (kept integrated for the custom services; Engine
-# names it "Tidal"), SoundCloud and Beatport LINK, which stream-sync replaces. A GridView keeps a blank cell for a hidden delegate; Grid skips it.
+# names it "Tidal") and Beatport LINK, which stream-sync replaces. Stock SoundCloud stays visible
+# for Go+ subscribers (#484). A GridView keeps a blank cell for a hidden delegate; Grid skips it.
 # The GridView properties SourceScreen.qml sets stay declared.
 AVAILABLE_SOURCE = """import QtQuick
 import Planck
@@ -10064,7 +13218,7 @@ Grid {
 		id: scRepeater
 		model: Planck.librarianController.browserSourceControllerPtr().availableSourceModel()
 		delegate: AvailableSourceDelegate {
-			visible: model.typeText !== "Streaming" || ["TIDAL", "Tidal", "SoundCloud", "Beatport LINK"].indexOf(model.name) < 0
+			visible: model.typeText !== "Streaming" || ["TIDAL", "Tidal", "Beatport LINK"].indexOf(model.name) < 0
 			width: availableSource.cellWidth
 			height: availableSource.cellHeight
 			cellContentWidth: availableSource.cellWidth - availableSource.cellPadding * 2
@@ -10083,6 +13237,7 @@ BLUETOOTH_OUT_ENTRY = """            PrefsConditionalEntry {
                     text: "Output Source"
                     objectName: "Bluetooth_OutputSource"
                     textColor: Style.font02Color
+                    readonly property var ids: root.scBtLayers
                     values: root.scBtLabels(root.scBtLayers)
                     currentValue: root.scBtLabel(root.scBtLayer)
                     onSelected: index => {
@@ -10094,6 +13249,82 @@ BLUETOOTH_OUT_ENTRY = """            PrefsConditionalEntry {
                 }
             }
 """
+BLUETOOTH_VOLUME_STEPPER = """\
+            PrefsSliderEntry {
+                text: "Bluetooth Device Volume"
+                objectName: "Bluetooth_Volume"
+                textColor: Style.font02Color
+                value: pressed ? visualPosition : (Planck.bluetooth ? Planck.bluetooth.volume : 0)
+                onSliderMoved: if (Planck.bluetooth) Planck.bluetooth.volume = Math.max(0, Math.min(1, Math.round(value * 20) / 20))
+                stepSize: 0.05
+                snapMode: Slider.SnapAlways
+                sliderWidth: narrow ? PrefsComponentSizes.SliderWidths.Smaller : PrefsComponentSizes.SliderWidths.Default
+                sliderValueItem: Row {
+                    id: btVolRow
+                    spacing: -1
+                    readonly property real vol: Planck.bluetooth ? Planck.bluetooth.volume : 0
+                    readonly property bool canDec: vol > 0.001
+                    readonly property bool canInc: vol < 0.999
+                    function scStepVolume(delta) {
+                        if (!Planck.bluetooth) return
+                        Planck.bluetooth.volume = Math.max(0, Math.min(1, Math.round((vol + delta) * 20) / 20))
+                    }
+                    Rectangle {
+                        objectName: "Bluetooth_Volume_Dec"
+                        width: 34
+                        height: 40
+                        color: btVolDecTap.pressed && btVolRow.canDec ? "#6a6a6a" : "#4a4a4a"
+                        border { width: 1; color: "#a8a8a8" }
+                        Text {
+                            anchors.centerIn: parent
+                            text: "-"
+                            font: Style.fontH3
+                            color: btVolRow.canDec ? "#ffffff" : "#707070"
+                        }
+                        MouseArea {
+                            id: btVolDecTap
+                            anchors.fill: parent
+                            enabled: btVolRow.canDec
+                            onClicked: btVolRow.scStepVolume(-0.05)
+                        }
+                    }
+                    Rectangle {
+                        objectName: "Bluetooth_Volume_Value"
+                        width: 54
+                        height: 40
+                        z: 1
+                        color: "#353a42"
+                        border { width: 1; color: "#a8a8a8" }
+                        Text {
+                            objectName: "Bluetooth_Volume_Text"
+                            anchors.centerIn: parent
+                            text: Math.round(btVolRow.vol * 100) + "%"
+                            font: Style.fontH4
+                            color: "#ffffff"
+                        }
+                    }
+                    Rectangle {
+                        objectName: "Bluetooth_Volume_Inc"
+                        width: 34
+                        height: 40
+                        color: btVolIncTap.pressed && btVolRow.canInc ? "#6a6a6a" : "#4a4a4a"
+                        border { width: 1; color: "#a8a8a8" }
+                        Text {
+                            anchors.centerIn: parent
+                            text: "+"
+                            font: Style.fontH3
+                            color: btVolRow.canInc ? "#ffffff" : "#707070"
+                        }
+                        MouseArea {
+                            id: btVolIncTap
+                            anchors.fill: parent
+                            enabled: btVolRow.canInc
+                            onClicked: btVolRow.scStepVolume(0.05)
+                        }
+                    }
+                }
+            }"""
+
 BLUETOOTH_SELECT = [
     ("    navigation: controller.navigation\n",
      "    navigation: controller.navigation\n"
@@ -10102,9 +13333,128 @@ BLUETOOTH_SELECT = [
      "        function onVisibleChanged() { if (dialog.controller.visible) root.scBtLoad() }\n"
      "    }\n"
      "    Component.onCompleted: root.scBtLoad()\n"),
-    ('            PrefsSliderEntry {\n                text: "Bluetooth Device Volume"\n',
-     BLUETOOTH_OUT_ENTRY + '            PrefsSliderEntry {\n                text: "Bluetooth Device Volume"\n'),
+    ('            PrefsSliderEntry {\n'
+     '                text: "Bluetooth Device Volume"\n'
+     '                objectName: "Bluetooth_Volume"\n'
+     '                textColor: Style.font02Color\n'
+     '                value: pressed ? visualPosition : Planck.bluetooth.volume\n'
+     '                onSliderMoved: Planck.bluetooth.volume = value\n'
+     '                stepSize: 0.1\n'
+     '                snapMode: Slider.SnapAlways\n'
+     '                sliderValueItem: null\n'
+     '            }',
+     BLUETOOTH_OUT_ENTRY + BLUETOOTH_VOLUME_STEPPER),
 ]
+
+
+def _cc_volume_stepper_tile(tile_id, obj_prefix, title, extra_props, vol_expr, guard_expr, assign_expr):
+    return f"""    sourceComponent: Tile {{
+        id: {tile_id}
+        objectName: "{obj_prefix}"
+        width: 256
+        height: 104
+{extra_props}        readonly property real vol: {vol_expr}
+        readonly property bool canDec: vol > 0.001
+        readonly property bool canInc: vol < 0.999
+        function scStepVolume(delta) {{
+            if (!({guard_expr})) return
+            {assign_expr} = Math.max(0, Math.min(1, Math.round((vol + delta) * 20) / 20))
+        }}
+        Item {{
+            x: 14
+            y: 8
+            width: {tile_id}.width - 28
+            height: 22
+            Text {{
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                elide: Text.ElideRight
+                text: "{title}"
+                font: Style.fontH4
+                color: Style.font01Color
+            }}
+        }}
+        Row {{
+            x: 12
+            y: 36
+            spacing: -1
+            Rectangle {{
+                objectName: "{obj_prefix}_Dec"
+                width: 44
+                height: 56
+                color: {tile_id}DecTap.pressed && {tile_id}.canDec ? "#6a6a6a" : "#4a4a4a"
+                border {{ width: 1; color: "#a8a8a8" }}
+                Text {{
+                    anchors.centerIn: parent
+                    text: "-"
+                    font: Style.fontH3
+                    color: {tile_id}.canDec ? "#ffffff" : "#707070"
+                }}
+                MouseArea {{
+                    id: {tile_id}DecTap
+                    anchors.fill: parent
+                    enabled: {tile_id}.canDec
+                    onClicked: {tile_id}.scStepVolume(-0.05)
+                }}
+            }}
+            Rectangle {{
+                objectName: "{obj_prefix}_Value"
+                width: {tile_id}.width - 24 - 88 + 2
+                height: 56
+                z: 1
+                color: "#353a42"
+                border {{ width: 1; color: "#a8a8a8" }}
+                Text {{
+                    objectName: "{obj_prefix}_Text"
+                    anchors.centerIn: parent
+                    text: Math.round({tile_id}.vol * 100) + "%"
+                    font: Style.fontH3
+                    color: "#ffffff"
+                }}
+            }}
+            Rectangle {{
+                objectName: "{obj_prefix}_Inc"
+                width: 44
+                height: 56
+                color: {tile_id}IncTap.pressed && {tile_id}.canInc ? "#6a6a6a" : "#4a4a4a"
+                border {{ width: 1; color: "#a8a8a8" }}
+                Text {{
+                    anchors.centerIn: parent
+                    text: "+"
+                    font: Style.fontH3
+                    color: {tile_id}.canInc ? "#ffffff" : "#707070"
+                }}
+                MouseArea {{
+                    id: {tile_id}IncTap
+                    anchors.fill: parent
+                    enabled: {tile_id}.canInc
+                    onClicked: {tile_id}.scStepVolume(0.05)
+                }}
+            }}
+        }}
+    }}"""
+
+
+SAMPLER_VOLUME_TILE = _cc_volume_stepper_tile(
+    "scSamplerVolTile",
+    "ControlCenter_SamplerVolume",
+    "Sampler Volume",
+    '        property QObjProperty prop: Planck.getProperty("/Engine/Sampler/VolumeLevel")\n',
+    "prop && prop.translator ? prop.translator.value : 0",
+    "prop && prop.translator",
+    "prop.translator.value",
+)
+
+BLUETOOTH_VOLUME_TILE = _cc_volume_stepper_tile(
+    "scBtVolTile",
+    "ControlCenter_BluetoothVolume",
+    "Bluetooth Device Volume",
+    "",
+    "Planck.bluetooth ? Planck.bluetooth.volume : 0",
+    "Planck.bluetooth",
+    "Planck.bluetooth.volume",
+)
 
 
 STREAM_SWITCHES = """
@@ -10196,14 +13546,24 @@ import Planck 1.0
 import "Base"
 ListEntry {
 	text: "Waveform Style"
-	readonly property var ids: ["denon", "rgb", "3band"]
-	values: ["Denon", "RGB", "3-Band"]
+	readonly property var ids: ["denon", "rgb", "3band", "blue"]
+	values: ["Denon", "RGB", "3-Band", "Blue"]
 	currentValue: values[Math.max(0, ids.indexOf(root.scWave))]
 	onSelected: function(index) { root.scSetWave(ids[index]) }
 }
 """
 
 # Profile -> Library, under "Show Stems List". The Stems Processing setting of Settings -> Services: same name, same choices, same property.
+STEMS_QUALITY_ENTRY = """
+		EntryBase.ListEntry {
+			text: "Stems Quality"
+			visible: root.scStemsQualityRow
+			readonly property var ids: ["standard", "high"]
+			values: ["Standard", "High"]
+			currentValue: values[Math.max(0, ids.indexOf(root.scStemsQuality))]
+			onSelected: function(index) { root.scCall("stemsQuality=" + ids[index]) }
+		},"""
+
 STEMS_ANALYSIS_ENTRY = """
 		EntryBase.ListEntry {
 			text: "Stems Processing"
@@ -10245,8 +13605,7 @@ QUALITY_ENTRY = """
 			values: ["Official (Engine)", "Auto", "LAN Computer", "Server", "On Deck"]
 			currentValue: values[Math.max(0, ids.indexOf(root.scStemsTarget))]
 			onSelected: function(index) { root.scCall("stemsTarget=" + ids[index]) }
-		},
-"""
+		},""" + STEMS_QUALITY_ENTRY + "\n"
 
 def switch_entry(text, flag, key, extra="", call="scCall"):
     """An On/Off setting as Engine's own switch row (Entries/Base/SwitchEntry.qml), the
@@ -10257,16 +13616,105 @@ def switch_entry(text, flag, key, extra="", call="scCall"):
             f'\t\t\tonClicked: root.{call}("{key}=" + (root.{flag} ? 0 : 1))\n\t\t}},\n')
 
 
+def slider_entry(text, prop, key, lo, hi, shown, value_text):
+    """A setting on Engine's own slider row, with a longer slider and − and + beside the number (scSteps, #493): the number follows the
+    finger, the setting is saved and heard when the slider rests (scSlide)."""
+    return (f'\n\t\tEntryBase.PrefsSliderEntry {{\n\t\t\ttext: "{text}"\n\t\t\tvisible: {shown}\n'
+            f'\t\t\tfrom: {lo}\n\t\t\tto: {hi}\n\t\t\tstepSize: 1\n\t\t\tsnapMode: 1 // Slider.SnapAlways\n'
+            f'\t\t\tsliderValue: root.{prop}\n\t\t\tsliderValueText: {value_text}\n'
+            f'\t\t\tonSliderMoved: root.scSlide("{key}", Math.round(value))\n'
+            f'\t\t\tscSteps: true\n'
+            f'\t\t\tonScStepped: direction => root.scSlide("{key}", Math.max({lo}, Math.min({hi}, root.{prop} + direction)))\n\t\t}},\n')
+
+
+# #511: Settings -> Mixer, where Engine shows its own Output Equalizer on the models that have it.
+_EQ_ON = "root.scHasOutputEq && root.scOutputEq"
+OUTPUT_EQ_ENTRIES = (switch_entry("Output EQ", "scOutputEq", "outputEq", "\t\t\tvisible: root.scHasOutputEq\n")
+    + slider_entry("Output EQ Low", "scOutputEqLow", "outputEqLow", -12, 12, _EQ_ON, "root.scDb(root.scOutputEqLow)")
+    + slider_entry("Output EQ Mid", "scOutputEqMid", "outputEqMid", -12, 12, _EQ_ON, "root.scDb(root.scOutputEqMid)")
+    + slider_entry("Output EQ High", "scOutputEqHigh", "outputEqHigh", -12, 12, _EQ_ON, "root.scDb(root.scOutputEqHigh)")
+    # Hardware reason: only the PRIME 4's second output pair is measured to be Booth (bluetoothLayers in pkg/webui/bluetooth.go).
+    + switch_entry("Output EQ on Booth", "scOutputEqBooth", "outputEqBooth", f'\t\t\tvisible: {_EQ_ON} && root.scBoard === "JC11"\n'))
+
+# #493: Settings -> Mic, where Engine shows its own Mic FX on the models that have it.
+MIC_FX_ENTRIES = """
+		EntryBase.ListEntry {
+			text: "Mic FX"
+			visible: root.scHasMicFx
+			readonly property var ids: ["off", "reverb", "echo"]
+			values: ["Off", "Reverb", "Echo"]
+			currentValue: values[Math.max(0, ids.indexOf(root.scMicFx))]
+			onSelected: function(index) { root.scCall("micFx=" + ids[index]) }
+		},
+		Text {
+			objectName: "EngineX_MicFxHint"
+			visible: root.scHasMic2Fx
+			Layout.fillWidth: true
+			Layout.preferredHeight: implicitHeight
+			leftPadding: 24; rightPadding: 24
+			wrapMode: Text.WordWrap
+			color: "#9a9a9a"
+			font.pixelSize: 16
+			text: "For both microphones, unless Mic 2 has its own"
+		},
+""" + slider_entry("Mic FX Amount", "scMicFxAmount", "micFxAmount", 0, 100, 'root.scHasMicFx && root.scMicFx !== "off"', 'root.scMicFxAmount + "%"') + """
+		EntryBase.ListEntry {
+			text: "Mic Echo Beats"
+			visible: root.scHasMicFx && (root.scMicFx === "echo" || (root.scHasMic2Fx && root.scMic2Fx === "echo"))
+			readonly property var ids: ["0.25", "0.5", "0.75", "1"]
+			values: ["1/4", "1/2", "3/4", "1"]
+			currentValue: values[Math.max(0, ids.indexOf(root.scMicFxBeats))]
+			readonly property bool scStopAtEnds: true
+			onSelected: function(index) { root.scCall("micFxBeats=" + ids[index]) }
+		},
+		EntryBase.ListEntry {
+			text: "Mic 2 FX"
+			visible: root.scHasMic2Fx
+			readonly property var ids: ["same", "off", "reverb", "echo"]
+			values: ["Same as Mic 1", "Off", "Reverb", "Echo"]
+			currentValue: values[Math.max(0, ids.indexOf(root.scMic2Fx))]
+			onSelected: function(index) { root.scCall("micFx2=" + ids[index]) }
+		},
+""" + slider_entry("Mic 2 FX Amount", "scMic2FxAmount", "micFx2Amount", 0, 100, 'root.scHasMic2Fx && (root.scMic2Fx === "reverb" || root.scMic2Fx === "echo")', 'root.scMic2FxAmount + "%"')
+
+# #547: MIXER -> Microphone on PRIME 4 G2 and SYSTEM ONE. Under the official Echo Speed a row with the parts of a beat of the lead deck. The two rows are
+# one choice: the official echo runs either at one of its own speeds or on the beat, so one button of both is lit, and an official speed takes the beat back.
+# A row of its own, because SYSTEM ONE's upright screen has no room for seven buttons beside the title.
+MIC_ECHO_SPEED = """        readonly property bool scOnBeat: root.scMicEchoOn && entry.effectName === "Echo"
+        currentValues: scOnBeat ? "" : entry.controller.micFxSpeeds[entry.effectsWithSpeedIndex]
+        onValueSelected: selectedValue => {
+            if (scOnBeat) root.scCall("micEchoBeats=off")
+            entry.controller.setMicFxSpeed(entry.effectsWithSpeedIndex, selectedValue)
+        }
+"""
+MIC_ECHO_BEATS = """        ElementsSettings.Separator {
+            visible: micEchoBeats.active
+        }
+        ElementsSettings.ConditionalEntry {
+            id: micEchoBeats
+            objectName: "EngineX_MicEchoBeats"
+            active: micFxSpeed.active && root.scHasMicEchoBeats && micFxSpeed.effectName === "Echo"
+            sourceComponent: ElementsSettings.ListEntry {
+                label: "Echo Beats"
+                values: ["1/4", "1/2", "3/4", "1"]
+                currentValues: root.scMicEchoOn ? values[root.scMicEchoParts.indexOf(root.scMicEchoBeats)] : ""
+                onValueSelected: selectedValue => root.scCall("micEchoBeats=" + root.scMicEchoParts[selectedValue])
+            }
+        }
+"""
+
 # SC LIVE 4 on WLAN: how long a StageLinQ app may stay silent before Engine drops it
 # (stagelinq-timeout). The UI hook reads stagelinq_timeout= when Engine starts, so a
 # new time goes through the restart prompt; 5 s is Engine's own and the default.
 STAGELINQ_TIMEOUT_ENTRY = """
 		EntryBase.ListEntry {
 			text: "StageLinQ Timeout"
-			visible: root.scBoard === "JP21" && !root.scOff("stagelinq-timeout")
+			// Hardware reason: the place in Engine is measured in the newer 32-bit one, and these two have no network socket.
+			visible: ["JP20", "JP21"].indexOf(root.scBoard) >= 0 && !root.scOff("stagelinq-timeout")
 			readonly property var ids: [5, 10, 15, 20, 30]
 			values: ["5 s", "10 s", "15 s", "20 s", "30 s"]
 			currentValue: values[Math.max(0, ids.indexOf(root.scStagelinqTimeout))]
+			readonly property bool scStopAtEnds: true
 			onSelected: function(index) { if (ids[index] !== root.scStagelinqTimeout) root.scRestartCall("stagelinqTimeout=" + ids[index]) }
 		},
 """
@@ -10279,8 +13727,25 @@ INSTANT_STEMS_ENTRY = switch_entry("Instant Stems", "scInstantStems", "instantSt
 
 # Settings -> Services: streaming, live stream and Pro DJ Link. The gate probe looks
 # for objectName ControlCenter_LiveStream (it was a Control Center tile up to #50).
-SERVICES_ENTRIES = (QUALITY_ENTRY + INSTANT_STEMS_ENTRY
+# Services: one line while the Performance Mode level has paused downloads, Stems and EngineX streaming.
+PAUSED_HINT_ENTRY = """
+		Text {
+			objectName: "EngineX_PausedHint"
+			visible: root.scPerfBlocksOptional
+			Layout.fillWidth: true
+			leftPadding: 24; rightPadding: 24
+			wrapMode: Text.WordWrap
+			color: "#f0a030"
+			font.pixelSize: 16
+			text: root.scPausedText()
+		},
+"""
+
+SERVICES_ENTRIES = (PAUSED_HINT_ENTRY + QUALITY_ENTRY + INSTANT_STEMS_ENTRY
     + switch_entry("Live Stream", "scBroadcastOn", "broadcast", '\t\t\tobjectName: "ControlCenter_LiveStream"\n\t\t\tvisible: !root.scOff("dsp-guards")\n')
+    + switch_entry("SoundSwitch Quick Access", "scSoundSwitchQuickAccess", "soundSwitchQuickAccess", '\t\t\tvisible: !!(Config.integrations && Config.integrations.soundSwitch) && root.scBoard !== "JP20" && root.scBoard !== "JP21"\n')
+    + """\t\tText {\n\t\t\tvisible: !root.scHasMixer\n\t\t\tLayout.fillWidth: true\n\t\t\tleftPadding: 24; rightPadding: 24\n\t\t\twrapMode: Text.WordWrap\n\t\t\tcolor: "#9a9a9a"\n\t\t\tfont.pixelSize: 16\n\t\t\ttext: "No internal mixer: records shared set tracklist across linked players (:8080)"\n\t\t},\n"""
+    + switch_entry("Auto Tracklist on Record", "scAutoTracklist", "autoTracklist", '\t\t\tvisible: root.scHasMixer\n')
     + switch_entry("Pro DJ Link", "scProlinkShare", "prolinkShare", '\t\t\tvisible: !root.scOff("rb-bridge")\n')
     + STAGELINQ_TIMEOUT_ENTRY
     + switch_entry("Remote Load (LAN API)", "scRemoteLoad", "remoteLoad")
@@ -10290,6 +13755,7 @@ SERVICES_ENTRIES = (QUALITY_ENTRY + INSTANT_STEMS_ENTRY
 			visible: root.scRemoteLoad
 			values: ["5 s", "10 s", "15 s", "30 s", "60 s", "Until dismissed"]
 			currentValue: values[Math.max(0, [5, 10, 15, 30, 60, 0].indexOf(root.scHintSeconds))]
+			readonly property bool scStopAtEnds: true
 			onSelected: function(index) { root.scCall("hintSeconds=" + [5, 10, 15, 30, 60, 0][index]) }
 		},
 		EntryBase.ListEntry {
@@ -10297,6 +13763,7 @@ SERVICES_ENTRIES = (QUALITY_ENTRY + INSTANT_STEMS_ENTRY
 			visible: root.scRemoteLoad
 			values: ["Small", "Medium", "Large", "Extra Large"]
 			currentValue: values[root.scHintSizeOf(root.scHintSize)]
+			readonly property bool scStopAtEnds: true
 			onSelected: function(index) { root.scCall("hintSize=" + index) }
 		},
 """)
@@ -10324,7 +13791,7 @@ def cfx_override_entry(type_id, label):
     return f"""
 		EntryBase.ListEntry {{
 			objectName: "EngineX_ColorFx_{label}"
-			text: "Color FX: {label}"
+			text: "{label} Button"
 			visible: root.scColorFxAvailable{gate} && !root.scOff("dsp-guards")
 			enabled: root.scCfxPerSweep
 			readonly property var ids: root.scCfxStyleIds
@@ -10337,22 +13804,67 @@ def cfx_override_entry(type_id, label):
 CFX_OVERRIDE_ENTRIES = "".join(cfx_override_entry(t, l) for t, l in CFX_OVERRIDE_TYPES) + "\n"
 
 PLAYBACK_ENTRIES = (switch_entry("Restore BPM on Sync Off", "scRestoreBpmOnUnsync", "restoreBpmOnUnsync")
+    + switch_entry("Glide to Original Tempo", "scGlideToOriginal", "glideToOriginal") + """
+		EntryBase.ListEntry {
+			text: "Glide Rate (BPM per bar)"
+			visible: root.scGlideToOriginal
+			readonly property bool scStopAtEnds: true
+			readonly property var ids: [0.5, 1, 2, 5, 10, 15]
+			values: ["0.5", "1", "2", "5", "10", "15"]
+			currentValue: values[Math.max(0, ids.indexOf(root.scGlideRate))]
+			onSelected: function(index) { root.scCall("glideRate=" + ids[index]) }
+		},
+"""
     + switch_entry("Master Soft Clipper", "scMasterLimiter", "masterLimiter", '\t\t\tvisible: !root.scOff("dsp-guards")\n')
     + switch_entry("Auto-Gain", "scAutoGain", "autoGain", '\t\t\tvisible: !root.scOff("dsp-guards")\n') + """
 		EntryBase.ListEntry {
+			text: "Track Gain on Load"
+			visible: root.scHasTrackGain && !root.scOff("track-gain")
+			readonly property var ids: ["off", "-6", "-3", "0"]
+			values: ["Off", "-6 dB", "-3 dB", "0 dB"]
+			currentValue: values[Math.max(0, ids.indexOf(root.scTrackGain))]
+			readonly property bool scStopAtEnds: true
+			// Off to a level while the hook is not patched in (the setting was Off as Engine started): it applies after an Engine restart.
+			onSelected: function(index) {
+				if (ids[index] === root.scTrackGain) return
+				if (ids[index] !== "off" && !root.scTrackGainLive) root.scRestartCall("trackGain=" + ids[index])
+				else root.scCall("trackGain=" + ids[index])
+			}
+		},
+		EntryBase.PrefsButtonEntry {
+			id: scBfEntry
+			text: "Analyze loudness"
+			objectName: "EngineX_AnalyzeLoudness"
+			buttonText: root.scBfLabel()
+			visible: root.scHasTrackGain && !root.scOff("track-gain") && root.scBfOk
+			onClicked: root.scBfToggle()
+			// One probe when the page is built and each time the row shows again; the poll runs only while it is on screen.
+			Component.onCompleted: root.scBfRequest("GET")
+			onVisibleChanged: if (visible) root.scBfRequest("GET")
+			Timer {
+				interval: 2000; repeat: true
+				running: scBfEntry.visible && root.scBfActive
+				onTriggered: root.scBfRequest("GET")
+			}
+		},
+		EntryBase.ListEntry {
 			text: "Layer A Output"
 			visible: root.scIsPlayerBoard && !root.scOff("dsp-guards") && !root.scOff("phono-out")
-			readonly property var ids: ["line", "2mv", "5mv", "10mv", "20mv"]
-			values: ["Line", "Phono 2 mV", "Phono 5 mV", "Phono 10 mV", "Phono 20 mV"]
-			currentValue: values[Math.max(0, ids.indexOf(root.scPhonoA))]
+			readonly property var ids: ["2mv", "5mv", "10mv", "20mv", "0.316v", "1.228v", "line"]
+			values: ["Phono 2 mV", "Phono 5 mV", "Phono 10 mV", "Phono 20 mV", "Line 0.316 V", "Line 1.228 V", "Line"]
+			// "" for the moment scConfirmPhono clears it: a cancelled prompt puts the stepper back only when this text changes.
+			currentValue: root.scPhonoA === "" ? "" : (values[ids.indexOf(root.scPhonoA)] || "Line")
+			readonly property bool scStopAtEnds: true
 			onSelected: function(index) { root.scConfirmPhono("A", ids[index]) }
 		},
 		EntryBase.ListEntry {
 			text: "Layer B Output"
 			visible: root.scIsPlayerBoard && !root.scOff("dsp-guards") && !root.scOff("phono-out")
-			readonly property var ids: ["line", "2mv", "5mv", "10mv", "20mv"]
-			values: ["Line", "Phono 2 mV", "Phono 5 mV", "Phono 10 mV", "Phono 20 mV"]
-			currentValue: values[Math.max(0, ids.indexOf(root.scPhonoB))]
+			readonly property var ids: ["2mv", "5mv", "10mv", "20mv", "0.316v", "1.228v", "line"]
+			values: ["Phono 2 mV", "Phono 5 mV", "Phono 10 mV", "Phono 20 mV", "Line 0.316 V", "Line 1.228 V", "Line"]
+			// "" for the moment scConfirmPhono clears it: a cancelled prompt puts the stepper back only when this text changes.
+			currentValue: root.scPhonoB === "" ? "" : (values[ids.indexOf(root.scPhonoB)] || "Line")
+			readonly property bool scStopAtEnds: true
 			onSelected: function(index) { root.scConfirmPhono("B", ids[index]) }
 		},
 		Text {
@@ -10364,10 +13876,152 @@ PLAYBACK_ENTRIES = (switch_entry("Restore BPM on Sync Off", "scRestoreBpmOnUnsyn
 			font.pixelSize: 16
 			text: "Connect RCA to mixer PHONO input with amplifier muted first; Safe Mode or stock firmware restores full 2 Vrms Line level!"
 		},
+		EntryBase.ListEntry {
+			objectName: "EngineX_TrackSound"
+			text: "Track Sound"
+			visible: !root.scOff("song-sound") && !root.scOff("dsp-guards")
+			readonly property var ids: ["clean", "stock"]
+			values: ["Clean", "Stock"]
+			currentValue: values[Math.max(0, ids.indexOf(root.scTrackSound))]
+			onSelected: function(index) { root.scCall("trackSound=" + ids[index]) }
+		},
+		EntryBase.ListEntry {
+			objectName: "EngineX_OutputSrc"
+			text: "Output Resampler"
+			visible: root.scIsPlayerBoard && !root.scOff("src-mode")
+			entryWidth: 180
+			readonly property var ids: ["sinc", "cubic", "direct"]
+			values: ["5.4 Sinc", "5.3 Cubic", "48 kHz Direct"]
+			currentValue: values[Math.max(0, ids.indexOf(root.scSrcMode))]
+			onSelected: function(index) { if (ids[index] !== root.scSrcMode) root.scRestartCall("srcMode=" + ids[index]) }
+		},
+		Text {
+			visible: root.scIsPlayerBoard && root.scSrcMode === "direct" && !root.scOff("src-mode")
+			Layout.fillWidth: true
+			leftPadding: 24; rightPadding: 24
+			wrapMode: Text.WordWrap
+			color: "#f0a030"
+			font.pixelSize: 16
+			text: "48 kHz Direct is for mixers that take 48 kHz on their digital input. If the sound is missing, slow or noisy, choose 5.4 Sinc."
+		},
+		EntryBase.ListEntry {
+			text: "DVS Deck 1"
+			visible: root.scDvsDecks >= 1
+			readonly property var ids: ["off", "auto", "serato", "traktor", "pioneer"]
+			values: ["Off", "Auto", "Serato", "Traktor", "Pioneer"]
+			currentValue: values[Math.max(0, ids.indexOf(root.scDvsDeck1))]
+			onSelected: function(index) { root.scCall("dvsDeck1=" + ids[index]) }
+		},
+		EntryBase.ListEntry {
+			objectName: "EngineX_DvsStart1"
+			text: "Track start"
+			visible: root.scDvsDecks >= 1 && root.scDvsDeck1 !== "off"
+			values: root.scDvsStartValues(root.scDvsStart1)
+			currentValue: root.scDvsStart1 + " s"
+			onSelected: function(index) { root.scCall("dvsStart1=" + parseInt(values[index])) }
+		},
+		EntryBase.ListEntry {
+			text: "DVS Deck 2"
+			visible: root.scDvsDecks >= 2
+			readonly property var ids: ["off", "auto", "serato", "traktor", "pioneer"]
+			values: ["Off", "Auto", "Serato", "Traktor", "Pioneer"]
+			currentValue: values[Math.max(0, ids.indexOf(root.scDvsDeck2))]
+			onSelected: function(index) { root.scCall("dvsDeck2=" + ids[index]) }
+		},
+		EntryBase.ListEntry {
+			objectName: "EngineX_DvsStart2"
+			text: "Track start"
+			visible: root.scDvsDecks >= 2 && root.scDvsDeck2 !== "off"
+			values: root.scDvsStartValues(root.scDvsStart2)
+			currentValue: root.scDvsStart2 + " s"
+			onSelected: function(index) { root.scCall("dvsStart2=" + parseInt(values[index])) }
+		},
+		Text {
+			objectName: "EngineX_DvsMics"
+			visible: root.scDvsDecks >= 2 && root.scDvsMics
+			Layout.fillWidth: true
+			leftPadding: 24; rightPadding: 24
+			wrapMode: Text.WordWrap
+			color: root.scDvsDeck2 !== "off" ? "#f0a030" : "#9a9a9a"
+			font.pixelSize: 16
+			text: "Deck 2 takes its turntable from MIC 1 (left) and MIC 2 (right). Both microphones are silent while DVS Deck 2 is on."
+		},
+		Text {
+			objectName: "EngineX_DvsVolts"
+			visible: root.scDvsDecks >= 2 && root.scDvsMics
+			Layout.fillWidth: true
+			leftPadding: 24; rightPadding: 24
+			wrapMode: Text.WordWrap
+			color: "#9a9a9a"
+			font.pixelSize: 16
+			text: "The manual names no phantom power on these sockets. If you have a multimeter, check for 0 V before you connect a cartridge."
+		},
+		Text {
+			objectName: "EngineX_DvsMissing"
+			visible: root.scDvsMissing !== ""
+			Layout.fillWidth: true
+			leftPadding: 24; rightPadding: 24
+			wrapMode: Text.WordWrap
+			color: "#f0a030"
+			font.pixelSize: 16
+			text: root.scDvsMissingText()
+		},
+		EntryBase.ListEntry {
+			text: "DVS Deck 3"
+			visible: root.scDvsDecks >= 3
+			readonly property var ids: ["off", "auto", "serato", "traktor", "pioneer"]
+			values: ["Off", "Auto", "Serato", "Traktor", "Pioneer"]
+			currentValue: values[Math.max(0, ids.indexOf(root.scDvsDeck3))]
+			onSelected: function(index) { root.scCall("dvsDeck3=" + ids[index]) }
+		},
+		EntryBase.ListEntry {
+			objectName: "EngineX_DvsStart3"
+			text: "Track start"
+			visible: root.scDvsDecks >= 3 && root.scDvsDeck3 !== "off"
+			values: root.scDvsStartValues(root.scDvsStart3)
+			currentValue: root.scDvsStart3 + " s"
+			onSelected: function(index) { root.scCall("dvsStart3=" + parseInt(values[index])) }
+		},
+		EntryBase.ListEntry {
+			text: "DVS Deck 4"
+			visible: root.scDvsDecks >= 4
+			readonly property var ids: ["off", "auto", "serato", "traktor", "pioneer"]
+			values: ["Off", "Auto", "Serato", "Traktor", "Pioneer"]
+			currentValue: values[Math.max(0, ids.indexOf(root.scDvsDeck4))]
+			onSelected: function(index) { root.scCall("dvsDeck4=" + ids[index]) }
+		},
+		EntryBase.ListEntry {
+			objectName: "EngineX_DvsStart4"
+			text: "Track start"
+			visible: root.scDvsDecks >= 4 && root.scDvsDeck4 !== "off"
+			values: root.scDvsStartValues(root.scDvsStart4)
+			currentValue: root.scDvsStart4 + " s"
+			onSelected: function(index) { root.scCall("dvsStart4=" + parseInt(values[index])) }
+		},
+		Text {
+			visible: root.scDvsAnyActive
+			Layout.fillWidth: true
+			leftPadding: 24; rightPadding: 24
+			wrapMode: Text.WordWrap
+			color: "#9a9a9a"
+			font.pixelSize: 16
+			text: "Track start: the track begins this far into a control vinyl. Put the needle down before that and the track waits at its beginning, in silence, until the record gets there: with 10 s and the needle at 3 s, for seven seconds. PLAY starts it at once. A control CD has no such part."
+		},
 """
     + switch_entry("Fader Echo", "scUpfaderEcho", "upfaderEcho", '\t\t\tvisible: root.scHasMixer && !root.scHasStockTransitionTile && !root.scHasHardwareFaderFxButtons && !root.scOff("dsp-guards")\n')
-    + switch_entry("FX Off on Track Load", "scFxOffOnLoad", "fxOffOnLoad", '\t\t\tvisible: root.scHasMixer\n')
+    # It switches a channel's own effect off (#468). PRIME 4, PRIME 4+ and PRIME 4 G2 have none: their two effect units are shared by the channels.
+    + switch_entry("FX Off on Track Load", "scFxOffOnLoad", "fxOffOnLoad", '\t\t\tvisible: root.scHasMixer && !root.scSharedFxUnits\n')
     + switch_entry("Stems EQ Mode", "scStemsEqMode", "stemsEqMode", '\t\t\tvisible: root.scHasStemsEq && !root.scOff("stems-eq")\n')
+    + switch_entry("Show EQ/Stems Mode Badges", "scEqModeBadges", "eqModeBadges", '\t\t\tvisible: root.scHasStemsEq && !root.scOff("stems-eq")\n')
+    + switch_entry("Stems FX Pads", "scStemsFx", "stemsFx", '\t\t\tvisible: root.scHasStemsFx\n') + """
+		PrefsHeadline {
+			visible: root.scHasStemsFx
+			leftPadding: 24; rightPadding: 24
+			wrapMode: Text.WordWrap
+			Layout.preferredHeight: implicitHeight
+			color: "#9a9a9a"
+			text: root.scT(root.scHasFxPads ? "In Stems mode, pads 5-8 take out one part and leave its echo" : "In Stems mode, Shift + pad takes out one part and leaves its echo")
+		},"""
     + switch_entry("Hot Cue Parameter Arrows", "scHotCueParameterStems", "hotCueParameterStems", '\t\t\tvisible: root.scHasParameterButtons\n') + """
 		EntryBase.ListEntry {
 			text: "Color FX Button"
@@ -10413,6 +14067,7 @@ PLAYBACK_ENTRIES = (switch_entry("Restore BPM on Sync Off", "scRestoreBpmOnUnsyn
 			readonly property var times: [10, 18, 33, 60, 110, 200, 364, 500, 663, 1207, 2197, 4000]
 			values: times.map(n => String(n))
 			currentValue: String(root.scFxTimeMs)
+			readonly property bool scStopAtEnds: true
 			onSelected: function(index) { root.scCall("fxTimeMs=" + times[index]) }
 		},
 		EntryBase.ListEntry {
@@ -10421,6 +14076,7 @@ PLAYBACK_ENTRIES = (switch_entry("Restore BPM on Sync Off", "scRestoreBpmOnUnsyn
 			readonly property var ids: [0, 1500, 3000, 5000, 8000]
 			values: ["Manual", "1.5 s", "3 s", "5 s", "8 s"]
 			currentValue: values[Math.max(0, ids.indexOf(root.scFxSelectTimeoutMs))]
+			readonly property bool scStopAtEnds: true
 			onSelected: function(index) { root.scCall("fxSelectTimeoutMs=" + ids[index]) }
 		},
 		EntryBase.ListEntry {
@@ -10429,7 +14085,18 @@ PLAYBACK_ENTRIES = (switch_entry("Restore BPM on Sync Off", "scRestoreBpmOnUnsyn
 			readonly property var ids: [6, 4, 3, 2, 1]
 			values: ["Slowest", "Slow", "Normal", "Fast", "Fastest"]
 			currentValue: values[Math.max(0, ids.indexOf(root.scFxKnobStep))]
+			readonly property bool scStopAtEnds: true
 			onSelected: function(index) { root.scCall("fxKnobStep=" + ids[index]) }
+		},
+		EntryBase.ListEntry {
+			text: "Reverb Off Tail"
+			visible: ["JC11", "JC11S", "JC16", "JP11", "JP11S", "JP20", "JP21"].indexOf(root.scBoard) >= 0 && !root.scOff("reverb-tail")
+			entryWidth: 180
+			readonly property var ids: ["off", "5-8s", "8-12s", "follow"]
+			values: ["Off", "5-8 s", "8-12 s", "Follow Knob"]
+			currentValue: values[Math.max(0, ids.indexOf(root.scReverbOffTail))]
+			readonly property bool scStopAtEnds: true
+			onSelected: function(index) { root.scCall("reverbOffTail=" + ids[index]) }
 		},
 """)
 
@@ -10442,12 +14109,21 @@ MIXSTREAM_FX_ALL = (
 )
 
 PAD_MODE_SLOT_IDS = (
-    "Default", "CUES", "LOOPS", "AUTO", "ROLL", "SLICER", "FIXED", "SAMPLER", "STEMS", "BEAT_JUMP",
+    "Default", "CUES", "LOOPS", "AUTO", "ROLL", "SLICER", "FIXED", "SAMPLER", "STEMS", "BEAT_JUMP", "CUSTOM",
 )
 
 PAD_MODE_SLOT_LABELS = (
-    "Default", "Hot Cue", "Saved Loop", "Auto Loop", "Roll", "Slicer", "Slicer Loop", "Sampler", "Stems", "Beat Jump",
+    "Default", "Hot Cue", "Saved Loop", "Auto Loop", "Roll", "Slicer", "Slicer Loop", "Sampler", "Stems", "Beat Jump", "Custom",
 )
+
+# #573: what a pad of the mode "Custom" can do, with the lengths Engine has. The place in this list is what goes to the controller engine
+# (/GUI/Scripted/EngineXCustomPad<n>); customPadJobs in pkg/webui/ui_settings.go is the same list, PAD_KINDS in the Web Console has the same jobs.
+PAD_LENGTHS = ("1/32", "1/16", "1/8", "1/4", "1/2", "1", "2", "4", "8", "16", "32", "64")
+PAD_ROLLS = ("1/32", "1/16", "1/8", "1/4T", "1/4", "1/2T", "1/2", "1T", "1", "2", "4")
+PAD_PARTS = ("VOCAL", "MELODY", "BASS", "DRUMS")
+PAD_JOBS = (("NONE",) + tuple(f"CUE{n}" for n in range(1, 9)) + tuple("LOOP_" + n for n in PAD_LENGTHS) + tuple("ROLL_" + n for n in PAD_ROLLS)
+            + ("JUMP_BACK", "JUMP_FWD") + tuple("JUMP_BACK_" + n for n in PAD_LENGTHS) + tuple("JUMP_FWD_" + n for n in PAD_LENGTHS)
+            + tuple("STEM_" + n for n in PAD_PARTS + ("ACAPELLA", "INSTRUMENTAL")) + tuple("STEMFX_" + n for n in PAD_PARTS))
 
 
 def mixstream_fx_entries():
@@ -10458,6 +14134,7 @@ def mixstream_fx_entries():
         out.append(f"""\t\t\tEntryBase.ListEntry {{
 \t\t\t\tvisible: root.scIsMixstream
 \t\t\t\ttext: "{label}"
+\t\t\t\treadonly property var ids: values
 \t\t\t\tvalues: {vals_js}
 \t\t\t\tcurrentValue: (root.scMixstreamFx && root.scMixstreamFx[{i}]) || "{defaults[i]}"
 \t\t\t\tonSelected: function(index) {{ root.scCall("mixstreamFx{i + 1}=" + encodeURIComponent(values[index])) }}
@@ -10480,18 +14157,27 @@ def pad_mode_slot_entries():
     return "\n".join(out) + "\n"
 
 
-# Beat Jump Pad Bank: Mixstream's on-screen bank; on every other board Shift + LOOP's hardware pad mode. Off by default
+# Beat Jump Pad Bank: Mixstream's on-screen bank; on every other board Shift + LOOP's hardware pad mode (SYSTEM ONE: Shift + ROLL). Off by default
 # on every board; the row stays visible on every device model so a DJ can turn it on.
 # One note line under it says what it does on each kind of board (the jump length is the deck's own Beat Jump size).
 BEAT_JUMP_ENTRIES = (switch_entry("Beat Jump Pad Bank", "scBeatJumpPads", "beatJumpPads")
     + """
 		@HEADLINE@ {
-			visible: !root.scIsMixstream
+			visible: !root.scIsMixstream && root.scBoard !== "RMZ2"
 			leftPadding: 24; rightPadding: 24
 			wrapMode: Text.WordWrap
 			Layout.preferredHeight: implicitHeight
 			color: "#9a9a9a"
 			text: "Shift + LOOP: Pad 1 jumps back, Pad 2 jumps forward"
+		},
+		// SYSTEM ONE's second pad mode button is Roll (its manual, 37); Shift + its Loop On/Off button brings the last loop back.
+		@HEADLINE@ {
+			visible: root.scBoard === "RMZ2"
+			leftPadding: 24; rightPadding: 24
+			wrapMode: Text.WordWrap
+			Layout.preferredHeight: implicitHeight
+			color: "#9a9a9a"
+			text: "Shift + ROLL: Pad 1 jumps back, Pad 2 jumps forward"
 		},
 		@HEADLINE@ {
 			visible: root.scIsMixstream
@@ -10511,6 +14197,7 @@ BEAT_JUMP_ENTRIES = (switch_entry("Beat Jump Pad Bank", "scBeatJumpPads", "beatJ
 				readonly property var ids: [1, 2, 4, 6, 8]
 				values: ["±1%", "±2%", "±4%", "±6%", "±8%"]
 				currentValue: values[Math.max(0, ids.indexOf(root.scFineTempoRange))]
+				readonly property bool scStopAtEnds: true
 				onSelected: function(index) { root.scCall("fineTempoRange=" + ids[index]) }
 			},
 """
@@ -10546,6 +14233,7 @@ SAFETY_ENTRIES = """
 			readonly property var ids: [0, 10, 15, 20]
 			values: ["Off", "10%", "15%", "20%"]
 			currentValue: values[Math.max(0, ids.indexOf(root.scSyncGuardPct))]
+			readonly property bool scStopAtEnds: true
 			onSelected: function(index) { root.scCall("syncGuardPct=" + ids[index]) }
 		},
 """
@@ -10562,6 +14250,7 @@ DUAL_COLUMN_ENTRY = switch_entry("Dual-Column Browser", "scDualColumn", "browser
 """
 
 TRACKLIST_WAVEFORM_ENTRY = switch_entry("Tracklist Waveform", "scTracklistWaveform", "tracklistWaveform")
+TAP_WAVEFORM_PREVIEW_ENTRY = switch_entry("Tap waveform to preview", "scTapWaveformToPreview", "tapWaveformToPreview")
 
 RB_LIBRARY_VIEW_ENTRY = """
 			EntryBase.ListEntry {
@@ -10609,7 +14298,50 @@ ANALYZER_ENTRY = """
 			},
 """
 
-LIBRARY_ENTRIES = switch_entry("OmniSource (Drives in Streaming)", "scOmniSource", "omniSource") + TRACKLIST_WAVEFORM_ENTRY + RB_LIBRARY_VIEW_ENTRY + ANALYZER_ENTRY
+# Off: neither the playlist header nor the folder browser has an analyze button, and nothing runs for one.
+ANALYZE_PLAYLIST_ENTRY = switch_entry("Analyze Playlist", "scAnalyzeButtons", "analyzePlaylist", '\t\t\tobjectName: "EngineX_AnalyzePlaylist"\n') + """
+			Text {
+				Layout.fillWidth: true
+				Layout.preferredHeight: implicitHeight
+				leftPadding: 24; rightPadding: 24
+				wrapMode: Text.WordWrap
+				color: "#9a9a9a"
+				font.pixelSize: 16
+				text: "Adds an analyze button to playlists. Tracks are analyzed when loaded either way"
+			},
+"""
+
+READ_ONLY_MEDIA_ENTRY = """
+			EntryBase.ListEntry {
+				id: scReadOnlyMediaEntry
+				objectName: "EngineX_ReadOnlyMedia"
+				readonly property var ids: ["ask", "always", "normal"]
+				readonly property int at: Math.max(0, ids.indexOf(root.scReadOnlyMedia))
+				text: "Read-only media"
+				entryWidth: 216
+				values: ["Ask when inserted", "Always read-only", "Always normal"]
+				currentValue: values[at]
+				onSelected: function(index) { if (index !== at) root.scCall("readOnlyMedia=" + ids[index]) }
+			},
+			Text {
+				objectName: "EngineX_ReadOnlyMediaHint"
+				Layout.fillWidth: true
+				Layout.preferredHeight: implicitHeight
+				leftPadding: 24; rightPadding: 24
+				wrapMode: Text.WordWrap
+				color: "#9a9a9a"
+				font.pixelSize: 16
+				text: "Applies at next insert"
+			},
+"""
+
+APFS_SHADOW_ENTRY = switch_entry("APFS drives (read-only, experimental)", "scApfsShadow", "apfsShadow").replace(
+    "\t\t\ttext: ",
+    '\t\t\tobjectName: "EngineX_ApfsShadow"\n\t\t\tvisible: root.scIsAZ04\n\t\t\ttext: ',
+    1,
+)
+
+LIBRARY_ENTRIES = switch_entry("OmniSource (Drives in Streaming)", "scOmniSource", "omniSource") + TRACKLIST_WAVEFORM_ENTRY + TAP_WAVEFORM_PREVIEW_ENTRY + RB_LIBRARY_VIEW_ENTRY + READ_ONLY_MEDIA_ENTRY + APFS_SHADOW_ENTRY + ANALYZER_ENTRY + ANALYZE_PLAYLIST_ENTRY
 
 CUE_COUNTDOWN_ENTRY = switch_entry("Cue Countdown", "scCueCountdown", "cueCountdown")
 # EQ on Waveform (BAND_FEEDBACK_MAIN): off unless the DJ turns it on.
@@ -10621,9 +14353,10 @@ UI_SCALE_ENTRY = """
 		EntryBase.ListEntry {
 			text: "UI Scale"
 			entryWidth: narrow ? 104 : 88
-			readonly property var ids: ["110", "105", "100", "95", "90", "85", "80", "75"]
-			values: ["110%", "105%", "100%", "95%", "90%", "85%", "80%", "75%"]
-			currentValue: values[Math.max(0, ids.indexOf(String(root.scUIScale)))]
+			readonly property var ids: ["75", "80", "85", "90", "95", "100", "105", "110"]
+			values: ["75%", "80%", "85%", "90%", "95%", "100%", "105%", "110%"]
+			currentValue: values[ids.indexOf(String(root.scUIScale))] || "100%"
+			readonly property bool scStopAtEnds: true
 			onSelected: function(index) { if (ids[index] !== String(root.scUIScale)) root.scCall("uiScale=" + ids[index]) }
 		},
 """
@@ -10688,53 +14421,93 @@ DEVICE_REMOTE_ACCESS_ENTRIES = """
 \t\t},
 """
 
+# The QR code at the bottom of About: a stock button row "Scan to open the console  [Tap to show]" (root.scConsoleQrShown, see
+# SERVICES_MAIN); the code and its address show under the row only after the tap, and the image is fetched only then (scAboutConsoleQr is
+# visible only while shown and while About is on screen).
 ABOUT_CONSOLE_QR = """
 \t\tColumnLayout {
-\t\t\tid: scAboutConsoleQr
 \t\t\tobjectName: "EngineX_AboutConsoleQR"
 \t\t\tLayout.fillWidth: true
 \t\t\tLayout.topMargin: 8
 \t\t\tLayout.bottomMargin: 8
 \t\t\tspacing: 8
 \t\t\tvisible: !!root.scConsoleUrl
-\t\t\tText {
-\t\t\t\tLayout.alignment: Qt.AlignHCenter
-\t\t\t\tcolor: "#ffffff"
-\t\t\t\tfont.pixelSize: 18
-\t\t\t\tfont.bold: true
+\t\t\tPrefsButtonEntry {
+\t\t\t\tobjectName: "EngineX_AboutConsoleQRShow"
 \t\t\t\ttext: "Scan to open the console"
+\t\t\t\tbuttonText: root.scConsoleQrShown ? "Tap to hide" : "Tap to show"
+\t\t\t\tonClicked: root.scConsoleSecretToggle("qr")
 \t\t\t}
-\t\t\tRectangle {
-\t\t\t\tLayout.alignment: Qt.AlignHCenter
-\t\t\t\twidth: 196
-\t\t\t\theight: 196
-\t\t\t\tradius: 10
-\t\t\t\tcolor: "#ffffff"
-\t\t\t\tImage {
-\t\t\t\t\tid: scAboutQrImage
-\t\t\t\t\tobjectName: "EngineX_AboutConsoleQRImage"
-\t\t\t\t\tanchors.centerIn: parent
-\t\t\t\t\twidth: 180
-\t\t\t\t\theight: 180
-\t\t\t\t\tsmooth: false
-\t\t\t\t\tcache: false
-\t\t\t\t\tfillMode: Image.PreserveAspectFit
-\t\t\t\t\tsource: scAboutConsoleQr.visible ? ("http://127.0.0.1:8080/v1/enginex/console-qr?url=" + encodeURIComponent(root.scConsoleUrl)) : ""
+\t\t\tColumnLayout {
+\t\t\t\tid: scAboutConsoleQr
+\t\t\t\tobjectName: "EngineX_AboutConsoleQRShown"
+\t\t\t\tLayout.fillWidth: true
+\t\t\t\tspacing: 8
+\t\t\t\tvisible: root.scConsoleQrShown
+\t\t\t\tRectangle {
+\t\t\t\t\tLayout.alignment: Qt.AlignHCenter
+\t\t\t\t\twidth: 196
+\t\t\t\t\theight: 196
+\t\t\t\t\tradius: 10
+\t\t\t\t\tcolor: "#ffffff"
+\t\t\t\t\tImage {
+\t\t\t\t\t\tid: scAboutQrImage
+\t\t\t\t\t\tobjectName: "EngineX_AboutConsoleQRImage"
+\t\t\t\t\t\tanchors.centerIn: parent
+\t\t\t\t\t\twidth: 180
+\t\t\t\t\t\theight: 180
+\t\t\t\t\t\tsmooth: false
+\t\t\t\t\t\tcache: false
+\t\t\t\t\t\tfillMode: Image.PreserveAspectFit
+\t\t\t\t\t\tsource: scAboutConsoleQr.visible ? ("http://127.0.0.1:8080/v1/enginex/console-qr?url=" + encodeURIComponent(root.scConsoleUrl)) : ""
+\t\t\t\t\t}
+\t\t\t\t}
+\t\t\t\tText {
+\t\t\t\t\tobjectName: "EngineX_AboutConsoleQRUrl"
+\t\t\t\t\tLayout.alignment: Qt.AlignHCenter
+\t\t\t\t\tLayout.fillWidth: true
+\t\t\t\t\tleftPadding: 24; rightPadding: 24
+\t\t\t\t\thorizontalAlignment: Text.AlignHCenter
+\t\t\t\t\twrapMode: Text.WrapAnywhere
+\t\t\t\t\tcolor: "#9a9a9a"
+\t\t\t\t\tfont.pixelSize: 15
+\t\t\t\t\ttext: root.scConsoleUrl
+\t\t\t\t\ttextFormat: Text.PlainText
 \t\t\t\t}
 \t\t\t}
-\t\t\tText {
-\t\t\t\tobjectName: "EngineX_AboutConsoleQRUrl"
-\t\t\t\tLayout.alignment: Qt.AlignHCenter
-\t\t\t\tLayout.fillWidth: true
-\t\t\t\tleftPadding: 24; rightPadding: 24
-\t\t\t\thorizontalAlignment: Text.AlignHCenter
-\t\t\t\twrapMode: Text.WrapAnywhere
-\t\t\t\tcolor: "#9a9a9a"
-\t\t\t\tfont.pixelSize: 15
-\t\t\t\ttext: root.scConsoleUrl
-\t\t\t\ttextFormat: Text.PlainText
-\t\t\t}
 \t\t},
+"""
+
+# The access code under the About version line (Version.qml, a stock headline Text): not in the text any more, but a stock button row
+# "Access Code  [Tap to show]" in the Text's bottom padding (the headline's Loader takes the Text's implicitHeight, #453). The button
+# shows the code after a tap and hides it on the next tap (root.scConsoleSecretToggle). z: 1 keeps it above stock's secret-tap MouseArea.
+# The page closing (Settings sub-tab, Control Center tab or the drawer shut) makes the headline invisible: both secrets hide.
+ABOUT_ACCESS_CODE_ROW = (
+    "	bottomPadding: scAccessCodeRow.visible ? scAccessCodeRow.height + PrefsComponentSizes.ColumnSpacings.Wider : 0\n"
+    "	onVisibleChanged: if (!visible && typeof root !== \"undefined\" && root && root.scConsoleSecretHide) root.scConsoleSecretHide()\n"
+    "	PrefsButtonEntry {\n"
+    "		id: scAccessCodeRow\n"
+    "		objectName: \"EngineX_AboutAccessCode\"\n"
+    "		z: 1\n"
+    "		anchors.left: parent.left\n"
+    "		anchors.right: parent.right\n"
+    "		anchors.bottom: parent.bottom\n"
+    "		height: PrefsComponentSizes.Heights.Default\n"
+    "		visible: typeof root !== \"undefined\" && !!root && !!root.scAccessCode\n"
+    "		text: \"Access Code\"\n"
+    "		buttonText: root.scAccessCodeShown ? root.scAccessCode : \"Tap to show\"\n"
+    "		onClicked: root.scConsoleSecretToggle(\"code\")\n"
+    "	}")
+
+PROFILE_LOAD_ENTRY = """
+        EntryBase.ListEntry {
+            text: "Load Profile Prompt"
+            objectName: "EngineX_ProfileLoadMode"
+            readonly property var ids: ["ask", "always_yes", "always_no"]
+            values: ["Ask Every Time", "Always Yes", "Always No"]
+            currentValue: values[Math.max(0, ids.indexOf(root.scProfileLoadMode))]
+            onSelected: function(index) { root.scCall("profileLoadMode=" + ids[index]) }
+        },
 """
 
 SETTINGS_COPY_ENTRIES = """
@@ -10771,9 +14544,10 @@ SETTINGS_COPY_ENTRIES = """
 LED_ENTRY = """
 		EntryBase.ListEntry {
 			text: "Pad LED Brightness"
-			readonly property var ids: [100, 80, 60, 40, 20]
-			values: ["100%", "80%", "60%", "40%", "20%"]
-			currentValue: values[Math.max(0, ids.indexOf(root.scLedBrightness))]
+			readonly property var ids: [20, 40, 60, 80, 100]
+			values: ["20%", "40%", "60%", "80%", "100%"]
+			currentValue: values[ids.indexOf(root.scLedBrightness)] || "100%"
+			readonly property bool scStopAtEnds: true
 			onSelected: function(index) { root.scCall("ledBrightness=" + ids[index]) }
 		},
 """
@@ -10967,9 +14741,92 @@ SLIDER_ROW_FIT = """    // The room a slider and its value take at the right (24
     readonly property real scValueRoom: sliderValueLoader.item ? 24 + sliderValueLoader.width + 8 : 60
     function scFits(sliderWidth) { return scLabelWidth <= width - 48 - 16 - scValueRoom - sliderWidth }
     readonly property bool scStacked: width > 0 && !scFits(PrefsComponentSizes.SliderWidths.Smaller)
-    readonly property real scSliderWidth: scStacked || scFits(PrefsComponentSizes.SliderWidths.Default) ? PrefsComponentSizes.SliderWidths.Default : PrefsComponentSizes.SliderWidths.Smaller
+    readonly property real scSliderWidth: scStacked || scFits(PrefsComponentSizes.SliderWidths.Default) ? scLongSlider : PrefsComponentSizes.SliderWidths.Smaller
     scLineShift: scStacked ? PrefsComponentSizes.Heights.Default / 2 : 0
     Layout.preferredHeight: scStacked ? 2 * PrefsComponentSizes.Heights.Default : PrefsComponentSizes.Heights.Default
+    // #493: the settings of ours (slider_entry) take a longer slider where the row has the room, and − and + beside the number: stock's 250 px
+    // are a third of a millimetre for one of 100 steps on a 7 inch screen. The official rows leave scSteps off and stay as they are.
+    property bool scSteps: false
+    signal scStepped(int direction)
+    readonly property real scLongSlider: scSteps ? Math.min(480, (scStacked ? width - 24 : width - 48 - 16 - scLabelWidth) - scValueRoom) : PrefsComponentSizes.SliderWidths.Default
+"""
+
+# The number of a slider row, as stock draws it, or between − and + (scSteps). A tap is one step; a finger that stays goes on counting. The step
+# is taken when the finger leaves, so that scrolling the page from there changes nothing.
+SLIDER_ROW_STEPS = """        sourceComponent: entry.scSteps ? scStepsItem : scNumberItem
+    }
+
+    Component {
+        id: scStepsItem
+        Row {
+            objectName: "EngineX_SliderSteps"
+            leftPadding: 16 // a finger that takes the slider's knob at its right end does not reach −
+            Repeater {
+                model: [-1, 0, 1]
+                Item {
+                    id: scStep
+                    readonly property int direction: modelData
+                    readonly property bool scCan: direction < 0 ? slider.value > slider.from : direction > 0 && slider.value < slider.to
+                    objectName: direction < 0 ? "EngineX_StepDown" : direction > 0 ? "EngineX_StepUp" : "EngineX_StepValue"
+                    width: direction ? 64 : 112
+                    height: PrefsComponentSizes.Heights.Default
+                    Rectangle {
+                        visible: scStep.direction !== 0
+                        anchors { fill: parent; topMargin: 8; bottomMargin: 8 }
+                        color: scStepTap.pressed && scStep.scCan ? "#6a6a6a" : "#4a4a4a"
+                        border { width: 1; color: "#a8a8a8" }
+                    }
+                    Text {
+                        visible: scStep.direction === 0
+                        anchors.centerIn: parent
+                        text: root.scT(entry.sliderValueText)
+                        font: Style.fontH2
+                        color: Style.font01Color
+                    }
+                    Rectangle { // −, and with the next one +
+                        visible: scStep.direction !== 0
+                        anchors.centerIn: parent
+                        width: 24
+                        height: 4
+                        color: scStep.scCan ? "#ffffff" : "#707070"
+                    }
+                    Rectangle {
+                        visible: scStep.direction > 0
+                        anchors.centerIn: parent
+                        width: 4
+                        height: 24
+                        color: scStep.scCan ? "#ffffff" : "#707070"
+                    }
+                    MouseArea {
+                        id: scStepTap
+                        anchors.fill: parent
+                        enabled: scStep.direction !== 0
+                        preventStealing: scStepHold.running
+                        pressAndHoldInterval: 400
+                        onClicked: if (scStep.scCan) entry.scStepped(scStep.direction)
+                        onPressAndHold: scStepHold.start()
+                        onReleased: scStepHold.stop()
+                        onCanceled: scStepHold.stop()
+                    }
+                    Timer {
+                        id: scStepHold
+                        interval: 80
+                        repeat: true
+                        triggeredOnStart: true
+                        onTriggered: {
+                            if (scStep.scCan) entry.scStepped(scStep.direction)
+                            else stop()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Component {
+        id: scNumberItem
+        Text {
+            width: 142
 """
 
 # #453 (UI Scale, long translations): the sub-tab bar of Profile and Settings. Stock sizes each tab to its label plus 64 px and lets a
@@ -11044,6 +14901,33 @@ LANGUAGE_ENTRY = """
 		},
 """
 
+PERFORMANCE_MODE_ENTRY = """
+		EntryBase.ListEntry {
+			objectName: "EngineX_PerformanceMode"
+			text: "Performance Mode"
+			readonly property var ids: ["standard", "club", "minimal", "ultra"]
+			values: ["Standard", "Club", "Minimal", "Ultra"]
+			currentValue: values[Math.max(0, ids.indexOf(root.scPerformanceMode))]
+			onSelected: function(index) {
+				if (ids[index] !== root.scPerformanceMode) root.scSetPerformanceMode(ids[index])
+			}
+		},
+"""
+
+KEYBOARD_LAYOUT_ENTRY = """
+		EntryBase.ListEntry {
+			objectName: "EngineX_KeyboardLayout"
+			visible: (root.scKeyboardLayouts || ["en_US"]).length > 1
+			text: "Keyboard Layout"
+			readonly property var ids: root.scKeyboardLayouts || ["en_US"]
+			values: ids.map(function(id) { return root.scKeyboardLayoutName(id) })
+			currentValue: values[Math.max(0, ids.indexOf(root.scKeyboardLayout))]
+			onSelected: function(index) {
+				if (ids[index] !== root.scKeyboardLayout) root.scCall("keyboardLayout=" + ids[index])
+			}
+		},
+"""
+
 # #213: per-deck jog wheel direction inversion using stock HighSpeedJogWheelAssignment.invert.
 # Players (1 jog wheel) show one toggle mapped to jogInvertLeft; non-motorized consoles show
 # separate Left and Right toggles; motorized platter units (SC5000M/SC6000M/SYSTEM ONE) hide both.
@@ -11064,16 +14948,38 @@ JOG_INVERT_ENTRIES = """
 			currentValue: values[root.scReverseJogRight ? 1 : 0]
 			onSelected: function(index) { root.scCall("jogInvertRight=" + index) }
 		},
+		EntryBase.ListEntry {
+			objectName: "EngineX_JogNudgeCurve"
+			text: "Jog Nudge Curve"
+			visible: root.scIsPlayerBoard && !root.scOff("jog-nudge")
+			entryWidth: 160
+			readonly property var ids: ["stock", "cdj"]
+			values: ["Stock", "CDJ"]
+			currentValue: values[Math.max(0, ids.indexOf(root.scNudgeCurve))]
+			onSelected: function(index) { root.scCall("jogNudgeCurve=" + ids[index]) }
+		},
+		EntryBase.ListEntry {
+			objectName: "EngineX_JogNudgeMax"
+			text: "Jog Max Bend"
+			visible: root.scIsPlayerBoard && !root.scOff("jog-nudge")
+			entryWidth: 160
+			readonly property var ids: ["100", "150", "200"]
+			values: ["100%", "150%", "200%"]
+			currentValue: values[Math.max(0, ids.indexOf(root.scNudgeMax))]
+			readonly property bool scStopAtEnds: true
+			onSelected: function(index) { root.scCall("jogNudgeMax=" + ids[index]) }
+		},
 """
 
 # Control Center: the CDJ-3000 "WAVEFORM COLOR" control, in a stock-size tile
-# (#45): a title over three joined segments, each with a colour swatch and a
+# (#45): a title over four joined segments, each with a colour swatch and a
 # name; the selected one is filled cyan. A tap switches at once, no RGB prompt.
 WAVE_TILE = """
 		Rectangle {
 			id: scWaveTile
 			objectName: "ControlCenter_WaveformStyle"
-			readonly property var ids: ["denon", "rgb", "3band"]
+			visible: !(typeof root !== "undefined" && root && root.scMinimalVisuals)
+			readonly property var ids: ["denon", "rgb", "3band", "blue"]
 			readonly property string current: ids.indexOf(root.scWave) >= 0 ? root.scWave : "denon"
 			width: 256
 			height: 104
@@ -11090,13 +14996,13 @@ WAVE_TILE = """
 				x: 12
 				y: 36
 				Repeater {
-					model: ["DENON", "RGB", "3BAND"]
+					model: ["DENON", "RGB", "3BAND", root.scT("Blue").toUpperCase()]
 					Rectangle {
 						id: seg
 						readonly property string waveId: scWaveTile.ids[index]
 						readonly property bool selected: scWaveTile.current === waveId
 						objectName: "ControlCenter_WaveformStyle_" + waveId
-						width: (scWaveTile.width - 24) / 3
+						width: (scWaveTile.width - 24) / 4
 						height: 56
 						color: selected ? "#00c3e3" : segTap.pressed ? "#6a6a6a" : "#4a4a4a"
 						border {
@@ -11107,7 +15013,7 @@ WAVE_TILE = """
 							id: swatch
 							anchors.horizontalCenter: parent.horizontalCenter
 							y: 10
-							width: 50
+							width: 44
 							height: 12
 							color: "#00c853"
 							border {
@@ -11126,12 +15032,13 @@ WAVE_TILE = """
 								GradientStop { position: 1.0; color: "#e040ff" }
 							}
 							Row {
-								visible: seg.waveId === "3band"
+								visible: seg.waveId === "3band" || seg.waveId === "blue"
+								readonly property bool blue: seg.waveId === "blue"
 								x: 1
 								y: 1
-								Rectangle { width: 14; height: 10; color: "@HIGH@" }
-								Rectangle { width: 14; height: 10; color: "@MID@" }
-								Rectangle { width: 20; height: 10; color: "@LOW@" }
+								Rectangle { width: 12; height: 10; color: parent.blue ? "@BLUE_HIGH@" : "@HIGH@" }
+								Rectangle { width: 12; height: 10; color: parent.blue ? "@BLUE_MID@" : "@MID@" }
+								Rectangle { width: 18; height: 10; color: parent.blue ? "@BLUE_LOW@" : "@LOW@" }
 							}
 						}
 						Text {
@@ -11156,7 +15063,7 @@ UPFADER_ECHO_TILE = """
 			Rectangle {
 				id: scUpfaderEchoTile
 				objectName: "ControlCenter_UpfaderEcho"
-				visible: root.scHasMixer && !root.scHasStockTransitionTile && !root.scHasHardwareFaderFxButtons
+				visible: !(typeof root !== "undefined" && root && root.scMinimalVisuals) && root.scHasMixer && !root.scHasStockTransitionTile && !root.scHasHardwareFaderFxButtons
 				width: 256
 				height: 104
 				radius: 16
@@ -11236,12 +15143,119 @@ SMART_SYNC_MAIN = """
 	// (SpeedSlider.qml, scBpmRestoreZone there) uses the same zone.
 	readonly property real scBpmRestoreZone: 0.005
 	function scUnsyncRestoreBpm(d) {
+		if (root.scAmKeepSpeed === d) { root.scAmKeepSpeed = 0; return } // #578: Auto Mix has switched SYNC off, and brings the tempo back by itself or keeps it
 		if (!scRestoreBpmOnUnsync || (scFourDeckRole !== "" && scFourDeckRole.indexOf(String(d)) < 0)) return
+		if (scGlideOn[d]) return // Glide to Original Tempo pressed this UnSync: it glides, no snap
 		const pLoaded = root.scTr("/Engine/Deck" + d + "/Track/SongLoaded"), pSync = root.scTr("/Engine/Deck" + d + "/SyncMode")
 		const pMaster = root.scTr("/Engine/Deck" + d + "/DeckIsMaster"), pSpeed = root.scTr("/Engine/Deck" + d + "/Speed")
 		if (!pLoaded || !pSync || !pMaster || !pSpeed || !pLoaded.state || pSync.string !== "Off" || pMaster.state) return
 		// Speed is the effective rate, so at exactly 0.5 the deck already plays its own BPM.
 		if (Math.abs(pSpeed.softValue - 0.5) <= scBpmRestoreZone && pSpeed.value !== 0.5) pSpeed.value = 0.5
+	}
+	// Glide to Original Tempo (opt-in, default off): holding a deck header's pitch value (SpeedInfo,
+	// EngineX_GlideTap) turns Sync off and moves the deck's Speed back to 0.5, the track's original BPM,
+	// at scGlideRate BPM per bar, so every return sounds alike: a small offset ends in a bar or two, a
+	// large one takes longer. The remaining time is recomputed from the live CurrentBPM/OriginalBPM on
+	// every step, so a pitch range change mid-glide keeps the rate. A tap, a pitch fader move (softValue,
+	// the physical fader, as in #289), a track change or unload, or Sync engaging again stops it where
+	// it is. Same deck rules as #289: not on a LEAD deck other loaded decks follow, not on a slot this
+	// unit does not own, not with no track; and not under a control record. One 50 ms Timer, running only while a glide is active.
+	property bool scGlideToOriginal: false
+	property real scGlideRate: 1
+	readonly property var scGlideRates: [0.5, 1, 2, 5, 10, 15]
+	readonly property real scGlideFaderMove: 0.001 // about 16 of the fader's 16384 codes: more than jitter
+	property var scGlideOn: ({}) // deck -> {soft, wrote, file, t0, last, off}; reassigned on start/stop so bindings follow
+	// Turned Off mid-glide: forget it, so turning it On again never resumes with a jump.
+	function scGlideSwitched() { if (!scGlideToOriginal && Object.keys(scGlideOn).length > 0) scGlideOn = ({}) }
+	onScGlideToOriginalChanged: scGlideSwitched()
+	readonly property real scGlideFallbackMs: 8000 // a track with no BPM (not analyzed) glides for a fixed time
+	function scGlideRemainingMs(curBpm, origBpm, rate) {
+		if (!(curBpm > 0) || !(origBpm > 0) || !(rate > 0)) return -1
+		return Math.abs(curBpm - origBpm) / rate * 240000 / curBpm
+	}
+	function scGlideStep(speed, remainingMs, dtMs) {
+		if (remainingMs <= dtMs) return 0.5
+		return speed + (0.5 - speed) * dtMs / remainingMs
+	}
+	function scGlideActive(d) { return !!scGlideOn[d] }
+	function scGlideCanStart(d) {
+		if (!scGlideToOriginal || !(d >= 1 && d <= 4) || (scFourDeckRole !== "" && scFourDeckRole.indexOf(String(d)) < 0)) return false
+		if (((scShadowEngineMask >> d) & 1) === 0 && root.scShadowVisible(d)) return false
+		if (scDvsOn[d]) return false // under a control record the tempo is the turntable's
+		const pLoaded = root.scTr("/Engine/Deck" + d + "/Track/SongLoaded"), pSpeed = root.scTr("/Engine/Deck" + d + "/Speed")
+		return !!pLoaded && !!pLoaded.state && !!pSpeed && !scGlideLeadsFollowers(d)
+	}
+	// Deck d is LEAD and another loaded deck is synced to it: its tempo would move them too.
+	function scGlideLeadsFollowers(d) {
+		const pMaster = root.scTr("/Engine/Deck" + d + "/DeckIsMaster")
+		if (!pMaster || !pMaster.state) return false
+		for (let o = 1; o <= 4; o++) {
+			const pSync = o === d ? null : root.scTr("/Engine/Deck" + o + "/SyncMode"), pL = o === d ? null : root.scTr("/Engine/Deck" + o + "/Track/SongLoaded")
+			if (pSync && pSync.string !== "Off" && pL && pL.state) return true
+		}
+		return false
+	}
+	function scGlideStart(d, now) {
+		if (!scGlideCanStart(d)) return false
+		const pSync = root.scTr("/Engine/Deck" + d + "/SyncMode"), pSpeed = root.scTr("/Engine/Deck" + d + "/Speed")
+		const pFile = root.scTr("/Engine/Deck" + d + "/Track/FileName")
+		if (pSync && pSync.string !== "Off") root.scPress("/Engine/Deck" + d + "/UnSync")
+		const on = Object.assign({}, scGlideOn)
+		on[d] = {soft: pSpeed.softValue, wrote: pSpeed.value, file: pFile && pFile.string ? pFile.string : "", t0: now, last: now, off: !(pSync && pSync.string !== "Off"), fb: -1}
+		scGlideOn = on
+		return true
+	}
+	function scGlideCancel(d) {
+		if (!scGlideOn[d]) return
+		const on = Object.assign({}, scGlideOn)
+		delete on[d]
+		scGlideOn = on
+	}
+	// One step of deck d's glide at time now (ms); false once it has ended (at 0 %, or stopped).
+	function scGlideTick(d, now) {
+		const g = scGlideOn[d]
+		if (!g) return false
+		const pLoaded = root.scTr("/Engine/Deck" + d + "/Track/SongLoaded"), pSpeed = root.scTr("/Engine/Deck" + d + "/Speed")
+		const pSync = root.scTr("/Engine/Deck" + d + "/SyncMode"), pFile = root.scTr("/Engine/Deck" + d + "/Track/FileName")
+		const pLoading = root.scTr("/Engine/Deck" + d + "/Track/SongLoading")
+		const synced = !!pSync && pSync.string !== "Off"
+		// Sync on again once it went off is the DJ's; one that never went off (the UnSync press is queued,
+		// scPressTimer) is waited for up to 2 s.
+		if (!scGlideToOriginal || scDvsOn[d] || !pLoaded || !pLoaded.state || !pSpeed || (pLoading && pLoading.state)
+				|| (pFile && pFile.string ? pFile.string : "") !== g.file
+				// A fader that has not been moved since switch-on (the other layer) has no place of its own yet: it reads what was written last.
+				|| (Math.abs(pSpeed.softValue - g.soft) > scGlideFaderMove && pSpeed.softValue !== g.wrote) || (synced && (g.off || now - g.t0 >= 2000))
+				|| scGlideLeadsFollowers(d)) {
+			scGlideCancel(d)
+			return false
+		}
+		const dt = Math.min(250, Math.max(0, now - g.last)) // a stalled Timer never turns into a jump
+		g.last = now
+		if (synced) return true
+		g.off = true
+		const pCur = root.scTr("/Engine/Deck" + d + "/CurrentBPM"), pOrig = root.scTr("/Engine/Deck" + d + "/OriginalBPM")
+		let remaining = scGlideRemainingMs(pCur ? pCur.unnormalized : 0, pOrig ? pOrig.unnormalized : 0, scGlideRate)
+		if (remaining < 0) { // no BPM: one fixed total from the first step, so it still ends
+			if (g.fb < 0) g.fb = scGlideFallbackMs
+			remaining = g.fb
+			g.fb = Math.max(0, g.fb - dt)
+		}
+		const next = scGlideStep(pSpeed.value, remaining, dt)
+		pSpeed.value = next
+		g.wrote = pSpeed.value // as Engine keeps it, in 32 bits
+		if (next !== 0.5) return true
+		scGlideCancel(d)
+		return false
+	}
+	Timer {
+		id: scGlideTimer
+		interval: 50
+		repeat: true
+		running: root.scGlideToOriginal && Object.keys(root.scGlideOn).length > 0
+		onTriggered: {
+			const now = Date.now()
+			for (const d of Object.keys(root.scGlideOn)) root.scGlideTick(Number(d), now)
+		}
 	}
 	// #447: Sync Guard Tolerance on subsequent track loads. Engine C++ drops SyncMode during unload and
 	// auto-re-engages it after the new track is analyzed without a Sync button press, warping the deck
@@ -11536,7 +15550,15 @@ SMART_SYNC_MAIN = """
 					scDeckStateReq = x
 					x.onreadystatechange = function() {
 						if (x.readyState !== 4) return
-						if (scDeckStateReq === x) scDeckStateReq = null
+						// The Instantiator rebuilds this object when the deck list changes; an answer that arrives after that
+						// finds no deck state here to update: the names are gone (a ReferenceError) or read undefined and
+						// refuse a write. Only the request this object still waits for counts.
+						try {
+							if (scDeckStateReq !== x) return
+							scDeckStateReq = null
+						} catch (e) {
+							return
+						}
 						if (x.status === 204) {
 							scAckKey = wantKey
 							if (scWantState + "|" + scWantFile !== scAckKey) scFlushDeckState()
@@ -11571,6 +15593,34 @@ SMART_SYNC_MAIN = """
 			onSongLoadingChanged: scNotifyDeckState()
 			onSongLoadedChanged: scNotifyDeckState()
 			onTrackFileNameChanged: scNotifyDeckState()
+		}
+	}
+	// Which row a deck loads, said at the press (#513). Engine asks stream-sync for a streaming row by its number alone, and a number of an
+	// earlier version can be two songs: this player's and one that another player put on a drive. Engine names the deck's track only once
+	// it has the file, so stream-sync waits for this when a library here has another song under the number (old_numbers.go). The LOAD
+	// button, the browse knob and a row's own buttons all go through LoadToDeck<n>. TIDAL has no numbers from 1900000000 up (idFirst).
+	property var scRowToldAt: ({})
+	function scTellLoadRow(deck) {
+		const now = Date.now(), c = Planck.librarianController && Planck.librarianController.collectionController
+		if (!c || !c.collectionModel || now - (scRowToldAt[deck] || 0) < 400) return // one press changes the property more than once
+		const i = scTr("/Client/Librarian/" + c.who() + "/CurrentIndex")
+		if (!i || !(i.unnormalized >= 0)) return
+		const m = c.collectionModel, at = m.index(i.unnormalized, 0), text = role => String(m.data(at, role) || "")
+		const uri = text(283), n = /^streaming:\\/\\/TIDAL\\/Track\\/(\\d+)$/.exec(uri) // roles of Engine 5.4.0's track list: uri, song, artist, length
+		if (!n || Number(n[1]) >= 1900000000 || !text(257)) return
+		scRowToldAt[deck] = now
+		const x = new XMLHttpRequest()
+		x.open("POST", "http://127.0.0.1:8080/v1/enginex/load-row?uri=" + encodeURIComponent(uri) + "&title=" + encodeURIComponent(text(257)) +
+			"&artist=" + encodeURIComponent(text(258)) + "&length=" + encodeURIComponent(text(260)))
+		x.send()
+	}
+	Instantiator {
+		model: root.scDeckList()
+		delegate: Connections {
+			readonly property int deckIdx: parseInt(modelData)
+			target: root.scTr("/Client/Librarian/LoadToDeck" + deckIdx)
+			ignoreUnknownSignals: true
+			function onStateChanged() { root.scTellLoadRow(deckIdx) }
 		}
 	}
 """
@@ -11792,8 +15842,8 @@ def band_feedback_waveform():
     ones the style patch in edits() writes."""
     out = ['    readonly property bool scBandOn: typeof root !== "undefined" && root && !!root.scBandFeedback && !!root.scBandGain && visible && !isRemoteDeck\n']
     for i, band in enumerate(("High", "Mid", "Low")):
-        bases = {"height": f'rgbMode ? "{RGB_COLORS[band]}" : ' + three_band(f"waveform{band}FadeColor", band, BAND_FADE),
-                 "color": three_band(f"waveform{band}Color", band)}
+        bases = {"height": f'rgbMode ? "{RGB_COLORS[band]}" : ' + band_style(f"waveform{band}FadeColor", band, BAND_FADE, BLUE_FADE),
+                 "color": band_style(f"waveform{band}Color", band)}
         out.append(f"    readonly property real scBandGain{band}: scBandOn ? root.scBandGain(deckIndex, {i}) : 1\n"
                    f"    onScBandGain{band}Changed: if (scBandOn) root.scBandStep()\n")
         for kind, base in bases.items():
@@ -11893,10 +15943,107 @@ MEMORY_CUES_MAIN = """
 
 # Control Center: Engine's own Sync Mode preference (Bar / Beat /
 # Tempo) as a Control Center tile, next to SMART_SYNC_MAIN.
+# #578: the official tile Continue as three buttons on the same place and of the same size, so that the third choice, Auto Mix, stands where the other two are.
+# One tap still switches Continue off, and nobody gets Auto Mix by a tap that means Off. Minimal Visuals keeps the official tile.
+CONTINUE_TILE = """        CCContinue { visible: root.scMinimalVisuals }
+		Rectangle {
+			id: scContinueTile
+			objectName: "ControlCenter_Continue"
+			visible: !root.scMinimalVisuals
+			width: 256
+			height: 104
+			radius: 16
+			color: Style.surface03Color
+			Text {
+				x: 14
+				y: 8
+				text: root.scT("Continue")
+				font: Style.fontH4
+				color: Style.font01Color
+			}
+			Row {
+				x: 12
+				y: 36
+				Repeater {
+					model: ["Off", "Continue", "Auto Mix"]
+					Rectangle {
+						objectName: "ControlCenter_Continue_" + index
+						width: index === 0 ? 84 : 74 // "Desactivado" is the longest word
+						height: 56
+						opacity: index === 2 && root.scAutoMixMod ? 0.35 : 1
+						color: root.scContinueMode === index ? "#00c3e3" : continueTap.pressed ? "#6a6a6a" : "#4a4a4a"
+						border {
+							width: 1
+							color: "#a8a8a8"
+						}
+						Text {
+							anchors.fill: parent
+							anchors.margins: 3
+							text: root.scT(modelData).toUpperCase()
+							font: Style.fontH5
+							fontSizeMode: Text.HorizontalFit
+							minimumPixelSize: 9
+							horizontalAlignment: Text.AlignHCenter
+							verticalAlignment: Text.AlignVCenter
+							color: "#ffffff"
+						}
+						MouseArea {
+							id: continueTap
+							anchors.fill: parent
+							onClicked: root.scContinueChoose(index)
+						}
+					}
+				}
+			}
+		}
+"""
+
+# #578: Settings -> Playback. The official settings pages have no row for Continue (its file is there, no page uses it). The three settings of Auto Mix
+# stand under it only while it is chosen.
+AUTO_MIX_ENTRIES = """
+		EntryBase.ListEntry {
+			text: "Continue"
+			objectName: "EngineX_Continue"
+			values: root.scAutoMixMod ? ["Off", "Continue"] : ["Off", "Continue", "Auto Mix"]
+			currentValue: values[root.scContinueMode]
+			onSelected: function(index) { root.scContinueChoose(index) }
+		},
+		Text {
+			objectName: "EngineX_AutoMixHint"
+			visible: root.scContinueMode === 2 || root.scAutoMixMod
+			Layout.fillWidth: true
+			Layout.preferredHeight: implicitHeight
+			leftPadding: 24; rightPadding: 24
+			wrapMode: Text.WordWrap
+			color: "#9a9a9a"
+			font.pixelSize: 16
+			text: root.scT(root.scAutoMixMod ? "Automix DJ (a Mod) is on. Switch it off to use Auto Mix" : "The next song of the list comes in on a free deck with its fader up. Touch a deck or a fader and it lets go")
+		},""" + switch_entry("Auto Mix in Time", "scAutoMixSync", "autoMixSync", "\t\t\tvisible: root.scContinueMode === 2\n") + """
+		EntryBase.ListEntry {
+			text: "Auto Mix Length"
+			visible: root.scContinueMode === 2
+			readonly property var ids: [2, 4, 8]
+			values: ["2 Bars", "4 Bars", "8 Bars"]
+			currentValue: values[Math.max(0, ids.indexOf(root.scAutoMixBars))]
+			readonly property bool scStopAtEnds: true
+			onSelected: function(index) { root.scCall("autoMixBars=" + ids[index]) }
+		},
+		EntryBase.ListEntry {
+			text: "Back to Own BPM"
+			visible: root.scContinueMode === 2 && root.scAutoMixSync
+			readonly property var ids: [0, 4, 8, 16]
+			values: ["Off", "4 Bars", "8 Bars", "16 Bars"]
+			currentValue: values[root.scAutoMixReturn ? Math.max(1, ids.indexOf(root.scAutoMixReturnBars)) : 0]
+			readonly property bool scStopAtEnds: true
+			onSelected: function(index) { root.scCall(index ? "autoMixReturn=1&autoMixReturnBars=" + ids[index] : "autoMixReturn=0") }
+		},
+"""
+
 SYNC_TILE = """
 		Rectangle {
 			id: scSyncTile
 			objectName: "ControlCenter_SmartSync"
+			visible: !(typeof root !== "undefined" && root && root.scMinimalVisuals)
 			readonly property var translator: Planck.getProperty("/Client/Preferences/Profile/Application/SyncMode").translator
 			width: 256
 			height: 104
@@ -12325,6 +16472,51 @@ STEMS_EQ_DECKS_ENTRY = """
 		},
 """
 
+# Control Center: the tiles of the enabled Mods, after ours (#534; pkg/mods/tiles.go). A tile is a file of the Mod's own folder, drawn
+# in a place made here: the place has its size before the file is read, cuts off what is larger, and closes when the file cannot be
+# loaded, so a Mod can break only its own tile. The files are read when the page is on screen and dropped when it is not. `sum` is
+# another one each time a Mod is switched: Engine would never again read an address that failed while the Mod was off.
+MOD_TILES_PAGE = """    id: scControlPage
+    // On once the Control Center is fully open, off when it is closed: no file is read, and none dropped, while it slides.
+    readonly property real scDrag: PlanckGUI.views.controlCenter.dragPosition
+    property bool scOpen: false
+    onScDragChanged: if (scDrag >= 1) scOpen = true; else if (scDrag <= 0) scOpen = false
+"""
+MOD_TILES = """
+		Repeater {
+			objectName: "ControlCenter_ModTiles"
+			visible: false // the places are the grid's own; scFit must not count this item as one more
+			model: typeof root !== "undefined" && root && root.scModTiles ? root.scModTiles : []
+			Rectangle {
+				id: scModTile
+				objectName: "ControlCenter_ModTile_" + modelData.mod
+				property bool broken: false
+				function leaveOut(why) {
+					console.warn("EngineX: Control Center tile " + modelData.file + " of the Mod " + modelData.mod + " left out: " + why)
+					broken = true
+				}
+				visible: !broken
+				width: modelData.wide ? 256 * 2 + 24 : 256
+				height: 104
+				radius: 16
+				color: Style.surface03Color
+				clip: true
+				Loader {
+					id: scModFile
+					anchors.fill: parent
+					asynchronous: true
+					active: scControlPage.scOpen && scControlPage.visible && !scModTile.broken
+					source: "file:///data/enginex/ui/mods-overlay/EngineXMods/" + modelData.mod + "/" + modelData.file + "?v=" + modelData.sum
+				}
+				Timer { // a moment later: in the Loader's own signals this would switch `active` while it is being worked out
+					interval: 1
+					running: scModFile.status === Loader.Error || scModFile.status === Loader.Ready && !(scModFile.item instanceof Item)
+					onTriggered: scModTile.leaveOut(scModFile.status === Loader.Error ? "it cannot be loaded" : "it is not an item")
+				}
+			}
+		}
+"""
+
 # Control Center: the tab does not scroll, and the Source / Wi-Fi / Bluetooth row is anchored at its bottom. The grid is
 # 256 x 104 px tiles from y = 64 down, so a model that shows more than three rows of tiles (stock's own plus ours) ran under that
 # row and its last tiles could not be reached. When the grid would reach the row, shrink it, tiles and spacing together (the
@@ -12360,25 +16552,71 @@ CC_FIT_EDITS = [
 BAND_COLORS = {"Low": "#0055e2", "Mid": "#ffa500", "High": "#ffffff"}
 BAND_FADE = {"Low": "#0055e2", "Mid": "#b46a06", "High": "#f0f4ff"}
 BAND_PAST = {"Low": "#00307f", "Mid": "#996300", "High": "#999999"}
+# Blue (discussion 567): the look of a CDJ-2000NXS, one family of blue. The same three bands as 3-Band: a kick stands
+# dark and wide, a hi-hat shines nearly white.
+BLUE_COLORS = {"Low": "#0d45dc", "Mid": "#2a8cff", "High": "#e6f6ff"}
+BLUE_FADE = {"Low": "#0d45dc", "Mid": "#1f6fe0", "High": "#a9dcff"}
+BLUE_PAST = {"Low": "#08247a", "Mid": "#17497f", "High": "#6f8799"}
 # rekordbox's saturated RGB primaries, in place of Engine's muted ones.
 RGB_COLORS = {"Low": "#ff1428", "Mid": "#00e632", "High": "#0078ff"}
 RGB_PAST = {"Low": "#7f0a14", "Mid": "#007319", "High": "#003c80"}
 
 
 # Vertical stretch of the Half overview strip a shadow deck draws from stream-sync's
-# tile. RGB draws each column at full amplitude; Denon and 3-Band stack the bands as
+# tile. RGB draws each column at full amplitude; Denon, 3-Band and Blue stack the bands as
 # separate, lower layers and need more.
 OVERVIEW_Y_SCALE_RGB = 1.3
 OVERVIEW_Y_SCALE_BANDS = 2.2
 
 
-def three_band(style_name, band, colors=BAND_COLORS):
-    return f'(root.scWave === "3band" ? "{colors[band]}" : Style.{style_name})'
+def band_style(style_name, band, colors=BAND_COLORS, blue=BLUE_COLORS):
+    """The colour of a band in the styles Engine draws with its Denon waveform: ours for 3-Band and Blue, else stock's."""
+    return f'(root.scWave === "3band" ? "{colors[band]}" : root.scWave === "blue" ? "{blue[band]}" : Style.{style_name})'
 
 
 # Read by the display-only shadow lane; the Browse encoder zooms the stock way.
 ZOOM_PROP = """
 	readonly property QObjProperty scZoomProp: Planck.getProperty("/Engine/Master/WaveformZoom")
+"""
+
+# Playlist Bank (A / B / C of the second generation). A bank with a source on it only picks the source: stock leaves the view as it is
+# when that source is chosen already, so after C recalled its Prepare list, B showed the Prepare list too (Engine forum 72007). Coming from
+# another source, stock itself leaves the Prepare list for the playlists; here the same, by what the sidebar's Playlists button writes.
+SOURCE_BANK_RECALL = """
+	Instantiator {
+		id: scBankSources
+		model: Planck.librarianController ? Planck.librarianController.browserSourceControllerPtr().connectedSourceModel() : null
+		delegate: QtObject {
+			readonly property int bank: model.bankTag || 0
+			readonly property bool chosen: model.isCurrent === true
+		}
+	}
+	Instantiator {
+		model: ["A", "B", "C"]
+		delegate: Connections {
+			readonly property QObjProperty recall: Planck.getProperty("/Client/Librarian/PlaylistBank/Recall" + modelData)
+			readonly property int bank: index + 1
+			property int presses: 0
+			target: recall ? recall.translator : null
+			ignoreUnknownSignals: true
+			function onStateChanged() {
+				if (!target || target.stateTrueCount === presses) return
+				presses = target.stateTrueCount
+				Qt.callLater(root.scSourceBankRecalled, bank)
+			}
+		}
+	}
+	function scSourceBankRecalled(bank) {
+		let chosen = false
+		for (let i = 0; i < scBankSources.count; ++i) {
+			const row = scBankSources.objectAt(i)
+			if (row && row.bank === bank && row.chosen) chosen = true
+		}
+		const view = Planck.getProperty("/Client/Librarian/Collections"), side = Planck.getProperty("/Client/Librarian/SidebarCollections")
+		if (!chosen || !view || !view.translator || view.translator.string !== CollectionNamePreparelist) return
+		const shown = side && side.translator && side.translator.entries ? Array.from(side.translator.entries) : []
+		view.translator.string = shown.indexOf(CollectionNameStreamingPlaylists) >= 0 ? CollectionNameStreamingPlaylists : CollectionNameCraylist
+	}
 """
 
 
@@ -12536,6 +16774,7 @@ SHADOW_LAYER = r"""
         Timer { interval: 200; repeat: true; running: scDisplay.live && scDisplay.visible && scDisplay.sample !== null && scDisplay.sample.playing && !scDisplay.sample.stale; onTriggered: { scDisplay.refreshPosition(true); scDisplay.refreshDetails() } }
         readonly property real duration: metaDuration(meta)
         readonly property real waveformDuration: metaWaveDuration(meta)
+        readonly property real waveformStart: meta && meta.waveformStartMs || 0 // the source Engine's own begins one coder frame early in an AAC file
         readonly property real pitchRate: wave && sample ? Math.max(0.05, 1 + (Number(sample.pitch) || 0) / 100) : 1
         readonly property real span: overview ? duration : Math.max(1000, (root.scZoomProp && root.scZoomProp.translator ? root.scZoomProp.translator.unnormalized : 8) * 1000) * pitchRate
         // The lane keeps the stock playhead setting (WaveFormItem.zeroPosition, fed
@@ -12550,6 +16789,7 @@ SHADOW_LAYER = r"""
         readonly property int tilePixels: metaTilePixels(meta)
         readonly property bool tiled: wave && totalPixels > 0 && tiles.length > 0 && tiles.length <= 32
         readonly property bool detailed: !!meta && !!meta.detail && (!!meta.waveformUrl || tiled)
+        readonly property bool placed: !!sample && (!sample.engine || !!sample.placed)
         readonly property int busyState: live && wave ? root.scShadowBusy(sample, meta, detailed) : 0
         // While the detail is still coming, the scrolling lane shows only grid + playhead; a stretched overview there looks like the whole song (user report 11-10).
         readonly property string imageUrl: !meta ? "" : (overview ? meta.overviewUrl || meta.waveformUrl : detailed ? meta.waveformUrl || meta.overviewUrl : meta.detailPending ? "" : meta.overviewUrl || meta.waveformUrl) || ""
@@ -12559,7 +16799,8 @@ SHADOW_LAYER = r"""
         property string pastPaletteQuery: ""
         function refreshPalette() {
             const suffix = "&saturation=" + saturation + "&brightAmp=" + brightAmp + "&brightGain=" + brightGain + "&brightFloor=" + brightFloor + (half ? "&half=1" : "")
-            paletteQuery = "rgb=" + (rgb ? "1" : "0") + "&low=" + String(lowColor).slice(1) + "&mid=" + String(midColor).slice(1) + "&high=" + String(highColor).slice(1) + suffix
+            const fade = wave ? "&lowFade=" + String(lowFade).slice(1) + "&midFade=" + String(midFade).slice(1) + "&highFade=" + String(highFade).slice(1) : ""
+            paletteQuery = "rgb=" + (rgb ? "1" : "0") + "&low=" + String(lowColor).slice(1) + "&mid=" + String(midColor).slice(1) + "&high=" + String(highColor).slice(1) + fade + suffix
             pastPaletteQuery = rgb ? paletteQuery + "&dim=0.6" : "rgb=0&low=" + String(pastLowColor).slice(1) + "&mid=" + String(pastMidColor).slice(1) + "&high=" + String(pastHighColor).slice(1) + suffix
         }
         onRgbChanged: paletteUpdate.restart()
@@ -12567,6 +16808,7 @@ SHADOW_LAYER = r"""
         onLowColorChanged: paletteUpdate.restart()
         onMidColorChanged: paletteUpdate.restart()
         onHighColorChanged: paletteUpdate.restart()
+        @ONFADE@
         onPastLowColorChanged: paletteUpdate.restart()
         onPastMidColorChanged: paletteUpdate.restart()
         onPastHighColorChanged: paletteUpdate.restart()
@@ -12660,7 +16902,7 @@ SHADOW_LAYER = r"""
                 sourceComponent: Component { Item {
         Image {
             visible: scDisplay.wave && source !== ""
-            source: scDisplay.wave && !scDisplay.tiled && !(scDisplay.sample && scDisplay.sample.engine) ? scDisplay.waveAsset(scDisplay.imageUrl) : "" // a covered Engine slot has the overview only: not stretched over the scrolling lane
+            source: scDisplay.wave && !scDisplay.tiled && !(scDisplay.sample && scDisplay.sample.engine && !scDisplay.detailed) ? scDisplay.waveAsset(scDisplay.imageUrl) : "" // a covered Engine slot may have the overview only: not stretched over the scrolling lane
             sourceSize.width: scDisplay.overview || !scDisplay.detailed ? 1024 : 2048
             sourceSize.height: scDisplay.overview || !scDisplay.detailed ? 64 : 128
             asynchronous: true
@@ -12674,20 +16916,34 @@ SHADOW_LAYER = r"""
             opacity: scDisplay.stale ? 0.55 : 1
             // Palette comes from the local stock waveform/theme, never the peer.
         }
+        // Every picture of the song is kept, a hot cue may go anywhere: but the lane's own come first, the others when those are there.
         Repeater {
+            id: scTiles
+            property string restOf: "-" // the first address of the song whose other pictures may come too
+            function landed() {
+                const first = String(scDisplay.tiles[0])
+                if (restOf === first) return
+                for (let i = Math.max(0, scDisplay.tileLo); i <= scDisplay.tileHi && i < count; i++) {
+                    const tile = itemAt(i)
+                    if (!tile || tile.status === Image.Loading) return
+                }
+                restOf = first
+            }
             model: scDisplay.tiled ? Math.min(32, scDisplay.tiles.length) : 0
             delegate: Image {
                 required property int index
                 readonly property int pixels: Math.max(0, Math.min(scDisplay.tilePixels, scDisplay.totalPixels - index * scDisplay.tilePixels))
                 readonly property real startMs: index * scDisplay.tilePixels / scDisplay.totalPixels * scDisplay.waveformDuration
                 readonly property real endMs: (index * scDisplay.tilePixels + pixels) / scDisplay.totalPixels * scDisplay.waveformDuration
-                source: scDisplay.waveAsset(scDisplay.tiles[index])
+                readonly property bool near: index >= scDisplay.tileLo && index <= scDisplay.tileHi // also while the lane is hidden
+                source: near || scTiles.restOf === String(scDisplay.tiles[0]) ? scDisplay.waveAsset(scDisplay.tiles[index]) : ""
+                onStatusChanged: if (status !== Image.Loading && near) scTiles.landed()
                 visible: index >= scDisplay.tileLo && index <= scDisplay.tileHi
                 sourceSize.width: Math.min(2048, pixels)
                 sourceSize.height: 128
                 asynchronous: true; cache: false; smooth: true
                 fillMode: Image.Stretch
-                x: scDisplay.screenX(startMs)
+                x: scDisplay.screenX(startMs + scDisplay.waveformStart)
                 y: 0
                 width: (endMs - startMs) / scDisplay.span * scDisplay.width
                 height: scDisplay.height
@@ -12860,7 +17116,7 @@ SHADOW_LAYER = r"""
         }
         Rectangle {
             objectName: "Deck_WaveformOverview_TimeBar"
-            visible: scDisplay.overview && !!scDisplay.sample && !scDisplay.sample.engine
+            visible: scDisplay.overview && scDisplay.placed
             readonly property var tv: typeof PlanckGUI !== "undefined" && PlanckGUI && PlanckGUI.views && PlanckGUI.views.timeInfoViewController && scDisplay.deck > 0 ? PlanckGUI.views.timeInfoViewController.timeInfoViews[scDisplay.deck - 1] : null
             readonly property bool showElapsed: !!(tv && tv.flipped)
             readonly property real nowX: Math.max(0, Math.min(scDisplay.playhead * scDisplay.width - 2, scDisplay.width - 4))
@@ -12885,7 +17141,7 @@ SHADOW_LAYER = r"""
             Behavior on opacity { OpacityAnimator { duration: 280 } }
         }
         Rectangle {
-            visible: scDisplay.graphical && !!scDisplay.sample && !scDisplay.sample.engine // a track on its way has no position yet
+            visible: scDisplay.graphical && scDisplay.placed && (scDisplay.overview || scDisplay.busyState === 0 || !scDisplay.sample.engine) // a track on its way without a waveform has no line
             x: Math.max(0, Math.min(scDisplay.width - width, Math.round(scDisplay.playhead * scDisplay.width - width / 2)))
             width: scDisplay.wave ? 6 : 4; height: scDisplay.height; color: scDisplay.wave ? Style.surface01Color : Style.icon02Color
             Rectangle {
@@ -12917,6 +17173,9 @@ SHADOW_LAYER = r"""
                 readonly property bool perfSplitMain: scDisplay.performance && ((scDisplay.owner && scDisplay.owner.state === "Split_Main") || splitMain)
                 readonly property bool hasBottomRow: !scDisplay.performance && !groupedMain && !splitMain && !splitMini
                 readonly property bool loaded: !!scDisplay.sample
+                // The source unit's play state of the shown sample: what the countdown / Track Gain badge alternation reads (rev. 5e). Here, not
+                // on scDisplay, so the waveform and overview lanes (many hidden instances) do not get one more binding.
+                readonly property bool playing: !!scDisplay.sample && !!scDisplay.sample.playing
                 readonly property bool isSync: !!(scDisplay.sample && scDisplay.sample.sync)
                 readonly property bool isLead: !!(scDisplay.sample && (scDisplay.sample.lead !== undefined && scDisplay.sample.lead !== null ? scDisplay.sample.lead : scDisplay.sample.master))
                 function tryFlipTime(x, y) {
@@ -13261,13 +17520,13 @@ SHADOW_LAYER = r"""
                                     objectName: "EngineX_ShadowCueCountdown"
                                     anchors.fill: parent
                                     readonly property var info: scDisplay.cueInfo
-                                    visible: info !== null && root.scCueCountdown
+                                    visible: info !== null && root.scCueCountdown && !scTgBadgeShadowG.holds
                                     spacing: 4
                                     Rectangle { width: 3; height: 14; radius: 1; anchors.verticalCenter: parent.verticalCenter; color: parent.info ? parent.info.color : "transparent" }
                                     Text { width: Math.max(0, Math.min(Math.ceil(implicitWidth) + 1, parent.width - Math.ceil(scCueCountText1.implicitWidth) - 11)); anchors.verticalCenter: parent.verticalCenter; elide: Text.ElideRight; font: Style.fontH3; color: Style.font01Color; visible: text !== "" && parent.width - Math.ceil(scCueCountText1.implicitWidth) >= 24; text: parent.info ? parent.info.label : "" }
                                     Text { id: scCueCountText1; anchors.verticalCenter: parent.verticalCenter; font: Style.fontH3; color: parent.info && parent.info.urgent ? "#ff9f1c" : Style.font02Color; text: parent.info ? parent.info.text : "" }
                                 }
-                            }
+@TGBADGE_G@                            }
                             SoftTakeoverIndicators {
                                 iconWidth: 14
                                 iconHeight: 10
@@ -13349,13 +17608,13 @@ SHADOW_LAYER = r"""
                             objectName: "EngineX_ShadowCueCountdown"
                             anchors.fill: parent
                             readonly property var info: scDisplay.cueInfo
-                            visible: info !== null && root.scCueCountdown
+                            visible: info !== null && root.scCueCountdown && !scTgBadgeShadowP.holds
                             spacing: 4
                             Rectangle { width: 3; height: 14; radius: 1; anchors.verticalCenter: parent.verticalCenter; color: parent.info ? parent.info.color : "transparent" }
                             Text { width: Math.max(0, Math.min(Math.ceil(implicitWidth) + 2, parent.width - Math.ceil(scCueCountText2.implicitWidth) - 12)); anchors.verticalCenter: parent.verticalCenter; elide: Text.ElideRight; font: Style.fontH3; color: Style.font01Color; visible: text !== "" && parent.width - Math.ceil(scCueCountText2.implicitWidth) >= 24; text: parent.info ? parent.info.label : "" }
                             Text { id: scCueCountText2; anchors.verticalCenter: parent.verticalCenter; font: Style.fontH3; color: parent.info && parent.info.urgent ? "#ff9f1c" : Style.font02Color; text: parent.info ? parent.info.text : "" }
                         }
-                    }
+@TGBADGE_P@                    }
                     Item { Layout.fillWidth: true }
                     SoftTakeoverIndicators {
                         Layout.alignment: Qt.AlignCenter
@@ -13444,7 +17703,7 @@ SHADOW_BUSY = r"""
             x: 8; y: 2
             visible: scDisplay.live && !!scDisplay.sample && scDisplay.sample.console > 0
             color: Style.font02Color; font: Style.fontH5
-            text: "Console deck" + " " + (scDisplay.sample ? scDisplay.sample.console : 0) + (scDisplay.sample && scDisplay.sample.model ? " · " + ({PRIME4: "PRIME 4", PRIME4PLUS: "PRIME 4+", SCLIVE4: "SC LIVE 4", PRIME4G2: "PRIME 4 G2"}[scDisplay.sample.model] || scDisplay.sample.model) : "")
+            text: "Console deck" + " " + (scDisplay.sample ? scDisplay.sample.console : 0) + (scDisplay.sample && scDisplay.sample.model ? " · " + ({PRIME4: "PRIME 4", PRIME4PLUS: "PRIME 4+", SCLIVE4: "SC LIVE 4", PRIME4G2: "PRIME 4 G2", SYSTEMONE: "SYSTEM ONE"}[scDisplay.sample.model] || scDisplay.sample.model) : "")
         }
 """
 
@@ -13500,6 +17759,12 @@ PAIRED_EMPTY_LABEL = """
 # area, and outside the waveform root the shadow layer disables for input.
 TRANSITION_HINT_LAYER = """
     property bool scHintHost: false // RotateableSlipWaveform sets it: deck waveforms only, not Beat Grid Edit or Touch FX
+    Loader {
+        id: scHintLoader
+        anchors.fill: parent
+        z: 100
+        active: typeof root !== "undefined" && !!root && !root.scMinimalVisuals && (root.scRemoteLoad || root.scHintAt > 0)
+        sourceComponent: Component {
     Item {
         id: scHintBox
         objectName: "EngineX_TransitionHint"
@@ -13597,6 +17862,8 @@ TRANSITION_HINT_LAYER = """
             }
         }
     }
+        }
+    }
 """
 
 
@@ -13607,6 +17874,257 @@ def hint_layer(text: str) -> str:
         raise ValueError("SlipWaveform has no root id or deckIndex")
     end = text.rfind("}")
     return text[:end] + TRANSITION_HINT_LAYER.replace("@OWNER@", owner.group(1)) + text[end:]
+
+
+# Perf wave 2 (Web Console switch "Rest the screen while the deck view is hidden", settings.conf pause_hidden_waveforms). Stock deck
+# waveforms ask for a new frame on every frame, also while they are not shown: the browser or a fully open Control Center hides the
+# whole main view (stock EmbeddedView binds its visible to that), and every deck has a hidden vertical copy and a hidden slip copy.
+# In the real-Engine sandbox that kept the whole window redrawing at 11-21 frames a second behind the browser (qt.quick.dirty: the
+# eight Deck_Waveform / Deck_Waveform_Slip items, nothing else). The hook drops QQuickItem::update() for a hidden waveform whose
+# scRestWhileHidden is true (engine_ui_hook.c, rest_hidden_drop) and leaves everything else about it alone (dropping its position
+# item from QML instead rebuilt the waveform when shown). scRestWhileHidden is true only once the deck's play position, zoom and track
+# have not changed for a second: a waveform rested while its deck played showed an older position on its first frame and scrolled in,
+# so a deck that plays, jumps, zooms or loads wakes it at once and it follows while hidden, as stock. The moment a marked waveform is shown
+# again (QML visible is the effective visibility) it asks for a frame itself. Without the switch, or without the hook, these lines
+# change nothing: stock already redraws these waveforms every frame.
+REST_WAVEFORM_MARK = "readonly property bool scRestWhileHidden: slipWaveform.scRestStill"
+REST_WAVEFORM_RESUME = "onVisibleChanged: if (visible) update()"
+REST_WAVEFORM_WAKE = "onScRestWhileHiddenChanged: if (!scRestWhileHidden) update()"
+REST_WAVEFORM_STILL = """
+    // Perf wave 2: true once this deck's play position, zoom and track have not changed for a second (rest_hidden_waveforms).
+    // The play position is the Engine's (the one the deck strip's overview follows), not the waveform's own position item,
+    // which stops moving while the waveform rests. A remote deck never rests.
+    property bool scRestStill: false
+    property real scRestSeen: -1
+    readonly property QObjProperty scRestPlayPos: Planck.getProperty("/Engine/Deck%1/Track/PlayPosition".arg(deckIndex))
+    readonly property var scRestMoves: scRestPlayPos ? scRestPlayPos.translator : null
+    function scRestNow() { return scRestMoves ? scRestMoves.value : -1 }
+    readonly property var scRestWake: [waveformZoom, songLoaded, isRemoteDeck, originalWaveView.trackData]
+    // The first movement of a resting deck wakes it. Listened to only while it rests: bound to the position, every waveform of a
+    // playing deck, shown or not, worked this out again on every step (up to eight times a picture).
+    Connections {
+        target: slipWaveform.scRestMoves
+        enabled: slipWaveform.scRestStill
+        function onValueChanged() { if (slipWaveform.scRestNow() !== slipWaveform.scRestSeen) slipWaveform.scRestStill = false }
+    }
+    onScRestWakeChanged: { scRestStill = false; scRestSeen = -1 }
+    onScRestMovesChanged: { scRestStill = false; scRestSeen = -1 }
+    Timer {
+        interval: 1000
+        repeat: true
+        running: !slipWaveform.scRestStill
+        onTriggered: {
+            const now = slipWaveform.scRestNow()
+            if (slipWaveform.isRemoteDeck) slipWaveform.scRestSeen = -1
+            else if (now === slipWaveform.scRestSeen) slipWaveform.scRestStill = true
+            else slipWaveform.scRestSeen = now
+        }
+    }
+"""
+
+
+def rest_hidden_waveforms(text: str) -> str:
+    """Mark both deck Waveforms of SlipWaveform.qml for the hook's rest while hidden and still (perf wave 2)."""
+    text, n = re.subn(r"(?m)^(\s*)positionItem: slipWaveform\.positionItem\n",
+                      lambda m: m.group(0) + "".join(m.group(1) + line + "\n" for line in
+                                                     (REST_WAVEFORM_MARK, REST_WAVEFORM_RESUME, REST_WAVEFORM_WAKE)), text)
+    if n != 2:
+        raise ValueError(f"SlipWaveform.qml: expected 2 positionItem bindings, found {n}")
+    for need in (r"(?m)^    id: slipWaveform$", r"(?m)^\s+id: originalWaveView$", r"(?m)^    property int deckIndex\b",
+                 r"(?m)^    readonly property real waveformZoom\b", r"(?m)^    property bool songLoaded\b",
+                 r"(?m)^    readonly property bool isRemoteDeck\b", r"(?m)^import Planck 1\.0$"):
+        if not re.search(need, text):
+            raise ValueError(f"SlipWaveform.qml: {need} is missing")
+    end = text.rfind("}")
+    return text[:end] + REST_WAVEFORM_STILL.lstrip("\n") + text[end:]
+
+
+# #553: a tap on the small waveform moves the deck there. On a playing deck Needle Lock (Settings -> Safety) lays a guard over it, so that a finger that
+# brushes the screen does nothing. With SHIFT held the guard steps aside, and the tap lands on the official area below: the deck jumps and stays as it was.
+SHIFT_NEEDLE_GUARD = 'enabled: needleLock && !(typeof root !== "undefined" && root && root.scShiftHeld === true) &&\n'
+
+
+# #506: Engine draws the beats of a deck closer together the faster the deck's own tempo is (its fader), so that two decks in step show their beats
+# equally far apart. A deck that follows a control record plays at the record's speed, and its beats were drawn as the fader said. Engine writes that tempo
+# into the waveform's `zoom` (1.04 at +4 %) whenever it changes; while a record holds the deck it is the record's speed (scDvsWidthOf, the calm number of
+# the header, without its steps), and Engine's own again in the same moment the record lets go. Only the picture: nothing is written into Engine.
+RECORD_ZOOM_LINE = "onZoomChanged: if (slipWaveform.scRecordSpeed > 0) slipWaveform.scBeatWidth(@WAVE@) // the fader was moved"
+RECORD_ZOOM = """
+    // #506: the speed of the control record that holds the deck, 0: none (record_zoom).
+    readonly property real scRecordSpeed: !isRemoteDeck && typeof root !== "undefined" && root && root.scDvsWidthOf ? root.scDvsWidthOf(deckIndex) : 0
+    function scBeatWidth(wave) {
+        const own = scRecordSpeed > 0 ? null : Planck.getProperty("/Engine/Deck%1/SpeedState".arg(deckIndex))
+        const zoom = scRecordSpeed > 0 ? scRecordSpeed : own && own.translator ? 1 + own.translator.unnormalized / 100 : 1
+        if (zoom > 0 && Math.abs(wave.zoom - zoom) > 0.0001) wave.zoom = zoom
+    }
+    onScRecordSpeedChanged: { scBeatWidth(originalWaveView); scBeatWidth(slipModeWaveView) }
+"""
+
+
+def record_zoom(text: str) -> str:
+    """Let both deck Waveforms of SlipWaveform.qml follow the control record's speed (#506)."""
+    n = len(re.findall(r"(?m)^\s*zoomItem: slipWaveform\.zoomItem$", text))
+    if n != 2:
+        raise ValueError(f"SlipWaveform.qml: expected 2 zoomItem bindings, found {n}")
+    if re.search(r"(?m)^\s*(?:zoom|onZoomChanged):", text):
+        raise ValueError("SlipWaveform.qml: stock sets zoom itself")
+    for wave in ("originalWaveView", "slipModeWaveView"):
+        text, n = re.subn(r"(?m)^(\s*)id: " + wave + r"\n", lambda m: m.group(0) + m.group(1) + RECORD_ZOOM_LINE.replace("@WAVE@", wave) + "\n", text)
+        if n != 1:
+            raise ValueError(f"SlipWaveform.qml: expected one {wave}, found {n}")
+    for need in (r"(?m)^    id: slipWaveform$", r"(?m)^    property int deckIndex\b", r"(?m)^    readonly property bool isRemoteDeck\b"):
+        if not re.search(need, text):
+            raise ValueError(f"SlipWaveform.qml: {need} is missing")
+    end = text.rfind("}")
+    return text[:end] + RECORD_ZOOM.lstrip("\n") + text[end:]
+
+
+# Perf wave 2, item 2: the Control Center's EngineX rows are built per page, the first time the page is shown. Stock creates every
+# Control Center page with the drawer (ObjectModel pages in StackLayouts), and EngineX adds its rows to those pages: with the drawer
+# open on one tab the real-Engine sandbox counted ~3,500 (JP07) to ~4,500 (JC11) more live items than stock, nearly all of them rows
+# of pages nobody had opened. Each run of consecutive EngineX entries in a page's `content: [...]` list becomes one Loader whose item
+# is a ColumnLayout holding exactly those entries with the page's spacing; it is active from the first time the page is visible
+# (FlickableTabContent.scBuilt, set in the same onVisibleChanged that registers the page with the Control Center, before the page's
+# first frame), so the page is complete on that frame. A Qt layout sizes itself from its children's own (explicit) visibility, so the
+# Loader is shown, and takes the page's spacing, exactly when one of its rows is: the column is laid out as before. (Moving the rows
+# into the page's column is not possible: Engine's QML has no Item.stackBefore.) An EngineX entry that acts when it is created
+# (Component.onCompleted, a Timer, Connections: "Analyze loudness" asks the console at start-up whether to show itself) stays eager. Stock entries stay where and as they are (an entry counts as stock when it is in the
+# stock list, whitespace aside). An id defined in a lazy run and used outside it would not resolve, so the build refuses that.
+LAZY_ROW_PAGE = "scPage"
+LAZY_ROW_PAGES = {
+    ROOT + "Views/ControlCenter/Tabs/Preferences/" + name + "TabContent.qml": LAZY_ROW_PAGE
+    for name in ("Device", "About", "Display", "Services", "Playback", "Safety", "Library", "Mixer")
+}
+# Not the Layout page (LayoutManagerTab.qml, its FlickableTabContent is `flickable`): its EngineX rows (the view presets) take
+# ~0.4-0.5 s to build at the deck's CPU budget in the sandbox, more than a tap is held, so its first visit after a start came ~90 ms
+# later than before. It keeps its rows from the start, as before.
+
+
+def qml_split_list(text: str, start: int) -> tuple[int, list[tuple[int, int]]]:
+    """Split the QML/JS list whose '[' is at text[start]: returns the index of its ']' and the (start, end) span of each top-level
+    element, commas and surrounding whitespace excluded. Strings, template literals and comments are skipped."""
+    assert text[start] == "["
+    depth, i, spans, elem = 0, start + 1, [], start + 1
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c in "\"'`":
+            j = i + 1
+            while j < n and text[j] != c:
+                j += 2 if text[j] == "\\" else 1
+            i = j + 1
+            continue
+        if text.startswith("//", i):
+            i = text.find("\n", i)
+            i = n if i < 0 else i
+            continue
+        if text.startswith("/*", i):
+            i = text.index("*/", i) + 2
+            continue
+        if c in "{[(":
+            depth += 1
+        elif c in "}])":
+            if depth == 0:
+                if c != "]":
+                    raise ValueError(f"unbalanced '{c}' at {i}")
+                if text[elem:i].strip():
+                    spans.append(_strip_span(text, elem, i))
+                return i, spans
+            depth -= 1
+        elif c == "," and depth == 0:
+            spans.append(_strip_span(text, elem, i))
+            elem = i + 1
+        i += 1
+    raise ValueError("unterminated list")
+
+
+def _strip_span(text: str, a: int, b: int) -> tuple[int, int]:
+    while a < b and text[a].isspace():
+        a += 1
+    while b > a and text[b - 1].isspace():
+        b -= 1
+    if a == b:
+        raise ValueError(f"empty list element at {a}")
+    return a, b
+
+
+def _norm(qml: str) -> str:
+    return re.sub(r"\s+", "", qml)
+
+
+def lazy_engine_rows(text: str, stock: str, page_id: str, rel: str = "") -> str:
+    """Wrap each run of EngineX entries in the page's content list in a Loader active from the page's first showing."""
+    def content_list(src: str, what: str) -> int:
+        hits = [m.end() - 1 for m in re.finditer(r"\bcontent:\s*\[", src)]
+        if len(hits) != 1:
+            raise ValueError(f"{rel}: {what} has {len(hits)} content lists, expected 1")
+        return hits[0]
+    s0 = content_list(stock, "stock")
+    _, stock_spans = qml_split_list(stock, s0)
+    stock_items = {_norm(stock[a:b]) for a, b in stock_spans}
+    s = content_list(text, "pack")
+    end, spans = qml_split_list(text, s)
+    runs, run = [], []
+    for a, b in spans:
+        # Stock entries, and EngineX entries that act when created (a request, a timer, a connection), stay where they are.
+        if _norm(text[a:b]) in stock_items or re.search(r"Component\.onCompleted|\bTimer\s*\{|\bConnections\s*\{", text[a:b]):
+            if run:
+                runs.append(run)
+                run = []
+        else:
+            run.append((a, b))
+    if run:
+        runs.append(run)
+    if not runs:
+        return text
+    if not re.search(r"(?m)^\s*id:\s*" + page_id + r"\s*$", text):
+        if page_id != LAZY_ROW_PAGE:
+            raise ValueError(f"{rel}: no id {page_id}")
+        root = re.search(r"(?m)^FlickableTabContent\s*\{\n", text)
+        if not root:
+            raise ValueError(f"{rel}: root is not FlickableTabContent")
+        text = text[:root.end()] + "    id: " + LAZY_ROW_PAGE + "\n" + text[root.end():]
+        shift = len("    id: " + LAZY_ROW_PAGE + "\n")
+        runs = [[(a + shift, b + shift) for a, b in r] for r in runs]
+    out, pos = [], 0
+    for r in runs:
+        a, b = r[0][0], r[-1][1]
+        body = text[a:b]
+        ids = set(re.findall(r"(?m)^\s*id:\s*([A-Za-z_]\w*)\s*$", body))
+        rest = text[:a] + text[b:]
+        used = sorted(i for i in ids if re.search(r"\b" + i + r"\b", rest))
+        if used:
+            raise ValueError(f"{rel}: id {', '.join(used)} of a lazy EngineX run is used outside it")
+        if "parent.parent" in body:
+            raise ValueError(f"{rel}: a lazy EngineX run reaches parent.parent (its parent becomes the run's column)")
+        indent = re.match(r"[ \t]*", text[text.rfind("\n", 0, a) + 1:a]).group(0)
+        entries = "\n".join(indent + "\t\t\t" + text[x:y] for x, y in r)
+        out.append(text[pos:a])
+        out.append(
+            "Loader {\n"
+            f"{indent}\t// EngineX rows of this page, built the first time it is shown (perf wave 2, lazy_engine_rows), in a column with the\n"
+            f"{indent}\t// page's spacing. A Qt layout sizes itself from its children's own visibility, so this Loader takes room (and the\n"
+            f"{indent}\t// page's spacing) exactly when one of its rows is shown, as the rows did as the page's own children.\n"
+            f"{indent}\tLayout.fillWidth: true\n"
+            f"{indent}\tactive: {page_id}.scBuilt\n"
+            f"{indent}\tvisible: !!item && item.implicitHeight > 0\n"
+            f"{indent}\tsourceComponent: Component {{\n"
+            f"{indent}\t\tColumnLayout {{\n"
+            f"{indent}\t\t\tspacing: {page_id}.scSpacing\n"
+            f"{entries}\n"
+            f"{indent}\t\t}}\n"
+            f"{indent}\t}}\n"
+            f"{indent}}}"
+        )
+        pos = b
+    out.append(text[pos:])
+    text = "".join(out)
+    if not re.search(r"(?m)^import QtQuick\.Layouts\b", text):
+        first = re.search(r"(?m)^import QtQuick [\d.]+\n", text)
+        if not first:
+            raise ValueError(f"{rel}: no QtQuick import")
+        text = text[:first.end()] + "import QtQuick.Layouts 1.12\n" + text[first.end():]
+    return text
 
 
 def hint_host(text: str) -> str:
@@ -13704,15 +18222,19 @@ def shadow_layer(text: str, kind: str, ring: bool = False) -> str:
     palette = []
     for band, prop in (("Low", "lowColor"), ("Mid", "midColor"), ("High", "highColor")):
         stock = f"waveform{band}{'Fade' if kind == 'waveform' else ''}Color"
-        colors = BAND_FADE if kind == "waveform" else BAND_COLORS
-        fallback = f'(rgb ? "{RGB_COLORS[band]}" : {three_band(stock, band, colors)})'
+        colors = (BAND_FADE, BLUE_FADE) if kind == "waveform" else (BAND_COLORS, BLUE_COLORS)
+        fallback = f'(rgb ? "{RGB_COLORS[band]}" : {band_style(stock, band, *colors)})'
         # 3-band lanes take the stock main colours. height*Color is the Fade set there
         # (45-60 % alpha): drawn alone, the whole lane looked greyed out and translucent.
         value = f'(!rgb && typeof owner.color{band}Color !== "undefined" ? owner.color{band}Color : typeof owner.height{band}Color !== "undefined" ? owner.height{band}Color : {fallback})' if kind == "waveform" else fallback
         if kind not in ("waveform", "overview"):
             value = '"#000000"'
         palette.append(f"readonly property color {prop}: {value}")
-        past = three_band(f"waveform{band}PastColor", band, BAND_PAST) if kind in ("waveform", "overview") else '"#000000"'
+        if kind == "waveform":
+            # Engine's own waveform (the source's, handed on by its hook) is drawn as Engine draws it: from the faded colour of a band to
+            # its full one by the strength in each block. In the RGB style both are the band's one colour.
+            palette.append(f"readonly property color {prop[:-5]}Fade: !rgb && !owner.isRemoteDeck && typeof owner.height{band}Color !== \"undefined\" ? owner.height{band}Color : {prop}")
+        past = band_style(f"waveform{band}PastColor", band, BAND_PAST, BLUE_PAST) if kind in ("waveform", "overview") else '"#000000"'
         palette.append(f"readonly property color past{band}Color: {past}")
     # The stock overview RGB QSB hardcodes these same WaveFormItem defaults.
     for prop, native, default in (("saturation", "saturationRgbWave", 1.612), ("brightAmp", "brightAmpFactorRgbWave", 0.473), ("brightGain", "brightGainRgbWave", 2.405), ("brightFloor", "brightFloorRgbWave", 0.197)):
@@ -13738,10 +18260,37 @@ def shadow_layer(text: str, kind: str, ring: bool = False) -> str:
         pal_start = raw_layer.index("        readonly property bool rgb:")
         pal_end = raw_layer.index("        width: owner.width\n")
         raw_layer = raw_layer[:pal_start] + raw_layer[pal_end:]
+    for mark, ident, ind in (("@TGBADGE_G@", "ShadowG", " " * 32), ("@TGBADGE_P@", "ShadowP", " " * 24)):
+        raw_layer = raw_layer.replace(mark, track_gain_badge(ind, "scDisplay.deck", "parent.width", "left", play_expr="scHeader.playing", ident=ident, cue_expr="scDisplay.cueInfo !== null && root.scCueCountdown"))
+    raw_layer = raw_layer.replace("        @ONFADE@\n", "".join(f"        on{b}FadeChanged: paletteUpdate.restart()\n" for b in ("Low", "Mid", "High")) if kind == "waveform" else "")
     layer = raw_layer.replace("@BUSY@", busy).replace("@KIND@", kind).replace("@OWNER@", owner_id).replace("@PALETTE@", "\n        ".join(palette)).replace("@ICONS@", icons).replace("@RGB_SCALE@", str(OVERVIEW_Y_SCALE_RGB)).replace("@BANDS_SCALE@", str(OVERVIEW_Y_SCALE_BANDS))
     if kind == "waveform":
         layer += PAIRED_EMPTY_LABEL
-    return text[:end] + layer + text[end:]
+    wrapped = (
+        f'\n    Loader {{\n'
+        f'        id: scDisplayLoader\n'
+        f'        objectName: "EngineX_ShadowLoader_{kind}"\n'
+        f'        active: typeof root !== "undefined" && !!root && !root.scMinimalVisuals && (root.scFourDeckRole !== "" || (!!root.scConsoleLine && root.scLineMask !== 0) || root.scPairedEmpty > 0)\n'
+        # The Loader is the last child of the stock root, which is a RowLayout in the
+        # DeckTrackData/DeckPerformanceData headers. A layout skips invisible children
+        # only: a visible inactive Loader (anchors.fill inside a layout is undefined
+        # behaviour) took the row's spare width, and ArtistSong, the only fillWidth
+        # item, shrank to nothing, so the deck header lost its title and artist.
+        f'        visible: active\n'
+        # Active, the Loader is visible and would still be a layout item (anchors.fill inside a layout, undefined behaviour): its
+        # width, the whole row, counts as its size and the title column (ArtistSong) gets what is left, nothing at 100 % and above.
+        # Parent it to the first ancestor that is not a layout, as the shadow Rectangle inside it already does: out of the layout in both states.
+        f'        parent: {{ let p = {owner_id}.parent; while (p && (p instanceof RowLayout || p instanceof ColumnLayout || p instanceof GridLayout || p instanceof StackLayout || p instanceof Row || p instanceof Column || p instanceof Grid || p instanceof Flow)) p = p.parent; return p }}\n'
+        f'        anchors.fill: parent\n'
+        f'        sourceComponent: Component {{\n'
+        f'            Item {{\n'
+        f'                anchors.fill: parent\n'
+        f'{layer}'
+        f'            }}\n'
+        f'        }}\n'
+        f'    }}\n'
+    )
+    return text[:end] + wrapped + text[end:]
 
 
 def shadow_targets(qrc: Path):
@@ -13762,12 +18311,19 @@ def shadow_targets(qrc: Path):
     return {rel: kind for rel, kind in targets.items() if (qrc / rel).is_file()}
 
 
-def cue_capsule(ind: str, deck_expr: str, h: int, px: int, compact: bool = False, lead_sep: bool = True, fill_width: bool = False, min_width_expr: str = "", fill_width_expr: str = "") -> str:
+def cue_capsule(ind: str, deck_expr: str, h: int, px: int, compact: bool = False, lead_sep: bool = True, fill_width: bool = False, min_width_expr: str = "", fill_width_expr: str = "", badge: bool = False) -> str:
     """Bound the countdown after LEAD; only its cue name may elide."""
     fill_line = f"    Layout.fillWidth: {fill_width_expr}\n" if fill_width_expr else ""
     sizing = ("    Layout.fillWidth: true\n    Layout.minimumWidth: 50\n    Layout.preferredWidth: 100"
               if fill_width else
               f"{fill_line}    Layout.minimumWidth: {min_width_expr or '112'}\n    Layout.preferredWidth: 112\n    Layout.maximumWidth: 112")
+    # The badge lives in the Cue slot, against its left edge, and only while the Cue countdown is not visible (room 0 hides it): the countdown
+    # (its layout, label and elision) is exactly what it is without the badge.
+    # (rev. 5f) Stopped deck: the badge shows and the countdown is hidden. Playing deck: the countdown wins only when it has a cue to
+    # show (its info is not null and the countdown is on); else the badge stays. cueCap.info does not depend on the badge (no binding loop):
+    # the badge reads it, the countdown's visible reads the badge's holds. The badge's room is the whole slot (it shows only without countdown).
+    badge_item = "".join("    " + l + "\n" if l else "\n" for l in track_gain_badge("", deck_expr, "parent.width", "left", cue_expr="cueCap.info !== null && root.scCueCountdown").splitlines()) if badge else ""
+    hold = " && !scTgBadge.holds" if badge else ""
     q = f"""Item {{
     // Reserve the Cue slot even without a cue: LEAD never changes width.
     Layout.alignment: Qt.AlignVCenter
@@ -13784,12 +18340,79 @@ def cue_capsule(ind: str, deck_expr: str, h: int, px: int, compact: bool = False
         // these rows off screen by visible (the deck, the performance view under the browser, the deck states) or does not create
         // them (a Loader per layout); its one fade, the row under the download cover, hides the row's Loader (DeckPerformanceData.qml).
         readonly property var info: parent.visible && typeof root !== "undefined" && root && root.scCueCountdown && root.scNextCueInfo ? root.scNextCueInfo({deck_expr}, root.scCueTickFor({deck_expr})) : null
-        visible: info !== null && root.scCueCountdown
+        visible: info !== null && root.scCueCountdown{hold}
         spacing: 4
 {'        Rectangle { width: 1; height: 18; anchors.verticalCenter: parent.verticalCenter; color: Style.surface03Color }' if lead_sep else ''}
         Rectangle {{ width: 3; height: 14; radius: 1; anchors.verticalCenter: parent.verticalCenter; color: cueCap.info ? cueCap.info.color : "transparent" }}
         Text {{ width: Math.max(0, Math.min(Math.ceil(implicitWidth) + 1, parent.width - Math.ceil(cueCountText.implicitWidth) - 11)); anchors.verticalCenter: parent.verticalCenter; elide: Text.ElideRight; font: Style.fontH3; color: Style.font01Color; visible: text !== "" && parent.width - Math.ceil(cueCountText.implicitWidth) >= 24; text: cueCap.info ? cueCap.info.label : "" }}
         Text {{ id: cueCountText; anchors.verticalCenter: parent.verticalCenter; font: Style.fontH3; color: cueCap.info && cueCap.info.urgent ? "#ff9f1c" : Style.font02Color; text: cueCap.info ? cueCap.info.text : "" }}
+    }}
+{badge_item if badge else ''}}}
+"""
+    return "".join(ind + l + "\n" if l else "\n" for l in q.splitlines())
+
+
+def track_gain_badge(ind: str, deck_expr: str, room_expr: str = "parent.width", side: str = "right", margin_expr: str = "4", play_expr: str = "", ident: str = "", cue_expr: str = "false") -> str:
+    """Track Gain on Load: the badge in the second row of a deck header (after the bar/LEAD indicator, before the sync icon and the pitch).
+    It shows the gain the hook applied (root.scTrackGainBadge): grey and pulsing while the measurement runs, white once
+    measured, orange for an estimate that stays.
+
+    It is NOT an item of the row's layout: it sits inside the Cue slot of the row (a fixed 112 in the 2-deck row, elastic in the
+    4-deck row), against its left edge, and takes only the room the slot has left (none while the Cue countdown shows)
+    (room_expr): the whole label, else the value without " dB", else nothing (width 0, not visible). So it has no preferred
+    or minimum width in the row, the row's other items (the pitch value above all) keep their full width, and it can never
+    overlap one.
+
+    Alternation with the Cue countdown (rev. 5f): a deck that is stopped shows the badge (when it has a value) and the countdown is
+    hidden; a deck that plays shows the countdown only if it has a cue to show (cue_expr: the countdown's info is not null and the
+    countdown is on), else the badge stays. `holds` is true while the badge has a value and (the deck is stopped or cue_expr is false):
+    the countdown (cueCap / the shadow's countdown Row) hides on it. cue_expr must not depend on `holds` (no binding loop). With Track
+    Gain off or no value, `holds` is false and the countdown is what it always was. play_expr is the deck's play state: empty = the stock deck's /Engine/DeckN/PlayState (the
+    property the console's own views read, a reactive binding, no Timer); the shadow header passes scHeader.playing (the source
+    unit's play state of the shadow sample). ident makes the ids unique when a file holds several badges (the shadow rows)."""
+    play = play_expr or "!!(tgPlayProp && tgPlayProp.translator && tgPlayProp.translator.state)"
+    play_prop = "" if play_expr else f"""    readonly property int tgDeck: Number({deck_expr}) || 0
+    readonly property var tgPlayProp: tgDeck > 0 ? Planck.getProperty("/Engine/Deck" + tgDeck + "/PlayState") : null
+"""
+    q = f"""Item {{
+    id: scTgBadge{ident}
+    objectName: "EngineX_TrackGainBadge"
+    readonly property var tg: typeof root !== "undefined" && root && root.scTrackGainBadge ? root.scTrackGainBadge({deck_expr}) : null
+{play_prop}    readonly property bool playing: {play}
+    readonly property bool holds: !!tg && (!playing || !({cue_expr}))
+    readonly property color tgColor: !tg ? "transparent" : tg.state === "measuring" ? Style.disabled01Color : tg.state === "measured" ? Style.font02Color : "#ff9f1c"
+    readonly property bool measuring: !!tg && tg.state === "measuring"
+    readonly property real fullW: Math.ceil(tgFullMetrics{ident}.advanceWidth)
+    readonly property real briefW: Math.ceil(tgBriefMetrics{ident}.advanceWidth)
+    readonly property real room: Math.max(0, {room_expr})
+    readonly property bool showFull: !!tg && room >= fullW + 4
+    readonly property bool showBrief: !!tg && !showFull && room >= briefW + 4
+    // While the measurement runs the badge pulses (opacity 1.0 - 0.35, about 1 s a cycle); every other state is still. The
+    // console ends "measuring" by itself (a failed read, or 30 s), so the pulse always stops.
+    property real pulse: 1.0
+    opacity: measuring ? pulse : 1.0
+    SequentialAnimation on pulse {{
+        running: scTgBadge{ident}.measuring && scTgBadge{ident}.visible
+        loops: Animation.Infinite
+        NumberAnimation {{ to: 0.35; duration: 500; easing.type: Easing.InOutSine }}
+        NumberAnimation {{ to: 1.0; duration: 500; easing.type: Easing.InOutSine }}
+    }}
+    visible: holds && (showFull || showBrief)
+    anchors.{side}: parent.{side}
+    anchors.{side}Margin: {margin_expr}
+    anchors.verticalCenter: parent.verticalCenter
+    height: 22
+    width: showFull ? fullW : showBrief ? briefW : 0
+    clip: true
+    TextMetrics {{ id: tgFullMetrics{ident}; font: Style.fontH1; text: scTgBadge{ident}.tg ? scTgBadge{ident}.tg.text : "" }}
+    TextMetrics {{ id: tgBriefMetrics{ident}; font: Style.fontH1; text: scTgBadge{ident}.tg ? scTgBadge{ident}.tg.brief : "" }}
+    Text {{
+        anchors.verticalCenter: parent.verticalCenter
+        anchors.{side}: parent.{side}
+        textFormat: Text.PlainText
+        font: Style.fontH1
+        color: scTgBadge{ident}.tgColor
+        text: scTgBadge{ident}.tg ? (scTgBadge{ident}.showFull ? scTgBadge{ident}.tg.text : scTgBadge{ident}.tg.brief) : ""
     }}
 }}
 """
@@ -13800,6 +18423,8 @@ def art_retry(ind, deck, path, image):
     """Keep retry state and its Timer on the Image, outside PropertyChanges."""
     lines = [
         "property int scArtTick: 0",
+        'property string scArtMissed: ""',
+        f"onStatusChanged: if (status === Image.Error && {GUARD}) scArtMissed = root.scDeckArtMissed({deck}, {path}, source, scArtMissed)",
         "Timer {",
         "    interval: 500; repeat: true",
         f"    running: {image}.visible && {GUARD} && root.scDeckArtPending({deck}, {path}, {image}.source)",
@@ -13809,20 +18434,25 @@ def art_retry(ind, deck, path, image):
     return "".join(ind + line + "\n" for line in lines)
 
 
-# On-deck Folder Browsing Analyze button (#290), injected into BrowseView/Components/Files.qml.
+# The handlers of the on-deck analyze button. Only the playlist browser gets one (_craylist_analyze_ui): the job
+# asks Engine to analyze tracks its library knows, and a folder's files are not in the library before their first
+# load, which analyzes them anyway.
 FILES_ANALYZE_UI = r'''
     property string scAnalyzeSelectedPath: ""
+    // Settings > Library > Analyze Playlist, off by default: no button, no request, nothing to evaluate.
+    readonly property bool scAnalyzeOn: typeof root !== "undefined" && !!root && !!root.scAnalyzeButtons
     function scAnalyzeNorm(p) { return String(p || "").replace(/\/+$/, "") }
     function scAnalyzeIsEngineLib(p) {
         return (scAnalyzeNorm(p).toLowerCase() + "/").indexOf("/engine library/") >= 0
     }
     readonly property string scAnalyzeTargetPath: {
+        if (!scAnalyzeOn) return ""
         if (scAnalyzeSelectedPath !== "") return scAnalyzeSelectedPath
         if (currentSourceModel && currentSourceModel.rootPath) return Planck.resolvePath(currentSourceModel.rootPath)
         return ""
     }
     onScAnalyzeTargetPathChanged: scClearAnalyzeResult()
-    readonly property bool scAnalyzeCanStart: !songEditMode &&
+    readonly property bool scAnalyzeCanStart: scAnalyzeOn && !songEditMode &&
         scAnalyzeTargetPath.indexOf("/") === 0 &&
         scAnalyzeNorm(scAnalyzeTargetPath) !== "" &&
         scAnalyzeNorm(scAnalyzeTargetPath) !== scAnalyzeNorm(currentDevice) &&
@@ -13876,6 +18506,7 @@ FILES_ANALYZE_UI = r'''
             if (why === "open") return scAnalyzeT("Waiting to save")
             if (why === "busy") return scAnalyzeT("Library busy")
             if (why === "deck") return scAnalyzeT("Deck loading")
+            if (why === "playing") return scAnalyzeT("Waiting for the deck to stop")
             return scAnalyzeT("Waiting")
         }
         if (state === "running") {
@@ -14023,14 +18654,14 @@ FILES_ANALYZE_UI = r'''
     }
     Timer {
         id: scAnalyzePollTimer
-        interval: 500
+        interval: 2000 // one small loopback request; the job's count moves once per track
         repeat: true
         running: visible && scAnalyzeBusy && scAnalyzeJobId !== ""
         onTriggered: scPollAnalyze()
     }
     Timer {
         // Keep playback priority when the DJ returns to the player view.
-        interval: 500
+        interval: 2000
         repeat: true
         running: !visible && scAnalyzeBusy && scAnalyzeJobId !== ""
         onTriggered: scPollAnalyze(true)
@@ -14047,9 +18678,9 @@ FILES_ANALYZE_UI = r'''
         scAnalyzeResetTimer.stop()
         scAnalyzeCancelReq()
     }
-    Rectangle {
+    property Item scAnalyzeLabel: null
+    Loader {
         id: scFilesAnalyzeBtn
-        objectName: "EngineX_FilesAnalyzeBtn"
         z: 10
         anchors {
             top: parent.top
@@ -14058,44 +18689,50 @@ FILES_ANALYZE_UI = r'''
             rightMargin: 12
         }
         height: 48
-        width: Math.max(112, Math.min(parent.width - 220, scAnalyzeLabel.implicitWidth + 28))
-        radius: 10
-        visible: !songEditMode && (scAnalyzeCanStart || scAnalyzeBusy || scAnalyzeState !== "")
-        color: scAnalyzeMouse.pressed ? Style.active01Color : (scAnalyzeBusy ? Style.surface03Color : Style.surface02Color)
-        border.width: 2
-        border.color: scAnalyzeState === "error" || scAnalyzeState === "done-with-errors"
-            ? "#e05252"
-            : (scAnalyzeState === "done" ? "#3cc47c" : Style.active01Color)
-        Text {
-            id: scAnalyzeLabel
-            objectName: "EngineX_FilesAnalyzeLabel"
-            anchors.centerIn: parent
-            width: parent.width - 14
-            height: parent.height - 6
-            horizontalAlignment: Text.AlignHCenter
-            verticalAlignment: Text.AlignVCenter
-            fontSizeMode: Text.Fit
-            minimumPixelSize: 12
-            elide: Text.ElideRight
-            text: scAnalyzeTextFor(scAnalyzeState, scAnalyzePct)
-            color: scAnalyzeMouse.pressed ? Style.surface01Color : Style.font02Color
-            font: Style.mainFont(18, Font.DemiBold, Font.MixedCase)
-        }
-        MouseArea {
-            id: scAnalyzeMouse
-            anchors.fill: parent
-            enabled: !scAnalyzeBusy && scAnalyzeCanStart
-            onClicked: scStartAnalyze(scAnalyzeTargetPath)
+        width: Math.max(112, Math.min(parent.width - 220, (scAnalyzeLabel ? scAnalyzeLabel.implicitWidth : 0) + 28))
+        active: scAnalyzeOn
+        visible: active && !songEditMode && (scAnalyzeCanStart || scAnalyzeBusy || scAnalyzeState !== "")
+        sourceComponent: Rectangle {
+            objectName: "EngineX_FilesAnalyzeBtn"
+            radius: 10
+            color: scAnalyzeMouse.pressed ? Style.active01Color : (scAnalyzeBusy ? Style.surface03Color : Style.surface02Color)
+            border.width: 2
+            border.color: scAnalyzeState === "error" || scAnalyzeState === "done-with-errors"
+                ? "#e05252"
+                : (scAnalyzeState === "done" ? "#3cc47c" : Style.active01Color)
+            Text {
+                id: scAnalyzeText
+                objectName: "EngineX_FilesAnalyzeLabel"
+                Component.onCompleted: scAnalyzeLabel = scAnalyzeText
+                anchors.centerIn: parent
+                width: parent.width - 14
+                height: parent.height - 6
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
+                fontSizeMode: Text.Fit
+                minimumPixelSize: 12
+                elide: Text.ElideRight
+                text: scAnalyzeTextFor(scAnalyzeState, scAnalyzePct)
+                color: scAnalyzeMouse.pressed ? Style.surface01Color : Style.font02Color
+                font: Style.mainFont(18, Font.DemiBold, Font.MixedCase)
+            }
+            MouseArea {
+                id: scAnalyzeMouse
+                anchors.fill: parent
+                enabled: !scAnalyzeBusy && scAnalyzeCanStart
+                onClicked: scStartAnalyze(scAnalyzeTargetPath)
+            }
         }
     }
 '''
 
-# On-deck one-click Playlist Analyze button, injected into BrowseView/Components/Craylist.qml. It is the
-# folder button above, aimed at the selected playlist: the job analyzes every never-analyzed track in it
-# with the analyzer chosen in Settings > Library, in the background, and skips streaming rows.
+# On-deck one-click Playlist Analyze button, injected into BrowseView/Components/Craylist.qml, off by default
+# (Settings > Library > Analyze Playlist). The job names the selected playlist's never-analyzed tracks to Engine's own
+# analysis queue, one at a time and only while the decks and the DJ leave the player alone (library_engine_analysis.go,
+# library_analyze.h, AUTO_ANALYZE.md). Streaming rows are skipped.
 def _craylist_analyze_ui(files_ui):
     head = files_ui[:files_ui.index('    property string scAnalyzeSelectedPath: ""\n')]
-    mid_start = files_ui.index('    function scAnalyzeNorm(p)')
+    mid_start = files_ui.index('    // Settings > Library > Analyze Playlist, off by default')
     mid_end = files_ui.index('    readonly property string scAnalyzeTargetPath: {')
     helpers = files_ui[mid_start:mid_end]
     tail = files_ui[files_ui.index('    property bool scAnalyzeBusy: false'):]
@@ -14121,13 +18758,57 @@ def _craylist_analyze_ui(files_ui):
         }
         return idx === deviceRoot && names.length ? JSON.stringify(names) : ""
     }
-    readonly property string scAnalyzePlaylist: scPlaylistSelection(currentModelIndex, rootModelIndex, scAnalyzeDevice)
-    readonly property bool scAnalyzeCanStart: !songEditMode &&
+    readonly property string scAnalyzePlaylist: !scAnalyzeOn ? "" : scPlaylistSelection(currentModelIndex, rootModelIndex, scAnalyzeDevice)
+    readonly property bool scAnalyzeCanStart: scAnalyzeOn && !songEditMode &&
         scAnalyzePlaylist !== "" &&
         scAnalyzeDevice.indexOf("/") === 0 &&
         !scAnalyzeIsEngineLib(scAnalyzeDevice)
-    onScAnalyzePlaylistChanged: scClearAnalyzeResult()
-    onScAnalyzeDeviceChanged: scClearAnalyzeResult()
+    onScAnalyzePlaylistChanged: scAnalyzeAskCount()
+    onScAnalyzeDeviceChanged: scAnalyzeAskCount()
+    // How many tracks of this list Engine would still have to analyze. Asked once, when the DJ has stayed on a
+    // list for a moment: a list with nothing to do (a rekordbox stick, say) shows no button.
+    property int scAnalyzeCount: 0
+    property var scAnalyzeCountReq: null
+    function scAnalyzeAskCount() {
+        scClearAnalyzeResult()
+        scAnalyzeCount = 0
+        if (scAnalyzeCountReq) {
+            const old = scAnalyzeCountReq
+            scAnalyzeCountReq = null
+            try { old.abort() } catch (e) {}
+        }
+        if (scAnalyzeCanStart) scAnalyzeCountTimer.restart()
+        else scAnalyzeCountTimer.stop()
+    }
+    Timer {
+        id: scAnalyzeCountTimer
+        interval: 700
+        onTriggered: {
+            if (!visible || !scAnalyzeCanStart) return
+            const x = new XMLHttpRequest()
+            scAnalyzeCountReq = x
+            x.onreadystatechange = function() {
+                if (x.readyState !== XMLHttpRequest.DONE || scAnalyzeCountReq !== x) return
+                scAnalyzeCountReq = null
+                try { scAnalyzeCount = x.status === 200 ? JSON.parse(x.responseText).tracks || 0 : 0 } catch (e) {}
+            }
+            x.open("GET", "http://127.0.0.1:8080/v1/enginex/library/analyze?path=" + encodeURIComponent(scAnalyzeDevice) +
+                JSON.parse(scAnalyzePlaylist).map(n => "&list=" + encodeURIComponent(n)).join(""), true)
+            x.send()
+        }
+    }
+    // Engine's id of a track on screen: it names the drive's library to the job. Looked up at the tap only.
+    function scAnalyzeRowId(item, depth) {
+        if (!item || depth > 12) return ""
+        if (item.objectName === "EmbeddedTracklistRowDelegate" && item.modelData && item.modelData.trackId > 0)
+            return String(item.modelData.trackId)
+        const kids = item.children || []
+        for (let i = 0; i < kids.length; i++) {
+            const id = scAnalyzeRowId(kids[i], depth + 1)
+            if (id) return id
+        }
+        return ""
+    }
 """
     out = head + helpers + block.lstrip("\n") + tail
     for old, new in [
@@ -14135,8 +18816,15 @@ def _craylist_analyze_ui(files_ui):
         ('if (scAnalyzeBusy || !path || path.indexOf("/") !== 0 || scAnalyzeIsEngineLib(path)) return',
          'if (scAnalyzeBusy || !path || scAnalyzeDevice.indexOf("/") !== 0 || scAnalyzeIsEngineLib(scAnalyzeDevice)) return'),
         ('x.send(JSON.stringify({ path: path, force: false }))',
-         'x.send(JSON.stringify({ path: scAnalyzeDevice, playlist_path: JSON.parse(path) }))'),
+         'x.send(JSON.stringify({ path: scAnalyzeDevice, playlist_path: JSON.parse(path), track_id: rowId }))'),
+        ('        scAnalyzeResetTimer.stop()\n        scAnalyzeCancelReq()\n        scAnalyzeStatus = ({})\n        scAnalyzeBusy = true\n',
+         '        const rowId = typeof trackList !== "undefined" && trackList ? scAnalyzeRowId(trackList, 0) : ""\n'
+         '        if (!rowId) return // the list is still loading\n'
+         '        scAnalyzeResetTimer.stop()\n        scAnalyzeCancelReq()\n        scAnalyzeStatus = ({})\n        scAnalyzeBusy = true\n'),
+        # The result has been shown: ask again, so that the button goes away when nothing is left.
+        ('onTriggered: scClearAnalyzeResult()', 'onTriggered: scAnalyzeAskCount()'),
         ('onClicked: scStartAnalyze(scAnalyzeTargetPath)', 'onClicked: scStartAnalyze(scAnalyzePlaylist)'),
+        ('(scAnalyzeCanStart || scAnalyzeBusy', '((scAnalyzeCanStart && scAnalyzeCount > 0) || scAnalyzeBusy'),
         ('EngineX_FilesAnalyzeBtn', 'EngineX_CraylistAnalyzeBtn'),
         ('EngineX_FilesAnalyzeLabel', 'EngineX_CraylistAnalyzeLabel'),
         ('scFilesAnalyzeBtn', 'scCraylistAnalyzeBtn'),
@@ -14256,9 +18944,32 @@ OFFLINE_LIBRARY_OVERLAY = r"""
         scOfflineShowToast(msg)
     }
 
+    function scOfflinePlaying(deck) {
+        const p = Planck.getProperty("/Engine/Deck%1/PlayState".arg(deck))
+        return !!(p && p.translator && p.translator.state)
+    }
+
+    // A tap on a row names no deck: the first one that does not play, 0 when all do.
+    function scOfflineFreeDeck(decks) {
+        for (let i = 0; i < decks.length; i++) if (!scOfflinePlaying(decks[i])) return decks[i]
+        return 0
+    }
+
+    // Engine's "Lock Playing Deck" guards LoadToDeck, not the import this page loads with, so it is asked here, with the stock hint
+    // (#536). The song is made ready between the tap and the load: a deck started meanwhile keeps the one it plays.
+    function scOfflineMayLoad(deck, wasPlaying) {
+        const p = Planck.getProperty("/Client/Preferences/Profile/Application/LockPlayingDeck")
+        const locked = !!(p && p.translator) && p.translator.string === "On"
+        if (deck && (!scOfflinePlaying(deck) || (wasPlaying && !locked))) return true
+        const hint = "Pause playback to enable"
+        scOfflineShowToast(typeof root !== "undefined" && root && root.scT ? root.scT(hint) : hint)
+        return false
+    }
+
     function scOfflineLoadToDeck(deck, track) {
         const trackPath = (track && typeof track === "object") ? (track.path || "") : String(track || "")
-        if (!trackPath || !deck || !scOfflineActive) return
+        if (!trackPath || !scOfflineActive || !scOfflineMayLoad(deck, true)) return
+        const wasPlaying = scOfflinePlaying(deck)
         const serviceId = (track && typeof track === "object")
             ? (track.service || scOfflineSelectedService || "")
             : (scOfflineSelectedService || "")
@@ -14282,7 +18993,7 @@ OFFLINE_LIBRARY_OVERLAY = r"""
                     if (data && data.path) loadPath = String(data.path)
                 } catch (e) {}
             }
-            scOfflineDispatchDeckLoad(deck, loadPath)
+            if (scOfflineMayLoad(deck, wasPlaying)) scOfflineDispatchDeckLoad(deck, loadPath)
         }
         try {
             x.send(JSON.stringify({ service: serviceId, id: trackId, path: trackPath }))
@@ -14451,6 +19162,16 @@ OFFLINE_LIBRARY_OVERLAY = r"""
 
     Component.onCompleted: {
         if (scOfflineActive) scOfflineRefresh()
+    }
+
+    Connections {
+        target: typeof root !== "undefined" ? root : null
+        ignoreUnknownSignals: true
+        function onScUiLoadedChanged() {
+            if (root && root.scUiLoaded && browseView.scOfflineActive && !browseView.scOfflineLoading && browseView.scOfflineError !== "") {
+                browseView.scOfflineRefresh()
+            }
+        }
     }
 
     Timer {
@@ -14917,17 +19638,23 @@ OFFLINE_LIBRARY_OVERLAY = r"""
                                 id: scOfflineToastPill
                                 anchors.verticalCenter: parent.verticalCenter
                                 visible: browseView.scOfflineToast !== ""
-                                height: 32
-                                width: scOfflineToastTxt.implicitWidth + 20
+                                height: Math.max(32, scOfflineToastTxt.implicitHeight + 6)
+                                // A long hint on a narrow page takes two lines, not the place of the title and of Clear Cache.
+                                width: Math.min(scOfflineToastTxt.implicitWidth + 20, Math.max(120, (parent.width - 38 - (scOfflineClearBtn.visible ? scOfflineClearBtn.width + 10 : 0)) * 0.7))
                                 radius: 8
                                 color: Style.focus02Color
 
                                 Text {
                                     id: scOfflineToastTxt
                                     anchors.centerIn: parent
+                                    width: parent.width - 20
                                     text: browseView.scOfflineToast
                                     color: Style.font02Color
                                     font: Style.fontH4
+                                    wrapMode: Text.WordWrap
+                                    maximumLineCount: 2
+                                    elide: Text.ElideRight
+                                    horizontalAlignment: Text.AlignHCenter
                                 }
                             }
 
@@ -14989,12 +19716,12 @@ OFFLINE_LIBRARY_OVERLAY = r"""
                                 readonly property bool compactDecks: deckIds.length > 2 || width < 560
                                 readonly property bool removeArmed: browseView.scOfflineConfirmRemoveKey === (trackItem.service + ":" + trackItem.id)
 
-                                // Row tap loads to first available deck.
+                                // Row tap loads to the first deck that does not play.
                                 MouseArea {
                                     id: scTrackRowArea
                                     anchors.fill: parent
                                     onClicked: {
-                                        const firstDeck = scTrackRow.deckIds.length > 0 ? scTrackRow.deckIds[0] : 1
+                                        const firstDeck = browseView.scOfflineFreeDeck(scTrackRow.deckIds)
                                         browseView.scOfflineLoadToDeck(firstDeck, scTrackRow.trackItem)
                                     }
                                 }
@@ -15149,6 +19876,54 @@ OFFLINE_LIBRARY_OVERLAY = r"""
 """
 
 
+MAESTRO_CONTROL_CENTER = r'''    // The MaestroDMX tab (#361) belongs to an opt-in Mod. The gateway names the enabled one in the
+    // settings poll (root.scMaestroMod); without it nothing below creates an item or sends a request.
+    readonly property string scMaestroMod: typeof root !== "undefined" && root && root.scMaestroMod ? root.scMaestroMod : ""
+    onScMaestroModChanged: scUpdateMaestroTab()
+
+    function scUpdateMaestroTab() {
+        const modId = scMaestroMod
+        let index = controlCenter.tabIndex("MaestroDMX")
+        if (index >= 0 && controlCenter.views.get(index).modId !== modId) {
+            controlCenter.selectTab(ControlCenterTabNameControlCenter)
+            const page = controlCenter.views.get(index)
+            controlCenter.views.remove(index)
+            controlCenter.tabs.remove(index)
+            page.destroy()
+            index = -1
+        }
+        if (modId && index < 0) {
+            // `views` is a model, not an item (stock's `views.contentItem` is undefined): with it the page had no parent and was left to
+            // JavaScript's collector.
+            const page = scMaestroPage.createObject(controlCenter, { modId: modId })
+            if (!page) return
+            controlCenter.tabs.append({ display: "MaestroDMX" })
+            controlCenter.views.append(page)
+        }
+    }
+
+    Component {
+        id: scMaestroPage
+        Item {
+            property string modId: ""
+            Loader {
+                id: scMaestroPanel
+                anchors.fill: parent
+                active: parent.visible && drawer.opened && parent.modId !== ""
+                asynchronous: true
+                source: parent.modId ? "file:///data/enginex/ui/mods-overlay/EngineXMods/" + parent.modId + "/Panel.qml" : ""
+            }
+            Label {
+                anchors.centerIn: parent
+                visible: scMaestroPanel.status === Loader.Error
+                text: "MaestroDMX panel could not be loaded."
+            }
+        }
+    }
+
+'''
+
+
 class PatchDict(dict):
     def __setitem__(self, k, v):
         if k in self:
@@ -15160,9 +19935,39 @@ class PatchDict(dict):
 
 # #463: read the actual mixer mode, including changes made with SHIFT+CUE.
 # A two-column grid keeps the width constant on four-channel mixers.
+# Quick access to the stock SoundSwitch / Lighting view. A new file cannot be added to the stock resources (only
+# existing files are replaced), so the button is written inline in LegacyStatusBar.
+SOUNDSWITCH_BUTTON = """            Compounds.StatusBarButton {
+                id: soundSwitchQuickAccess
+                objectName: "StatusBar_SoundSwitchButton"
+                readonly property var soundSwitchView: Planck.getProperty("/GUI/SoundSwitchView")
+                // Like the stock Control Center Lighting tile (UberSoundSwitch.qml), the button is hidden while Engine Lighting is off.
+                readonly property var soundSwitchEnabled: Planck.getProperty("/GUI/SoundSwitchViewEnabled")
+                readonly property bool lightingOn: !!soundSwitchEnabled && !!soundSwitchEnabled.translator && !!soundSwitchEnabled.translator.state
+                visible: typeof root !== "undefined" && root && !!root.scSoundSwitchQuickAccess
+                    && !!Config.integrations && !!Config.integrations.soundSwitch
+                    && root.scBoard !== "JP20" && root.scBoard !== "JP21"
+                    && lightingOn
+                dividerVisible: statusBar.dividersVisible
+                iconSize: 32
+                // Stock's button writes color, implicitWidth and implicitHeight to its icon: an Image has no colour and its implicit
+                // size is read-only (#499). Stock's own icon type takes all three, and useOriginal keeps the logo green.
+                iconItem: Icons.ColoredImage {
+                    source: Qt.resolvedUrl("Indicators/img/icon_soundswitch.png")
+                    useOriginal: true
+                }
+                onClicked: {
+                    const controlCenter = PlanckGUI.views.controlCenter
+                    if (controlCenter) controlCenter.close()
+                    if (soundSwitchView && soundSwitchView.translator) soundSwitchView.translator.state = true
+                }
+            }
+"""
+
 EQ_BADGES = """            Grid {
                 objectName: "EngineX_ChannelModes"
-                visible: typeof root !== "undefined" && root && root.scHasStemsEq && !root.scOff("stems-eq")
+                // #463: off by default; Settings -> Show EQ/Stems Mode Badges (eq_mode_badges=1) shows them, live.
+                visible: typeof root !== "undefined" && root && root.scHasStemsEq && !root.scOff("stems-eq") && !!root.scEqModeBadges
                 columns: 2
                 spacing: 2
                 Repeater {
@@ -15184,16 +19989,75 @@ EQ_BADGES = """            Grid {
 """
 
 
+# The answer "Ignore" of the import prompt, as in stock, but not from inside Engine's own signal: Engine asks while it is still taking
+# the stick in (often before the stick's playlists are there), and stock answers only when the DJ has tapped. A function of its own for
+# each stick: callLater runs a function it already waits for only once.
+REKORDBOX_IGNORE_IMPORT = (
+    "		function onRequestChanged(devicePath) {\n"
+    "			Qt.callLater(function () {\n"
+    "				Planck.librarianController.allowDeviceForNfs(devicePath)\n"
+    "				Planck.librarianController.devicesController.triggerDeviceAutoSelection()\n"
+    "			})\n"
+    "			return\n"
+)
+
+
+# "Remove", "Yes": the list is removed when "Removed" has slid over the row, half a second later. A drive pulled or ejected in that time
+# takes the row with it, and Engine dies on removeList() without a list. Stock's own mistake, in both lists that have the swipe.
+REMOVE_LIST_GUARD = ("        controller.removeList(index)\n", "        if (index && index.valid) controller.removeList(index)\n")
+
+# A playlist held under the finger (edit mode) when its drive goes: the drag handle has a copy of the row, not one that follows the tree,
+# and lifting the finger gives it to Engine (deepSelect, getListPath), which dies on it. While Engine says which rows are about to go they
+# can still be followed up to the drive; after that nobody can tell the copy is dead ("valid" stays true). Stock's own mistake.
+LET_GO_OF_DRAGGED = (
+    "    // The dragged playlist goes, with its drive or alone: the finger holds nothing from now on.\n"
+    "    function scLetGoOfDragged(parent, first, last) {\n"
+    "        for (const handle of children) {\n"
+    "            if (handle.objectName !== \"DragHandle\" || !handle.isDragged) continue\n"
+    "            for (let i = handle.payload; i && i.valid; i = i.parent) {\n"
+    "                if (i.row >= first && i.row <= last && i.parent === parent) {\n"
+    "                    handle.payload = model.index(-1, -1)\n"
+    "                    break\n"
+    "                }\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+)
+DRAGGED_LIST_GUARD = [
+    ("        function onRowsAboutToBeRemoved(parent, first, last) {\n",
+     "        function onRowsAboutToBeRemoved(parent, first, last) {\n            scLetGoOfDragged(parent, first, last)\n"),
+    ("    onDropped: info => {\n",
+     LET_GO_OF_DRAGGED +
+     "    onDropped: info => {\n"
+     "        if (info.payload && info.payload.valid === false) return // scLetGoOfDragged\n"),
+]
+# The history lists have the same handle in edit mode; stock's file does not listen to its rows.
+DRAGGED_HISTORY_GUARD = (
+    "    onSongEditModeChanged: {\n",
+    "    Connections {\n"
+    "        target: model\n"
+    "        function onRowsAboutToBeRemoved(parent, first, last) {\n"
+    "            scLetGoOfDragged(parent, first, last)\n"
+    "        }\n"
+    "    }\n" + LET_GO_OF_DRAGGED +
+    "    onSongEditModeChanged: {\n",
+)
+
+
 def edits(dev: bool):
     v = ROOT + "Views/"
     prefs = v + "ControlCenter/Tabs/Preferences/"
     # AZ04 keeps stock Stems UI only while "Official (Engine)" is selected; any
     # EngineX Stems backend ("auto"/"lan"/"server"/"local") uses the armhf UI (#432).
     az04_official_stems = 'typeof root !== "undefined" && root && root.scIsAZ04 && (!root.scStemsTarget || root.scStemsTarget === "official")'
-    wave = [(f"rgbMode ? Style.waveformRGB{b}Color : Style.waveform{b}FadeColor", f'rgbMode ? "{RGB_COLORS[b]}" : ' + three_band(f"waveform{b}FadeColor", b, BAND_FADE)) for b in BAND_COLORS]
-    wave += [(f"color{b}Color: Style.waveform{b}Color", f"color{b}Color: {three_band(f'waveform{b}Color', b)}") for b in BAND_COLORS]
-    overview = [(f"rgbMode ? Style.waveformRGB{b}Color : Style.waveform{b}Color", f'rgbMode ? "{RGB_COLORS[b]}" : ' + three_band(f"waveform{b}Color", b)) for b in BAND_COLORS]
-    overview += [(f"elapsed{b}Color: Style.waveform{b}PastColor", f'elapsed{b}Color: rgbMode ? "{RGB_PAST[b]}" : ' + three_band(f"waveform{b}PastColor", b, BAND_PAST)) for b in BAND_COLORS]
+    # #451: Engine renders Stems on this deck itself (Config.device.hasStemsProEmbeddedRendering: true on AZ04 and, through the hook's config
+    # patch, on 32-bit boards, whose Engine pipeline runs EngineX's processor) and the DJ keeps Official (Engine): stock streaming rows keep
+    # stock's own Stems action there.
+    stock_official_stems = 'typeof root !== "undefined" && root && (!root.scStemsTarget || root.scStemsTarget === "official") && typeof Config !== "undefined" && !!(Config.device && Config.device.hasStemsProEmbeddedRendering)'
+    wave = [(f"rgbMode ? Style.waveformRGB{b}Color : Style.waveform{b}FadeColor", f'rgbMode ? "{RGB_COLORS[b]}" : ' + band_style(f"waveform{b}FadeColor", b, BAND_FADE, BLUE_FADE)) for b in BAND_COLORS]
+    wave += [(f"color{b}Color: Style.waveform{b}Color", f"color{b}Color: {band_style(f'waveform{b}Color', b)}") for b in BAND_COLORS]
+    overview = [(f"rgbMode ? Style.waveformRGB{b}Color : Style.waveform{b}Color", f'rgbMode ? "{RGB_COLORS[b]}" : ' + band_style(f"waveform{b}Color", b)) for b in BAND_COLORS]
+    overview += [(f"elapsed{b}Color: Style.waveform{b}PastColor", f'elapsed{b}Color: rgbMode ? "{RGB_PAST[b]}" : ' + band_style(f"waveform{b}PastColor", b, BAND_PAST, BLUE_PAST)) for b in BAND_COLORS]
     deck_overview = list(overview) + [
         # A shadow deck draws its source's slip line: the source's slip timeline in samples, 0 while slip is not active.
         ("    readonly property bool isSlipModeActive: !isRemoteDeck && pSlipActive && pSlipActive.translator\n        ? pSlipActive.translator.value\n        : false\n",
@@ -15210,20 +20074,22 @@ def edits(dev: bool):
                      .replace("@TIDAL_PAIRING@", TIDAL_PAIRING_530)
                      .replace("@TIDAL_LOGIN_PENDING@", "\tproperty bool scTidalLoginPending: false")
                      .replace("@SERVER_INPUT@", SERVER_INPUT))
-    services = (services_main + FX_CONTROLLER + SETTINGS_COPY_MAIN).replace("@ICONS@", "Skins/UIKit/Icons") \
+    services = (services_main + FX_CONTROLLER + SETTINGS_COPY_MAIN + AUTO_MIX_MAIN).replace("@ICONS@", "Skins/UIKit/Icons") \
         .replace("@ART_PLACEHOLDER@", ART_PLACEHOLDER_53) + SMART_SYNC_MAIN + MEMORY_CUES_MAIN + BAND_FEEDBACK_MAIN + OUTPUT_WAVE_MAIN
     out = PatchDict({
-        # #339: BluetoothDeckInfo leaves /Engine/Bluetooth/DeckNumber assigned after the
-        # touchscreen X closes the playback view. Clear the assignment before forwarding
-        # closeClicked(), restoring DeckAssignmentConfig.inDJMode and jog input on Deck 2.
+        # #339: while /Engine/Bluetooth/DeckNumber names a deck, that deck's controller is not in DJ mode
+        # (DeckAssignmentConfig.inBluetoothMode): jog touch, rotation and Shift+jog search are all off. The
+        # touchscreen X runs stock closeClicked() first, which sets the Bluetooth input to None and DeckNumber to
+        # "-1" (measured in the real-Engine sandbox, with and without a connected phone). If the number still names
+        # this deck afterwards, write stock's own "no Bluetooth deck" value "-1". Engine ignores "" (the first
+        # version wrote "" and so never changed anything).
         "Skins/EngineOS/UI/CompositeControls/MediaDeck/BluetoothDeckInfo.qml": [(
             "    onClose: PlanckGUI.views.bluetoothDeck.closeClicked()\n",
             '    onClose: {\n'
-            '        const p = Planck.getProperty("/Engine/Bluetooth/DeckNumber")\n'
-            '        if (p && p.translator) {\n'
-            '            p.translator.string = ""\n'
-            '        }\n'
             '        PlanckGUI.views.bluetoothDeck.closeClicked()\n'
+            '        const p = Planck.getProperty("/Engine/Bluetooth/DeckNumber")\n'
+            '        if (p && p.translator && p.translator.string === String(deckInfo.deckIndex))\n'
+            '            p.translator.string = "-1"\n'
             '    }\n',
         )],
         # The file name shadows the native SoundSwitch context object.
@@ -15260,6 +20126,74 @@ def edits(dev: bool):
         # Nothing here can repair a drive; one that does not mount stays off the list.
         ROOT + "Items/MessageBoxes/UnsupportedStorageDeviceDetectedMessageBox.qml": [(
             "function onUnsupportedStorageDeviceDetected(name) {\n", "function onUnsupportedStorageDeviceDetected(name) {\n			return\n")],
+        # A preview is opened on the screen thread, an MP3 read there to its last byte: a slow or busy stick froze the deck, and a
+        # second tap made meanwhile stopped the preview before its first sound. stream-sync reads the file first, the row's
+        # headphones light up at once, and stock's own start follows when the bytes are in memory. Without stream-sync (or for a
+        # streamed track) it is stock's start straight away. What stops a preview in stock also ends the waiting.
+        ROOT + "Items/PreviewButton/PreviewButton.qml": [
+            ("import QtQuick 2.0\n", "import QtQuick 2.12\n"),  # Connections.enabled; the row's other files import it too
+            (
+                "        if (row.isSelectedRow) {\n            previewController.togglePreview()\n        }\n    }\n",
+                "        if (row.isSelectedRow) scToggle()\n    }\n\n"
+                "    property var scRead: null // the request that brings the track into memory\n"
+                "    property real scAsked: 0\n"
+                "    property real scDeafUntil: 0\n"
+                "    onIsListeningChanged: if (isListening && scAsked && Date.now() - scAsked > 300) scDeafUntil = Date.now() + 300\n"
+                "    readonly property bool scWanted: visible && row.isCurrentRow && row.isSelectedRow && !trackList.songEditMode\n"
+                "    onScWantedChanged: if (!scWanted) scForget()\n"
+                "    Component.onDestruction: scForget()\n"
+                "    Connections {\n"
+                "        target: root\n"
+                "        enabled: trackList.stopPreviewingOnOverlayChanged\n"
+                "        function onCurrentOverlayChanged() { scForget() }\n"
+                "    }\n"
+                "    function scForget() {\n"
+                "        const x = scRead\n"
+                "        scRead = null\n"
+                "        scAsked = 0\n"
+                "        if (x) x.abort()\n"
+                "    }\n"
+                "    function scFile() {\n"
+                "        const p = String(row.absolutePath || \"\")\n"
+                "        if (p.indexOf(\"file:///\") !== 0) return p.charAt(0) === \"/\" ? p : \"\"\n"
+                "        try { return decodeURIComponent(p.slice(7)) } catch (e) { return p.slice(7) }\n"
+                "    }\n"
+                "    function scStart() { root.scStartPreview ? root.scStartPreview(previewController) : previewController.togglePreview() }\n"
+                "    function scToggle() {\n"
+                "        if (scRead) { // on its way: a second tap is an impatient one, not a stop\n"
+                "            if (Date.now() - scAsked < 15000) return\n"
+                "            scForget() // no answer: Engine reads the track itself, as in stock\n"
+                "            scStart()\n"
+                "            return\n"
+                "        }\n"
+                "        const file = scFile(), now = Date.now()\n"
+                "        if (now < scDeafUntil) return // so is one that lands just as a long awaited sound begins\n"
+                "        if (previewController.currentPath) {\n"
+                "            // a track of a streaming service or another player: Engine names it at once and fetches it\n"
+                "            if (previewController.isPlaying || now - scAsked > 15000) scStart()\n"
+                "            return\n"
+                "        }\n"
+                "        scAsked = now\n"
+                "        if (!file) {\n"
+                "            scStart()\n"
+                "            return\n"
+                "        }\n"
+                "        const x = new XMLHttpRequest()\n"
+                "        scRead = x\n"
+                "        x.onreadystatechange = function () {\n"
+                "            if (x.readyState !== XMLHttpRequest.DONE || scRead !== x) return\n"
+                "            scRead = null\n"
+                "            if (!scWanted || scFile() !== file || previewController.currentPath) return\n"
+                "            if (String(x.responseText).indexOf('\"ejecting\":true') >= 0) return // the DJ ejects the stick: Engine must not open the file now\n"
+                "            scStart()\n"
+                "        }\n"
+                "        x.open(\"POST\", \"http://127.0.0.1:8080/v1/enginex/preview/read\")\n"
+                "        x.setRequestHeader(\"Content-Type\", \"application/json\")\n"
+                "        x.send(JSON.stringify({ path: file }))\n"
+                "    }\n",
+            ),
+            ("        color: isListening ? Style.active01Color", "        color: isListening || scRead || row.isCurrentRow && previewController.currentPath ? Style.active01Color"),
+        ],
         # Stock PerformanceViewNoLibraryState swapped right/left relative to the
         # other four PerformanceView*State files (BrowseEncoderJoystick buttons).
         ROOT + "StateNodes/States/PerformanceViewNoLibraryState.qml": [
@@ -15280,10 +20214,11 @@ def edits(dev: bool):
                 '    function destroyForegroundChildren() {\n        const dlgs = root.scServerDlgs.slice()\n        for (let j = 0; j < dlgs.length; ++j) { const d = dlgs[j]; if (d) { if (d.close) d.close(); if (d.destroy) d.destroy() } }\n        root.scServerStop()\n        root.scLogin = ""\n        root.scLoginOpen = ""\n'),
                ('    readonly property bool foregroundHasChildren: foreground.children.length > 0\n',
                 '    readonly property bool foregroundHasChildren: foreground.children.length > 0 || root.scLogin !== "" || root.scServerTyping || root.scServerDlgs.length > 0\n')]),
+            ("    property alias transformed: uiContainer\n", "    property alias transformed: uiContainer\n" + START_LATER),
             # The actual main view has finished loading and the stock splash has
             # disappeared. Do not equate resource registration with UI readiness.
             ('objectName: "SplashScreenLoader"', 'objectName: "SplashScreenLoader"' + BOOT_READY),
-            (f"	Connections {{\n		target: planckQuickView\n", services + main + ZOOM_PROP + "\n	Rectangle { anchors.fill: parent; z: -1000; color: \"#000000\" } // UI Scale: no window colour round the edges\n" + f"\n	Connections {{\n		target: planckQuickView\n"),
+            (f"	Connections {{\n		target: planckQuickView\n", services + main + ZOOM_PROP + SOURCE_BANK_RECALL + "\n	Rectangle { anchors.fill: parent; z: -1000; color: \"#000000\" } // UI Scale: no window colour round the edges\n" + f"\n	Connections {{\n		target: planckQuickView\n"),
             # The overlay (Control Center, popups) fills uiContainer's unscaled box: scale it
             # the same way about the same centre, or its top bar sits above the screen.
             ("		Overlay.overlay.anchors.fill = uiContainer\n",
@@ -15306,11 +20241,20 @@ def edits(dev: bool):
              "\t\t\tanchors.fill: parent\n"),
         ],
         # #175: natural PNG dimensions shrink with UI Scale; fill the logical canvas.
-        # Keep the stock geometryTag and multi-screen image selection for every panel.
+        # Keep the stock geometryTag and multi-screen image selection for every panel,
+        # and layer the 60 fps GPU scene-graph ŽITO boot animation over the static fallback.
         ROOT + "Items/SplashScreen.qml": [
+            ("import QtQuick 2.0\n", "import QtQuick 2.15\n"),
             ("\t\tImage {\n\t\t\tsource:",
              "\t\tImage {\n\t\t\tanchors.fill: parent\n\t\t\tsource:"),
+            ("source: splashscreen.hasConfirmation && splashscreen.isReady",
+             "source: (!scBootAnim.visible || scBootAnim.bgFailed) ? (splashscreen.hasConfirmation && splashscreen.isReady"),
+            (": splashscreenLoader.source\n",
+             ": splashscreenLoader.source) : \"\"\n\t\t\tvisible: !scBootAnim.visible || scBootAnim.opacity < 1\n"),
             ("\t\t\tid: overlay\n", "\t\t\tid: overlay\n\t\t\tanchors.fill: parent\n"),
+            ("\t\tImage {\n\t\t\tid: overlay\n",
+             _splash_anim_qml() + "\n\t\tImage {\n\t\t\tid: overlay\n"),
+            *SPLASH_GOES, SPLASH_STAYS,
         ],
         v + "Common/Waveform/Waveform.qml": wave,
         # EngineX: Denon firmware would replace the whole mod, so its prompt never
@@ -15322,7 +20266,8 @@ def edits(dev: bool):
             # #453: the line carries the release page and the console URL, which have no place to break; stock wraps such text anywhere (PlaylistDeckTracklist).
             "	wrapMode: Text.WrapAtWordBoundaryOrAnywhere\n"
             "	Layout.preferredHeight: implicitHeight\n"
-            "	text: `EngineX OS ${root.scVersion || versionString}${root.scAboutBuildTag() ? ` · ${root.scAboutBuildTag()}` : \"\"} <font color=\\\"${grey}\\\">(github.com/${root.scUpdateRepo})</font>${root.scAccessCode ? `<br><small>${root.scT(\"Web Console\")} ${root.scConsoleUrl}<br>${root.scT(\"Access Code\")} ${root.scAccessCode}${(!root.scIsAZ04 || (!!root.scStemsTarget && root.scStemsTarget !== \"official\")) && root.scLanStems ? `<br>${String(root.scLanStems).replace(/&/g, \"&amp;\").replace(/</g, \"&lt;\").replace(/>/g, \"&gt;\")}` : \"\"}</small>` : \"\"}`")],
+            "	text: `EngineX OS ${root.scVersion || versionString}${root.scRelease ? ` ${root.scRelease}` : \"\"}${root.scAboutBuildTag() ? ` · ${root.scAboutBuildTag()}` : \"\"} <font color=\\\"${grey}\\\">(github.com/${root.scUpdateRepo})</font>${root.scAccessCode ? `<br><small>${root.scT(\"Web Console\")} ${root.scConsoleUrl}${(!root.scIsAZ04 || (!!root.scStemsTarget && root.scStemsTarget !== \"official\")) && root.scLanStems ? `<br>${String(root.scLanStems).replace(/&/g, \"&amp;\").replace(/</g, \"&lt;\").replace(/>/g, \"&gt;\")}` : \"\"}</small>` : \"\"}`\n"
+            + ABOUT_ACCESS_CODE_ROW)],
         prefs + "Entries/Analytics.qml": [(
             "\t\tchecked = pAnalyticsEnabled.translator.state\n\t\tPlanck.quit(QuitReasons.AnalyticsChange, false)",
             "\t\tpAnalyticsEnabled.translator.state = !pAnalyticsEnabled.translator.state")],
@@ -15351,6 +20296,7 @@ def edits(dev: bool):
         # The other player's drive over Link (a network drive) offers no Stems, as in stock:
         # Engine has nowhere to write them and answers "not enough space" for a card with room.
         v + "BrowseView/Components/Craylist.qml": [
+            REMOVE_LIST_GUARD, *DRAGGED_LIST_GUARD,
             ("                controller.select(currentModelIndex, 1, true, updateIndexOnly)",
              "                controller.select(scStemsSelection(currentModelIndex, updateIndexOnly), 1, true, updateIndexOnly)"),
             ("    onCurrentModelIndexChanged: {", r"""    // The bridge's nested Stems rows are shortcuts, not track containers.
@@ -15374,13 +20320,21 @@ def edits(dev: bool):
              f'({az04_official_stems} ? (' + "Config.device.hasStemsProEmbeddedRendering && !isCurrentDeviceNetworkDrive" + ') : ' + "!isCurrentDeviceNetworkDrive" + ')'),
             (
                 "				var trackInfo = info.payload[key]\n				tracks.push(trackInfo.uniqueID)\n			}\n			Planck.librarianController.stemsQueueManager.startRenderTracks(",
-                "				var trackInfo = info.payload[key]\n				if (!root.scStemStream(trackInfo.uniqueID)) tracks.push(trackInfo.uniqueID)\n			}\n			if (tracks.length) Planck.librarianController.stemsQueueManager.startRenderTracks(")],
+                "				var trackInfo = info.payload[key]\n				if (!root.scStemDropped(trackInfo)) {\n					const taken = root.scStemAnyRow ? root.scStemAnyRow(trackInfo) : root.scStemStream(trackInfo.uniqueID)\n					if (!taken) tracks.push(trackInfo.uniqueID)\n					else if (taken === \"busy\" && root.scStemSay) root.scStemSay(root.scStemTooMany)\n				}\n			}\n			if (tracks.length) Planck.librarianController.stemsQueueManager.startRenderTracks(")],
+        v + "BrowseView/Components/Historylist.qml": [REMOVE_LIST_GUARD, DRAGGED_HISTORY_GUARD],
+        # scEnterTimer looks for "My Playlists" in here and nowhere else.
+        v + "Streaming/StreamingPlaylists.qml": [
+            ('    objectName: "StreamingPlaylists"\n',
+             '    id: scLists\n    objectName: "StreamingPlaylists"\n'
+             '    Component.onCompleted: if (typeof root !== "undefined" && root) root.scStreamingLists = scLists\n')],
         v + "Common/WaveformOverview/WaveformOverview.qml": deck_overview,
         v + "Common/WaveformOverview/WaveformOverviewLibrary.qml": overview,
         # Bindings, not aliases. WaveformOverviewRotatable aliases these two
         # properties and must stay untouched: "property alias x: 0" is not a valid
         # alias, and that one error makes the whole JP07 main view unavailable.
+        v + "WaveformOverviews/WaveformOverviews.qml": [("enabled: needleLock &&\n", SHIFT_NEEDLE_GUARD)],
         v + "Common/WaveformOverview/WaveformOverviewWithNeedleLock.qml": [
+            ("enabled: needleLock &&\n", SHIFT_NEEDLE_GUARD),
             ("invisibleActiveAreaWidthAtBeginning: isInGridEditor ? 0 : isRightDeck ? 15 : 25", "invisibleActiveAreaWidthAtBeginning: 0"),
             ("invisibleActiveAreaWidthAtEnd: isInGridEditor ? 0 : isRightDeck ? 25 : 15", "invisibleActiveAreaWidthAtEnd: 0"),
         ],
@@ -15411,24 +20365,35 @@ def edits(dev: bool):
              "    property real scLineShift: 0\n"),
             ("            width: parent.width - x\n",
              "            width: Math.max(80, parent.width - x - (entry.scLineShift > 0 ? 0 : entry.scRightReserve))\n"
-             "            elide: Text.ElideRight\n"),
+             "            elide: Text.ElideRight\n"
+             "            clip: true\n"),
             ("            verticalCenter: parent.verticalCenter\n            left: parent.left\n            right: parent.right\n            margins: 24\n",
              "            verticalCenter: parent.verticalCenter\n            verticalCenterOffset: -entry.scLineShift\n            left: parent.left\n            right: parent.right\n            margins: 24\n"),
         ],
         prefs + "Entries/Base/ListEntry.qml": [
             ("    property int style: narrow && values.length > 4 ? ListEntryStyles.Style.SpinBox : ListEntryStyles.Style.Row\n",
              # Measured, not estimated: the stock Button is a Text in Style.fontH2 plus 12 + 12 px padding, so a
-             # hidden Text per option gives its exact width (FontMetrics.advanceWidth came out 7-12 px short).
+             # hidden Text per option gives its exact width (FontMetrics.advanceWidth came out 7-12 px short). scNeed reads each
+             # Text's implicitWidth, so it follows a late translation by itself; a counter bumped from onImplicitWidthChanged while
+             # scNeed reads it is a binding loop (5404: Engine logged 174 per language and left scNeed stale, which elided labels).
+             # In a page built by an asynchronous Loader (the MaestroDMX tab, #361) the Repeater has its count before its Texts:
+             # reading a missing one threw and left the row unmeasured for good. Only such a row (scLate) counts its Texts in.
+             "    property bool scLate: false\n"
+             "    property int scBuilt: 0\n"
              "    Repeater {\n"
              "        id: scMeasure\n"
              "        model: entry.values\n"
+             "        Component.onCompleted: entry.scLate = count > 0 && !itemAt(count - 1)\n"
+             "        onItemAdded: if (entry.scLate) entry.scBuilt++\n"
              "        Text { visible: false; font: Style.fontH2; text: (typeof root !== \"undefined\" && root && root.scT) ? root.scT(modelData) : modelData }\n"
              "    }\n"
              "    readonly property int scCount: entry.values ? entry.values.length : 0\n"
              "    readonly property var scNeed: {\n"
-             "        const out = []\n"
-             "        for (let i = 0; i < scCount && scMeasure.count === scCount; ++i)\n"
+             "        const out = [], built = scBuilt\n"
+             "        for (let i = 0; i < scCount && scMeasure.count === scCount; ++i) {\n"
+             "            if (!scMeasure.itemAt(i)) return []\n"
              "            out.push(Math.max(54, Math.ceil(scMeasure.itemAt(i).implicitWidth) + 26))\n"
+             "        }\n"
              "        return out\n"
              "    }\n"
              "    readonly property real scMaxNeed: scNeed.length ? Math.max.apply(null, scNeed) : 0\n"
@@ -15436,12 +20401,12 @@ def edits(dev: bool):
              "    readonly property real scGaps: Math.max(0, scCount - 1) * entry.spacing\n"
              "    readonly property real scUniformWidth: Math.max(entry.entryWidth, scMaxNeed)\n"
              "    readonly property real scFixedRowWidth: scCount * scUniformWidth + scGaps\n"
-             "    readonly property real scCompactRowWidth: scNeed.reduce(function (a, b) { return a + b }, 0) + scGaps\n"
+             "    readonly property real scCompactRowWidth: (scNeed.length === scCount ? scNeed.reduce(function (a, b) { return a + b }, 0) : scFixedRowWidth) + scGaps\n"
              # #453: beside the label there is room for a row of buttons, else for a spin box that shows its widest value between its
              # buttons (scSpinNeed). Where not even that fits, stock's narrow answer is to stack, as OverlayHeader and the tab bar do:
              # the label keeps its line and the control takes the next with the whole width (a row of buttons again where one fits).
              "    readonly property real scSpinNeed: Math.max(220, scMaxNeed + 108)\n"
-             "    readonly property bool scForcedSpin: scCount > 8 || (narrow && scCount > 4)\n"
+             "    readonly property bool scForcedSpin: scCount > 8\n"
              "    readonly property bool scSpinBeside: scForcedSpin || (scFixedRowWidth > scAvailWidth && scCompactRowWidth > scAvailWidth)\n"
              # A label that Engine would have to elide beside its control (a long translation) stacks too, and keeps its whole text.
              "    readonly property real scBesideControl: scSpinBeside ? Math.min(Math.floor(scAvailWidth), scSpinNeed) : (scFixedRowWidth > scAvailWidth ? scCompactRowWidth : scFixedRowWidth)\n"
@@ -15453,8 +20418,11 @@ def edits(dev: bool):
              "    readonly property real scSpinWidth: Math.min(Math.floor(scLineWidth), scSpinNeed)\n"
              "    scLineShift: scStacked ? PrefsComponentSizes.Heights.Default / 2 : 0\n"
              "    Layout.preferredHeight: scStacked ? 2 * PrefsComponentSizes.Heights.Default : PrefsComponentSizes.Heights.Default\n"
-             "    scRightReserve: entry.width > 0 ? (scUseSpinBox ? scSpinWidth : (scCompactRow ? scCompactRowWidth : scFixedRowWidth)) + 16 : 0\n"
+             # The label sits in an item with 24 px margins, the same 24 as the control's rightMargin: the reserve is the control's
+             # own width (never less than the loaded one) plus the 16 px gap, exactly what scLabelCut assumes when it decides to stack.
+             "    scRightReserve: entry.width > 0 ? Math.max(scControlLoader.width, scUseSpinBox ? scSpinWidth : (scCompactRow ? scCompactRowWidth : scFixedRowWidth)) + 16 : 0\n"
              "    property int style: scUseSpinBox ? ListEntryStyles.Style.SpinBox : ListEntryStyles.Style.Row\n"),
+            ("    Loader {\n        anchors {\n", "    Loader {\n        id: scControlLoader\n        anchors {\n"),
             ("import QtQuick 2.12\n", "import QtQuick 2.12\nimport QtQuick.Layouts 1.12\n"),
             ("            right: parent.right\n            rightMargin: entry.rightMargin\n        }\n        height: parent.height\n",
              "            verticalCenterOffset: entry.scLineShift\n            right: parent.right\n            rightMargin: entry.rightMargin\n        }\n"
@@ -15481,7 +20449,10 @@ def edits(dev: bool):
              "            onValueModified: entry.selected(value)\n"
              "            from: 0\n"
              "            to: Math.max(0, entry.values.length - 1)\n"
-             "            wrap: true\n"),
+             # Stock's spin box never wraps, and stock's rows keep that. An EngineX list of choices (its row has `ids`) goes round; one over a
+             # size or a level declares `readonly property bool scStopAtEnds: true` and stops at its smallest and largest value (#519). Rows
+             # declare both themselves, so they also load on the ListEntry of the community Mod settings-polish.
+             "            wrap: entry.ids !== undefined && !entry.scStopAtEnds\n"),
             ("            valueFromText: function (text) {\n"
              "                for (let i = 0; i < entry.values.length; ++i) {\n"
              "                    if (entry.values[i].toLowerCase() === text.toLowerCase()) {\n"
@@ -15523,10 +20494,35 @@ def edits(dev: bool):
              "                x: control.width - width\n"
              "                width: 48\n"),
         ],
+        # EngineX on-screen keyboard layouts: the stock pack is en_US; enabled
+        # keyboard Mods add locales through the runtime list.
+        ROOT + "Items/Keyboard.qml": [(
+            '    Component.onCompleted: {\n'
+            '        VirtualKeyboardSettings.styleName = inputPanel.isPortraitView ? "EngineOSPortrait" : "EngineOS"\n'
+            '    }\n',
+            '    FontLoader {\n'
+            '        source: (typeof root !== "undefined" && root && root.scKeyboardLayouts && root.scKeyboardLayouts.indexOf("he_IL") >= 0) ? "file:///data/enginex/ui/keyboard_layouts/he_IL/NotoSansHebrew-Regular.ttf" : ""\n'
+            '    }\n'
+            '    Component.onCompleted: {\n'
+            '        VirtualKeyboardSettings.styleName = inputPanel.isPortraitView ? "EngineOSPortrait" : "EngineOS"\n'
+            '        VirtualKeyboardSettings.activeLocales = (typeof root !== "undefined" && root && root.scKeyboardLayouts) ? root.scKeyboardLayouts : ["en_US"]\n'
+            '        VirtualKeyboardSettings.locale = (typeof root !== "undefined" && root && root.scKeyboardLayout) ? root.scKeyboardLayout : "en_US"\n'
+            '    }\n'
+            '    Connections {\n'
+            '        target: typeof root !== "undefined" ? root : null\n'
+            '        function onScKeyboardLayoutChanged() {\n'
+            '            VirtualKeyboardSettings.locale = root.scKeyboardLayout || "en_US"\n'
+            '        }\n'
+            '        function onScKeyboardLayoutsChanged() {\n'
+            '            VirtualKeyboardSettings.activeLocales = root.scKeyboardLayouts || ["en_US"]\n'
+            '            if (root.scKeyboardLayouts.indexOf(root.scKeyboardLayout) < 0) VirtualKeyboardSettings.locale = "en_US"\n'
+            '        }\n'
+            '    }\n',
+        )],
         # The Device page: its own imports for the EngineX rows.
         prefs + "DeviceTabContent.qml": [
             ('import "Entries"\n', 'import QtQuick.Layouts 1.12\nimport "Entries"\nimport "Entries/Base" as EntryBase\nimport Planck 1.0\n'),
-            ("		PlayerNumber { },\n", LANGUAGE_ENTRY + LED_ENTRY + (POWER_ENTRY + SETTINGS_COPY_ENTRIES) + SD_HIGH_SPEED_ENTRIES + DEVICE_REMOTE_ACCESS_ENTRIES + "		PlayerNumber { },\n"),
+            ("		PlayerNumber { },\n", LANGUAGE_ENTRY + KEYBOARD_LAYOUT_ENTRY + PERFORMANCE_MODE_ENTRY + LED_ENTRY + PROFILE_LOAD_ENTRY + (POWER_ENTRY + SETTINGS_COPY_ENTRIES) + SD_HIGH_SPEED_ENTRIES + DEVICE_REMOTE_ACCESS_ENTRIES + "		PlayerNumber { },\n"),
             *([("        PlatterCalibration {},\n", "        PlatterCalibration {},\n" + JOG_INVERT_ENTRIES)]),
         ],
         prefs + "AboutTabContent.qml": [
@@ -15540,7 +20536,7 @@ def edits(dev: bool):
             ("Display", "TrackOverviewStyle", DISPLAY_ENTRIES),
         ]) + [
             ("Services", "SpotifyEnable", SERVICES_ENTRIES),
-            ("Playback", "KeySyncMode", PLAYBACK_ENTRIES.replace('\n\t\tEntryBase.ListEntry {\n\t\t\ttext: "Color FX Button"', STEMS_EQ_DECKS_ENTRY + '\n\t\tEntryBase.ListEntry {\n\t\t\ttext: "Color FX Button"', 1)),
+            ("Playback", "KeySyncMode", (AUTO_MIX_ENTRIES + PLAYBACK_ENTRIES).replace('\n\t\tEntryBase.ListEntry {\n\t\t\ttext: "Color FX Button"', STEMS_EQ_DECKS_ENTRY + '\n\t\tEntryBase.ListEntry {\n\t\t\ttext: "Color FX Button"', 1)),
             ("Safety", "KeyAdjust", SAFETY_ENTRIES),
             ("Library", "CollectionBrowseBehavior", LIBRARY_ENTRIES),
         ]},
@@ -15550,9 +20546,16 @@ def edits(dev: bool):
             # #453: the view buttons take two lines where one will not fit the screen (LayoutViewTab).
             ("        Layout.maximumHeight: 80\n", "        Layout.maximumHeight: 160\n"),
         ],
+        prefs + "MicTabContent.qml": [
+            # The stock page has no Layouts import, and the Mic FX hint is laid out: without it QML refuses the whole page.
+            ('import "Entries/Base"\n', 'import "Entries/Base"\nimport "Entries/Base" as EntryBase\nimport QtQuick.Layouts 1.12\n'),
+            ("MicFxSection {},", "MicFxSection {}," + MIC_FX_ENTRIES.rstrip()),
+        ],
         prefs + "MixerTabContent.qml": [
             ('import "Entries"\n',
              'import "Entries"\nimport "Entries/Base" as EntryBase\nimport Planck 1.0\n'),
+            ("HeadphoneGain {},", "HeadphoneGain {}," + slider_entry("Headphone Gain", "scHeadphoneGain", "headphoneGain", -10, 10, "root.scHasHeadphoneGain", "root.scDb(root.scHeadphoneGain)").rstrip()),
+            ("OutputEQ {},", "OutputEQ {}," + OUTPUT_EQ_ENTRIES.rstrip()),
             *([("XFaderCutInLeft {},", """EntryBase.SwitchEntry {
             text: "Crossfader Reverse"
             readonly property var reverse: root.scCrossfaderReverse
@@ -15571,7 +20574,7 @@ def edits(dev: bool):
             ("CrossfaderCalibration {}",
              """EntryBase.ListEntry {
 \t\t\t\ttext: "Fader Echo"
-\t\t\t\tvisible: root.scHasMixer
+\t\t\t\tvisible: root.scHasMixer && !root.scHasHardwareFaderFxButtons
 \t\t\t\treadonly property var vfx: PlanckGUI.views.transitionFx
 \t\t\t\tvalues: ["Off", "All Faders", "Upfader Only"]
 \t\t\t\tcurrentValue: vfx ? (!vfx.enabled ? "Off" : (vfx.triggerSource === 1 ? "Upfader Only" : "All Faders")) : (root.scUpfaderEcho ? "Upfader Only" : "Off")
@@ -15585,17 +20588,41 @@ def edits(dev: bool):
 \t\t\t""" + "CrossfaderCalibration {}"),
         ],
         **({v + "Bluetooth/BluetoothSelect.qml": BLUETOOTH_SELECT}),
+        v + "ControlCenter/Tabs/ControlCenter/Entries/SamplerVolumeLevel.qml": [
+            ('import EngineOS.UI.Style 1.0\n', 'import EngineOS.UI.Style 1.0\nimport StateMap 1.0\n'),
+            ('    sourceComponent: QObjPropertySliderEntry {\n'
+             '        text: "Sampler Volume"\n'
+             '        prop: Planck.getProperty("/Engine/Sampler/VolumeLevel")\n'
+             '        leftHintComponent: Item {}\n'
+             '        rightHintComponent: Item {}\n'
+             '    }',
+             SAMPLER_VOLUME_TILE),
+        ],
+        v + "ControlCenter/Tabs/ControlCenter/Entries/BluetoothVolume.qml": [
+            ('import EngineOS.UI.Controls 1.0\n', 'import EngineOS.UI.Controls 1.0\nimport EngineOS.UI.Style 1.0\n'),
+            ('    sourceComponent: CCSliderEntry {\n'
+             '        text: "Bluetooth Device Volume"\n'
+             '        value: pressed ? visualPosition : Planck.bluetooth.volume\n'
+             '        onMoved: Planck.bluetooth.volume = value\n'
+             '        stepSize: 0.1\n'
+             '        snapMode: Slider.SnapAlways\n'
+             '        leftHintComponent: Item {}\n'
+             '        rightHintComponent: Item {}\n'
+             '    }',
+             BLUETOOTH_VOLUME_TILE),
+        ],
         prefs + "Entries/CloudServices.qml": [
             ('	label: "Cloud"\n', '	label: "Cloud"\n' + CLOUD_ENTRIES),
         ],
         prefs + "Entries/StreamingServices.qml": [
-            ("		visible: !isCloudService && !isEaasService\n", '		visible: !isCloudService && !isEaasService && ["TIDAL", "Tidal", "SoundCloud", "Beatport LINK"].indexOf(provider.name) < 0\n'),
+            ("		visible: !isCloudService && !isEaasService\n", '		visible: !isCloudService && !isEaasService && ["TIDAL", "Tidal", "Beatport LINK"].indexOf(provider.name) < 0\n'),
             ('import "Base"\n', 'import QtQuick.Layouts 1.12\nimport "Base"\n'),
             ('	label: "Streaming"\n', '	label: "Streaming"\n' + STREAM_SWITCHES),
         ],
         v + "BrowserSource/ConnectedSource.qml": [
-            ("	currentIndex: -1\n", "	currentIndex: -1\n" + SOURCE_FOOTER),
-            ("		height: 108\n		leftPadding", '		height: connectedSource.scHiddenSource(connectedSource.model.data(modelIndex, root.scSourceNameRole), model.name, model.typeText) ? 0 : 108\n		visible: !connectedSource.scHiddenSource(connectedSource.model.data(modelIndex, root.scSourceNameRole), model.name, model.typeText)\n		Component.onCompleted: if (model.typeText === "Streaming" && (model.name === "TIDAL" || model.name === "Tidal")) connectedSource.scTidalRow = this\n		Component.onDestruction: if (connectedSource.scTidalRow === this) connectedSource.scTidalRow = null\n		leftPadding'),
+            # A drive can become writable, or read-only, while it is in the list (#466): look again whenever the list comes up.
+            ("	currentIndex: -1\n", "	currentIndex: -1\n	onVisibleChanged: if (visible) root.scReadOnlyLook()\n" + SOURCE_FOOTER),
+            ("		height: 108\n		leftPadding", '		height: connectedSource.scHiddenSource(connectedSource.model.data(modelIndex, root.scSourceNameRole), model.name, model.typeText) ? 0 : 108\n		visible: !connectedSource.scHiddenSource(connectedSource.model.data(modelIndex, root.scSourceNameRole), model.name, model.typeText)\n		enabled: !root.scUsbSourceRowBlocked(connectedSource.model.data(modelIndex, root.scSourceNameRole))\n		Component.onCompleted: if (model.typeText === "Streaming" && (model.name === "TIDAL" || model.name === "Tidal")) connectedSource.scTidalRow = this\n		Component.onDestruction: if (connectedSource.scTidalRow === this) connectedSource.scTidalRow = null\n		leftPadding'),
             # Hidden stock streaming rows (e.g. "Tidal" at index 0, height 0) leave a
             # zero-height first section above "Demo" / "Cloud" sources; ListView then
             # oscillates currentSection <-> section.delegate.height inside updatePolish()
@@ -15604,11 +20631,43 @@ def edits(dev: bool):
         ],
         v + "ControlCenter/Tabs/ControlCenterTab.qml": [
             ("import QtQuick.Layouts 1.12\n", "import QtQuick.Layouts 1.12\nimport QtQuick.Controls 2.12\nimport Planck 1.0\nimport EngineOS.UI.Style 1.0\n"),
-            ("		DayModeEnable { }\n", "		DayModeEnable { }\n" + WAVE_TILE.replace("@LOW@", BAND_COLORS["Low"]).replace("@MID@", BAND_COLORS["Mid"]).replace("@HIGH@", BAND_COLORS["High"]) + UPFADER_ECHO_TILE + SYNC_TILE + COLOR_FX_TILE),
+            ("        CCContinue {}\n", CONTINUE_TILE),
+            ("		DayModeEnable { }\n", "		DayModeEnable { }\n" + WAVE_TILE.replace("@LOW@", BAND_COLORS["Low"]).replace("@MID@", BAND_COLORS["Mid"]).replace("@HIGH@", BAND_COLORS["High"]).replace("@BLUE_LOW@", BLUE_COLORS["Low"]).replace("@BLUE_MID@", BLUE_COLORS["Mid"]).replace("@BLUE_HIGH@", BLUE_COLORS["High"]) + UPFADER_ECHO_TILE + SYNC_TILE + COLOR_FX_TILE + MOD_TILES),
+            ('    objectName: "ControlCenter_TabContent"\n', '    objectName: "ControlCenter_TabContent"\n' + MOD_TILES_PAGE),
         ] + CC_FIT_EDITS,
-        v + "ControlCenter/ControlCenterTabView.qml": [("text: tabView.hideTabButtonLabel ? \"\" : modelData", "text: tabView.hideTabButtonLabel ? \"\" : root.scT(modelData)")],
+        v + "ControlCenter/ControlCenterTabView.qml": [
+            ("text: tabView.hideTabButtonLabel ? \"\" : modelData", "text: tabView.hideTabButtonLabel ? \"\" : root.scT(modelData)"),
+            # Perf wave 2 (lazy_engine_rows): a page's EngineX rows are built while its tab button is held, so the tap lands on a
+            # complete page; a tab chosen any other way builds them as it shows.
+            ("                icon.source: Qt.resolvedUrl(`Base/img/${modelData.toLowerCase()}.png`)\n",
+             "                icon.source: Qt.resolvedUrl(`Base/img/${modelData.toLowerCase()}.png`)\n"
+             "                onPressedChanged: if (pressed) tabView.scPrebuild(index)\n"),
+            ("    TabBar {\n        id: tabBar\n        objectName: \"ControlCenter_TabBar\"\n",
+             "    // Perf wave 2: build the EngineX rows of the page tab i would show (its current sub-page, for Settings and User Profile).\n"
+             "    function scPrebuild(i) {\n"
+             "        const visit = function (o, depth) {\n"
+             "            if (!o || depth > 6) return\n"
+             "            if (typeof o.scPrebuildCurrent === \"function\") { o.scPrebuildCurrent(); return }\n"
+             "            if (typeof o.scBuilt === \"boolean\") { if (!o.scBuilt) o.scBuilt = true; return }\n"
+             "            for (let k = 0; k < o.children.length; ++k) visit(o.children[k], depth + 1)\n"
+             "        }\n"
+             "        visit(stackRepeater.itemAt(i), 0)\n"
+             "    }\n\n"
+             "    TabBar {\n        id: tabBar\n        objectName: \"ControlCenter_TabBar\"\n"),
+        ],
         prefs + "PreferencesTabView.qml": [
             ("					text: modelData\n", "					text: root.scT(modelData)\n"),
+            # Perf wave 2 (lazy_engine_rows): build the sub-page's EngineX rows while its button is held.
+            ("                    onClicked: tabBar.currentIndex = index\n",
+             "                    onClicked: tabBar.currentIndex = index\n"
+             "                    onPressedChanged: if (pressed) tabView.scPrebuild(index)\n"),
+            ("    TabBar {\n        id: tabBar\n        objectName: \"ControlCenter_SubTabBar\"\n",
+             "    function scPrebuild(i) {\n"
+             "        const page = stackRepeater.itemAt(i)\n"
+             "        if (page && page.scBuilt === false) page.scBuilt = true\n"
+             "    }\n"
+             "    function scPrebuildCurrent() { scPrebuild(tabBar.currentIndex) }\n\n"
+             "    TabBar {\n        id: tabBar\n        objectName: \"ControlCenter_SubTabBar\"\n"),
             ("    property bool spreadHeader: narrow\n", PREFS_TAB_ROWS),
             ("        currentIndex: 0\n        height: 64\n", "        currentIndex: 0\n        height: 64 * tabView.scRows\n"),
             ("        contentItem: RowLayout {\n            spacing: 0\n",
@@ -15624,6 +20683,18 @@ def edits(dev: bool):
             ("        width: parent.width\n        height: 40\n",
              "        width: parent.width\n        Layout.fillWidth: true\n"
              "        Layout.preferredHeight: Math.max(40, headlineLoader.item ? headlineLoader.item.implicitHeight : 40)\n        height: 40\n"),
+        ],
+        # Perf wave 2, item 2 (lazy_engine_rows): a page's EngineX rows are built from the first time the page is shown. The latch is
+        # set before stock registers the page with the Control Center, in the same handler, so the rows exist on the page's first frame.
+        prefs + "Base/FlickableTabContent.qml": [
+            ("    onVisibleChanged: PlanckGUI.views.controlCenter.currentFlickable = visible ? flickable : null\n",
+             "    property bool scBuilt: false\n"
+             "    readonly property real scSpacing: columnLayout.spacing\n"
+             "    Component.onCompleted: if (visible) scBuilt = true\n"
+             "    onVisibleChanged: {\n"
+             "        if (visible) scBuilt = true\n"
+             "        PlanckGUI.views.controlCenter.currentFlickable = visible ? flickable : null\n"
+             "    }\n"),
         ],
         prefs + "Base/PreferencesTab.qml": [
             ("import QtQuick 2.15\n", "import QtQuick 2.15\nimport QtQuick.Layouts 1.12\n"),
@@ -15643,42 +20714,21 @@ def edits(dev: bool):
             # Fit Device Library beside the Chinese action. Longer titles keep stock elision and focus scrolling.
             ('id: headerFont\n                    pointSizeF: 26\n',
              'id: headerFont\n                    pointSizeF: breadcrumbView.scHeaderRightInset > 0 ? 22 : 26\n'),
-            ("text: breadcrumbViewHeader.title\n", 'text: ["My Playlists", "My Collection"].indexOf(breadcrumbViewHeader.title) >= 0 ? root.scT(breadcrumbViewHeader.title) : breadcrumbViewHeader.title\n'),
-        ],
-        v + "BrowseView/Components/Files.qml": [
-            ('import "BreadcrumbView"\n', 'import "BreadcrumbView"\nimport EngineOS.UI.Style 1.0\n'),
-            (
-                '    readonly property string currentDevice: pCurrentDevice && pCurrentDevice.translator\n'
-                '        ? pCurrentDevice.translator.string\n'
-                '        : ""\n',
-                '    readonly property string currentDevice: pCurrentDevice && pCurrentDevice.translator\n'
-                '        ? pCurrentDevice.translator.string\n'
-                '        : ""\n' + FILES_ANALYZE_UI,
-            ),
-            (
-                '            if (currentModelIndex) {\n'
-                '                Planck.librarianController.fileBrowserController.selectedFolder = Planck.resolvePath(\n'
-                '                    currentModelIndex.model.data(currentModelIndex, FolderModel.FullPath)\n'
-                '                )\n'
-                '            } else {\n'
-                '                Planck.librarianController.fileBrowserController.selectedFolder = currentDevice\n'
-                '            }\n',
-                '            if (currentModelIndex) {\n'
-                '                const scResolved = Planck.resolvePath(\n'
-                '                    currentModelIndex.model.data(currentModelIndex, FolderModel.FullPath)\n'
-                '                )\n'
-                '                scAnalyzeSelectedPath = scResolved\n'
-                '                Planck.librarianController.fileBrowserController.selectedFolder = scResolved\n'
-                '            } else {\n'
-                '                scAnalyzeSelectedPath = ""\n'
-                '                Planck.librarianController.fileBrowserController.selectedFolder = currentDevice\n'
-                '            }\n',
-            ),
+            # Engine's own English names of a list root (Collection, History, the streaming roots) are shown in the deck's language;
+            # a crate's own name is not. The list sits outside the `text:` line: translate() turns a text line's literals into the
+            # pack's language, and the English title never matched them, so a Chinese deck showed these titles in English.
+            ("text: breadcrumbViewHeader.title\n",
+             'readonly property string scTitle: ["Collection", "History", "My Playlists", "My Collection"].indexOf(breadcrumbViewHeader.title) >= 0 ? root.scT(breadcrumbViewHeader.title) : breadcrumbViewHeader.title\n'
+             "                text: scTitle\n"),
         ],
         v + "BrowserSource/ConnectedSourceDelegate.qml": [(
             "	readonly property bool isSelected: ListView.isCurrentItem || pressed\n",
-            '	readonly property bool isSelected: (ListView.view.scFocusKind ? (ListView.view.scFocusKind === "conn" && ListView.view.scFocusRow === model.index) : ListView.isCurrentItem) || pressed\n',
-        )],
+            '	readonly property bool isSelected: (ListView.view.scFocusKind ? (ListView.view.scFocusKind === "conn" && ListView.view.scFocusRow === model.index) : ListView.isCurrentItem) || pressed\n'
+            # #466: "Read-only" is what the drive is, not whether Engine finds a place to save to (scReadOnlyLook).
+            '	readonly property string scIconText: root.scReadOnlyText(model.iconText || "", ListView.view.model.data(modelIndex, root.scSourceNameRole))\n'
+            '	Component.onCompleted: root.scReadOnlyLook()\n',
+        ), ("text: model.iconText\n", "text: connectedSourceDelegate.scIconText\n"),
+            ("visible: model.iconText && ", 'visible: connectedSourceDelegate.scIconText !== "" && ')],
         # Services switched off in Settings > Streaming stay hidden here, as stock ones do.
         v + "BrowserSource/AvailableSource.qml": AVAILABLE_SOURCE,
         v + "BrowserSource/AvailableSourceDelegate.qml": [
@@ -15704,8 +20754,10 @@ def edits(dev: bool):
         v + "Streaming/StreamingDialog.qml": [
             # This limit is for TIDAL's own qualities; DJ sets here run for hours.
             ("		function onShowTrackTooLong() {\n", "		function onShowTrackTooLong() {\n			return\n"),
-            # #142: Suppress background network alerts that disrupt live playback and reset GUI focus
-            ("		function onShowNoNetwork() {\n", "		function onShowNoNetwork() {\n			return\n"),
+            # #142: Suppress background network alerts that disrupt live playback and reset GUI focus. Engine's answer to the DJ's own tap on a
+            # service that needs the internet is shown (#570): without it the tap led to an empty screen.
+            ("		function onShowNoNetwork() {\n",
+             "		function onShowNoNetwork() {\n			return root.scServiceAsked() ? scTellNoNetwork() : undefined\n		}\n		function scTellNoNetwork() {\n"),
             ("		function onShowLostConnection() {\n", "		function onShowLostConnection() {\n			return\n"),
             ("		function onShowLoginFailed(provider, message) {\n",
              "		function onShowLoginFailed(provider, message) {\n"
@@ -15772,11 +20824,12 @@ def edits(dev: bool):
         # every refresh of its list (scRowArt, 2026-11-30).
         v + "BrowseView/Components/Components/AlbumArt.qml": [(
             'source: row.modelData.albumArt ? row.modelData.albumArt : ""',
-            'source: (!row.modelData.albumArt || row.modelData.albumArt === "image://streaming/") && row.streamingProviderName && root.scScope !== "tidal" && row.modelData.song'
+            'source: (typeof root !== "undefined" && root && root.scMinimalVisuals) ? ""'
+            ' : ((!row.modelData.albumArt || row.modelData.albumArt === "image://streaming/") && row.streamingProviderName && root.scScope !== "tidal" && row.modelData.song'
             ' ? root.scRowArt(root.scPlainTitle(row.modelData.song), row.modelData.artist || "", root.scArtMissGen)'
-            ' : (row.modelData.albumArt ? row.modelData.albumArt : "")\n'
-            '    onStatusChanged: root.scRowArtSeen(source, status === Image.Error)\n'
-            '    Component.onCompleted: root.scRowArtCheck()',
+            ' : (row.modelData.albumArt ? row.modelData.albumArt : ""))\n'
+            '    onStatusChanged: if (row.streamingProviderName) root.scRowArtSeen(source, status === Image.Error)\n'
+            '    Component.onCompleted: if (row.streamingProviderName) root.scRowArtCheck()',
         ), (
             "asynchronous: true\n",
             "asynchronous: true\n"
@@ -15789,13 +20842,13 @@ def edits(dev: bool):
             '        visible: !!parent && parent.status !== Image.Ready && String(parent.source) !== ""\n'
             "    }\n",
         )],
-        v + "BrowseView/Components/Components/BrowseViewBpm.qml": [('text: row.modelData.bpm || ""', 'text: root.scListCell(row.modelData.bpm, row.modelData.providerName, 1)')],
-        v + "BrowseView/Components/Components/Key.qml": [('text: row.modelData.key || ""', 'text: root.scListCell(row.modelData.key, row.modelData.providerName, 2)')],
+        v + "BrowseView/Components/Components/BrowseViewBpm.qml": [('text: row.modelData.bpm || ""', 'text: root.scListCell(row.modelData.bpm, root.scRowLabel(row.modelData), 1)')],
+        v + "BrowseView/Components/Components/Key.qml": [('text: row.modelData.key || ""', 'text: root.scListCell(row.modelData.key, root.scRowLabel(row.modelData), 2)')],
         v + "BrowseView/Components/Components/Song.qml": [('title: row.modelData.song || ""', 'title: root.scPlainTitle(row.modelData.song)')],
         # #305: a streamed row's provider mark is its own service's (scRowIcon), not the slot's TIDAL; a service's own colours, stock's size.
         v + "BrowseView/Components/Components/ProviderIcon.qml": [(
             'source: row.modelData.providerIconUri ?? ""\n',
-            'readonly property string scMark: root.scRowIcon(row.modelData.providerIconUri ?? "", row.modelData.providerName || "")\n'
+            'readonly property string scMark: (row.modelData.providerIconUri || row.modelData.providerName) ? root.scRowIcon(row.modelData.providerIconUri ?? "", root.scRowLabel(row.modelData)) : ""\n'
             "        useOriginal: scMark !== \"\"\n"
             '        source: scMark !== "" ? scMark : (row.modelData.providerIconUri ?? "")\n',
         )],
@@ -15821,10 +20874,7 @@ def edits(dev: bool):
         # large library corrupted m.db, so always take the prompt's "Ignore" branch.
         ROOT + "Items/MessageBoxes/RekordBoxImportDialog.qml": [(
             "		function onRequestChanged(devicePath) {\n",
-            "		function onRequestChanged(devicePath) {\n"
-            "			Planck.librarianController.allowDeviceForNfs(devicePath)\n"
-            "			Planck.librarianController.devicesController.triggerDeviceAutoSelection()\n"
-            "			return\n",
+            REKORDBOX_IGNORE_IMPORT,
         )],
         v + "BrowseView/Components/RetryingHint.qml": [
             (
@@ -15893,8 +20943,9 @@ def edits(dev: bool):
              "			}\n"
              "			readonly property int scVisibleRows: {\n"
              "				void contentView.scModelRev\n"
-             "				if (!breadcrumbView.isStreamingContent || root.scScope === \"tidal\" || contentView.StackView.index !== 0 || !contentView.model) return contentView.rowCount\n"
-             "				const hidden = root.scScope === \"netease\" ? [\"Featured\", \"Genres\", \"Moods\", \"TIDAL Rising\", \"Tidal Rising\"] : [\"My Collection\", \"Featured\", \"Genres\", \"Moods\", \"TIDAL Rising\", \"Tidal Rising\"]\n"
+             "				const scCtrl = Planck && Planck.librarianController && Planck.librarianController.streamingInterfaceController\n"
+             "				if (!breadcrumbView.isStreamingContent || !scCtrl || String(scCtrl.selectedProviderName || \"\").toLowerCase() !== \"tidal\" || root.scScope === \"tidal\" || contentView.StackView.index !== 0 || !contentView.model) return contentView.rowCount\n"
+             "				const hidden = root.scScope === \"beatport\" ? [\"Moods\", \"TIDAL Rising\", \"Tidal Rising\"] : (root.scScope === \"netease\" ? [\"Featured\", \"Genres\", \"Moods\", \"TIDAL Rising\", \"Tidal Rising\"] : [\"My Collection\", \"Featured\", \"Genres\", \"Moods\", \"TIDAL Rising\", \"Tidal Rising\"])\n"
              "				const roles = contentView.model.roles ? contentView.model.roles() : null\n"
              "				const dispRole = roles && roles.display !== undefined ? roles.display : 0\n"
              "				let n = contentView.rowCount\n"
@@ -15905,14 +20956,72 @@ def edits(dev: bool):
              "				}\n"
              "				return n\n"
              "			}\n"
-             "			onScVisibleRowsChanged: if (scVisibleRows > 0 && currentRowIndex >= scVisibleRows) currentRowIndex = scVisibleRows - 1\n"),
+             "			onScVisibleRowsChanged: if (scVisibleRows > 0 && currentRowIndex >= scVisibleRows) currentRowIndex = scVisibleRows - 1\n"
+             # The Stems row at the top of each rekordbox folder is a list of ours (tools/ui-mod/stems_folder_row.h). With Settings > Profile > Library >
+             # Stems List off, Engine takes its own row at the root away; ours goes with it. It is always the first one, so the list begins one row
+             # lower, and the knob and the keys go past it. The drive is not written to: another player may have the switch on.
+             "			readonly property bool scNoStems: {\n"
+             "				void contentView.scModelRev\n"
+             "				const scSwitch = stackView.scStemsSwitch ? stackView.scStemsSwitch.translator : null\n"
+             "				if (!scSwitch || scSwitch.state || breadcrumbView.isStreamingContent || !contentView.model || contentView.rowCount < 1 || !contentView.model.roles) return false\n"
+             "				const roles = contentView.model.roles()\n"
+             "				return roles.typeRole !== undefined && contentView.model.data(contentView.model.index(0, 0), roles.typeRole) === ListsModel.Stemslist\n"
+             "			}\n"
+             "			topMargin: scNoStems ? -rowHeight : 0\n"
+             "			onScNoStemsChanged: scShowRow()\n"
+             "			property int scLastRow: -1\n"
+             "			property bool scPaging: false\n"
+             "			function scRowMoved() {\n"
+             "				if (scNoStems && currentRowIndex === 0) {\n"
+             "					currentRowIndex = rowCount > 1 && (scPaging || scLastRow !== 1) ? 1 : -1\n"
+             "					return\n"
+             "				}\n"
+             "				scLastRow = currentRowIndex\n"
+             "				scShowRow()\n"
+             "				updateHasChildren()\n"
+             "			}\n"
+             "			function scShowRow() {\n"
+             "				positionViewAtIndex(currentRowIndex)\n"
+             "				scStay()\n"
+             "			}\n"
+             # Engine's own scrolling (a playlist held at the top edge in Edit mode, the scroll bar) goes to 0 whatever the margin says.
+             "			function scStay() {\n"
+             "				if (scNoStems && (!movingVertically || breadcrumbView.containsDrag) && contentY < rowHeight) contentY = rowHeight\n"
+             "			}\n"
+             "			onMovingVerticallyChanged: scStay()\n"
+             # Shift + knob: a page up ends at the first playlist, as it does at the first row with the switch on.
+             "			function scScrollPage(up) {\n"
+             "				scPaging = true\n"
+             "				scrollPage(up, true)\n"
+             "				scPaging = false\n"
+             "				scShowRow()\n"
+             "			}\n"),
+            ("						contentView.scrollPage(contentView.pScrollPage.translator.value < 0, true)\n",
+             "						contentView.scScrollPage(contentView.pScrollPage.translator.value < 0)\n"),
+            ("			onContentYChanged: {\n				checkLazyLoad()\n",
+             "			onContentYChanged: {\n				scStay()\n				checkLazyLoad()\n"),
+            # Page Up of a USB keyboard: from the first playlist on to the folder's name, as from the first row
+            ("				} else if (event.key === Qt.Key_PageUp) {\n					if (currentRowIndex === 0) {\n",
+             "				} else if (event.key === Qt.Key_PageUp) {\n					if (currentRowIndex === (scNoStems ? 1 : 0)) {\n"),
+            ("						scrollPage(true, true)\n",
+             "						scScrollPage(true)\n"),
+            ("			onCurrentRowIndexChanged: {\n				positionViewAtIndex(currentRowIndex)\n				updateHasChildren()\n			}\n",
+             "			onCurrentRowIndexChanged: scRowMoved()\n"),
+            ("					heightInitialized = true\n					positionViewAtIndex(currentRowIndex)\n",
+             "					heightInitialized = true\n					scShowRow()\n"),
+            ("				objectName: \"PlaylistsScrollBar\"\n				delegate: contentView\n				parent: contentView\n",
+             "				objectName: \"PlaylistsScrollBar\"\n				delegate: contentView\n				parent: contentView\n"
+             "				anchors.topMargin: contentView.scNoStems && contentView.contentHeight > 2 * contentView.rowHeight ? -contentView.rowHeight * contentView.height / (contentView.contentHeight - contentView.rowHeight) : 0 // nothing stands above the first row\n"),
+            ("	readonly property bool isSelectingDevice: pIsSelectingDevice && pIsSelectingDevice.translator\n",
+             "	readonly property QObjProperty scStemsSwitch: Planck.getProperty(\"/Client/Preferences/Profile/Application/ShowStemsList\")\n"
+             "	readonly property bool isSelectingDevice: pIsSelectingDevice && pIsSelectingDevice.translator\n"),
             ("					breadcrumbView.keyPressedForSelection()\n					currentRowIndex = rowCount\n",
              "					breadcrumbView.keyPressedForSelection()\n					currentRowIndex = Math.max(0, scVisibleRows - 1)\n"),
             ("					breadcrumbView.keyPressedForSelection()\n					currentRowIndex++\n",
              "					breadcrumbView.keyPressedForSelection()\n					if (currentRowIndex + 1 < scVisibleRows) currentRowIndex++\n"),
             ('				objectName: "Browser_Collection_StackView_ViewDelegate"\n',
              '				objectName: "Browser_Collection_StackView_ViewDelegate"\n'
-             '				readonly property bool scHidden: breadcrumbView.isStreamingContent && root.scScope !== "tidal" && contentView.StackView.index === 0 && !!modelData && (root.scScope === "netease" ? ["Featured", "Genres", "Moods", "TIDAL Rising", "Tidal Rising"] : ["My Collection", "Featured", "Genres", "Moods", "TIDAL Rising", "Tidal Rising"]).indexOf(modelData.display) >= 0\n'
+             '				readonly property bool scHidden: contentView.scNoStems && rowIndex === 0 || breadcrumbView.isStreamingContent && !!(Planck && Planck.librarianController && Planck.librarianController.streamingInterfaceController && String(Planck.librarianController.streamingInterfaceController.selectedProviderName || "").toLowerCase() === "tidal") && root.scScope !== "tidal" && contentView.StackView.index === 0 && !!modelData && (root.scScope === "beatport" ? ["Moods", "TIDAL Rising", "Tidal Rising"] : (root.scScope === "netease" ? ["Featured", "Genres", "Moods", "TIDAL Rising", "Tidal Rising"] : ["My Collection", "Featured", "Genres", "Moods", "TIDAL Rising", "Tidal Rising"])).indexOf(modelData.display) >= 0\n'
              # The view assigns visible itself and would undo a binding. These rows
              # end the list, so what stays is blank space below My Playlists.
              '				opacity: scHidden ? 0 : 1\n'),
@@ -15950,6 +21059,9 @@ def edits(dev: bool):
                     "            const scCtrl = Planck.librarianController && Planck.librarianController.streamingInterfaceController\n"
                     '            const scProv = String((scCtrl && scCtrl.selectedProviderDisplayName) || "")\n'
                     '            if (isStreamingProviderWithSort && (scProv === "Engine Remote Library" || scProv === "EngineRemoteLibrary")) return showPlayOrderRole ? ["song", "bpm", "artist", "key", "rating", "length", "dateImported", "playOrder"] : ["song", "bpm", "artist", "key", "rating", "length", "dateImported"]\n'
+                    # #579: a linked player's list has what a stick in the unit has. Its year only where the library says it (a player's medium,
+                    # not rekordbox on a computer), Play Order only for a playlist: root.scRbxList is the gateway's word on the list shown.
+                    '            if (isStreamingProviderWithSort && typeof root !== "undefined" && root && root.scScope === "rekordbox") return ["song", "bpm", "artist", "key", "rating", "length"].concat(root.scRbxList.year ? ["year"] : [], ["dateImported", "genre", "comment"], root.scRbxList.playOrder ? ["playOrder"] : [])\n'
                     '            if (isStreamingProviderWithSort) return showPlayOrderRole ? ["song", "bpm", "artist", "key", "rating", "length", "playOrder"] : ["song", "bpm", "artist", "key", "rating", "length"]\n'
                     "            var result = [\n",
                 )
@@ -15968,10 +21080,26 @@ def edits(dev: bool):
                 "            dialog.sortRole = sortRole\n"
                 "        }\n"
                 "        responsiveBrowseView.sortRole = sortRole\n"
-                "        scPostSortSettings()\n"
                 "    }\n"
-                "    onSortOrderChanged: {\n"
-                "        scPostSortSettings()\n"
+                # #579: a streamed list is ordered by EngineX's setting. Its controller says "bpm" whatever was chosen, and a list of the
+                # unit's own drive that was open before leaves its role behind: the menu marked the wrong entry after a restart, and
+                # "bpm" was saved over the DJ's choice on the way to a drive (sortRole is bound to the controller, so another list on show
+                # changes it). So the menu, the arrow and the column take the setting, and only a sort is saved: an entry, the arrow, or
+                # Engine saying that it sorted (below) - never the value of a property.
+                "    readonly property string scSavedSort: typeof root !== \"undefined\" && root && root.scStreamSortRole ? root.scStreamSortRole + \" \" + root.scStreamSortOrder : \"\"\n"
+                "    onScSavedSortChanged: scTakeSavedSort()\n"
+                "    onScSortReadyChanged: scTakeSavedSort()\n"
+                "    onMenuRolesChanged: Qt.callLater(scTakeSavedSort)\n"
+                # True for a streamed list: Engine's own value of it is not taken then.
+                "    function scTakeSavedSort() {\n"
+                "        if (!collectionController || !collectionController.isCurrentCollectionStreaming) return false\n"
+                "        if (typeof root === \"undefined\" || !root || !root.scStreamSortRole) return true\n"
+                "        var role = root.scStreamSortRole === \"default\" ? \"playOrder\" : root.scStreamSortRole\n"
+                # A choice this list does not offer shows as the list's own order, and stays the choice of the lists that have it.
+                "        if (menuRoles.indexOf(role) < 0) role = \"playOrder\"\n"
+                "        sortRole = role\n"
+                "        sortOrder = root.scStreamSortOrder === \"desc\" ? Qt.DescendingOrder : Qt.AscendingOrder\n"
+                "        return true\n"
                 "    }\n"
                 # #438: this menu only queues its choice. The save is root's (scQueueSortSave in the services main), which
                 # merges what is queued in one turn of the event loop, so the role and the order that Engine's own handlers
@@ -15982,9 +21110,24 @@ def edits(dev: bool):
                 "    function scQueueSortChoice(reload) {\n"
                 "        if (!scSortReady || !isStreamingProviderWithSort) return\n"
                 '        if (typeof root === "undefined" || !root || typeof root.scQueueSortSave !== "function") return\n'
-                '        root.scQueueSortSave(sortRole, sortOrder === Qt.DescendingOrder ? "desc" : "asc", reload, collectionController)\n'
+                # Only an entry this list offers is a choice (the arrow of a list without it changes the order alone).
+                '        root.scQueueSortSave(typeof menuRoles === "undefined" || menuRoles.indexOf(sortRole) >= 0 ? sortRole : "", sortOrder === Qt.DescendingOrder ? "desc" : "asc", reload, collectionController)\n'
                 "    }\n",
             ),
+            # #579: of a streamed list, the saved choice, not the controller's.
+            ("    onIsHistoryListChanged: {\n", "    onIsHistoryListChanged: {\n        if (scTakeSavedSort()) return\n"),
+            ("    onIsFolderChanged: {\n", "    onIsFolderChanged: {\n        if (scTakeSavedSort()) return\n"),
+            ("    onIsStemsListChanged: {\n", "    onIsStemsListChanged: {\n        if (scTakeSavedSort()) return\n"),
+            # (Once more afterwards: the property's binding to the controller may be read after this handler.)
+            ("    onCollectionControllerChanged: {\n", "    onCollectionControllerChanged: {\n        if (scTakeSavedSort()) { Qt.callLater(scTakeSavedSort); return }\n"),
+            ("                sortRow.sortRole = role\n                sortRow.sortOrder = sortOrder\n",
+             "                sortRow.sortRole = role\n                sortRow.sortOrder = sortOrder\n"
+             "                if (collectionController.isCurrentCollectionStreaming) sortRow.scPostSortSettings()\n"),
+            ("    function showMenu() {\n",
+             "    function showMenu() {\n"
+             "        scTakeSavedSort()\n"
+             "        if (typeof root !== \"undefined\" && root && root.scScope === \"rekordbox\") root.scRbxAsk(\"\", \"\")\n"),
+            ("        dialog.roles = menuRoles\n", "        dialog.roles = Qt.binding(function() { return sortRow.menuRoles })\n"),
             (
                 "        dialog.collectionController = sortRow.collectionController\n",
                 "        dialog.collectionController = sortRow.collectionController\n"
@@ -15997,6 +21140,7 @@ def edits(dev: bool):
             (
                 "        collectionController.sortColumn(sortRow.sortRole, sortRow.sortOrder, false)\n"
                 "    }\n",
+                "        if (typeof root !== \"undefined\" && root && root.scListSorts) root.scListSorts()\n"
                 "        collectionController.sortColumn(sortRow.sortRole, sortRow.sortOrder, false)\n"
                 "        scSaveStreamSort()\n"
                 "    }\n",
@@ -16013,6 +21157,7 @@ def edits(dev: bool):
             (
                 "                        collectionController.sortColumn(cell.role, sortOrder, false)\n"
                 "                        onScreen = false\n",
+                "                        if (!cell.active && !hybridMode && typeof root !== \"undefined\" && root && root.scListSorts) root.scListSorts()\n"
                 "                        if (sortRow && sortRow.isStreamingProviderWithSort) {\n"
                 "                            sortRow.sortRole = cell.role\n"
                 "                        }\n"
@@ -16027,21 +21172,47 @@ def edits(dev: bool):
         # comment (rolesToShow), in Rating's place. With the switch on it shows for every sort: the sort field for
         # those four (stock), else Genre, on a row that has one (a row without keeps its Rating). BPM and Key always
         # show in stock, so they stay as they are; Prepare, file lists and downloading or rendering rows stay stock.
-        v + "BrowseView/Components/Components/SortRole.qml": [(
+        v + "BrowseView/Components/Components/SortRole.qml": [("import QtQuick 2.0\n", "import QtQuick 2.15\n"), (
+            # #579: a row of a linked player's list carries no date, genre, comment or year: the column asks the gateway, for the rows
+            # that are there (root.scRbxAsk puts one turn's rows in one request).
+            "    readonly property string displayData: {\n        switch (role) {\n",
+            "    readonly property string scRbxId: {\n"
+            "        const m = typeof root !== \"undefined\" && root && root.scScope === \"rekordbox\" && trackList.isStreamingCollection\n"
+            "            ? /^streaming:\\/\\/TIDAL\\/Track\\/(\\d+)$/.exec(String(row.modelData.uri || \"\")) : null\n"
+            "        return m ? m[1] : \"\"\n"
+            "    }\n"
+            "    readonly property string scRbxWant: scRbxId && rolesToShow.indexOf(role) >= 0 ? role + \":\" + scRbxId : \"\"\n"
+            "    onScRbxWantChanged: if (scRbxWant) root.scRbxAsk(role, scRbxId)\n"
+            "    Component.onCompleted: if (scRbxWant) root.scRbxAsk(role, scRbxId)\n"
+            "    readonly property string scRbxText: scRbxWant && root.scRbxValuesRev >= 0 ? root.scRbxValues[scRbxWant] || \"\" : \"\"\n"
+            "    readonly property string displayData: {\n        if (scRbxWant) {\n            scRbxText\n        } else switch (role) {\n",
+        ), (  # TextMetrics came with 2.4
             '            default:\n                ""\n                break\n',
             '            default:\n                root.scDualColumn && !trackList.isFileSystemList ? row.modelData.genre || "" : ""\n'
             '                break\n',
         ), (
             "rolesToShow.indexOf(role) !== -1",
             '(rolesToShow.indexOf(role) !== -1 || root.scDualColumn && !trackList.isFileSystemList && (row.modelData.genre || "") !== "")',
+        ), (
+            # A list sorted by Comment: stock gives the column 180 px, about 20 letters, and runs a longer text through it at the list
+            # titles' pace, too fast to read. The column takes the width its text needs, up to 40 % of the row (the artist gives way),
+            # and what is still longer runs at the pace stock uses in its status bar (ScrollableWrapper.qml: 7.8, not 3.6) after 2 s.
+            # Next to the track list's waveform there is no room to give, so there it keeps stock's width.
+            "    ScrollableText {\n        id: sortRoleTextItem\n",
+            "    readonly property real scWidth: trackList.showOverView ? 180\n"
+            "        : Math.max(180, Math.min(Math.ceil(scTextSize.advanceWidth) + 4, Math.floor(row.width * 0.4)))\n"
+            "    TextMetrics { id: scTextSize; font: sortRoleTextItem.font; text: displayData.split(/[\\r\\n\\u2028]/)[0] }\n\n" # the row shows one line
+            "    ScrollableText {\n        id: sortRoleTextItem\n        pauseDuration: 2000\n        speedMultiplier: 7.8\n",
         )],
+        **{v + "BrowseView/Components/LayoutStates/%sLayoutDelegateState.qml" % layout: [("        width: 180\n", "        width: sortRoleItem.scWidth\n")]
+           for layout in ("Default", "Comfortable")}, # the two layouts that show the column
     })
     # Profile -> Library: the main Stems choice sits next to "Show Stems List" (above it), where DJs look for Stems. It is the same setting as
     # Settings -> Services -> Stems Processing (stemsTarget: where and with which backend new Stems are made), not a second one;
     # the finer options stay in the Web Console.
     out[prefs + "LibraryTabContent.qml"].append((
         "StemsList {},",
-        STEMS_ANALYSIS_ENTRY.lstrip() + "\n\t\tStemsList {}," + """
+        STEMS_ANALYSIS_ENTRY.lstrip() + STEMS_QUALITY_ENTRY + "\n\t\tStemsList {}," + """
 \t\tText {
 \t\t\tvisible: !(""" + az04_official_stems + """)
 \t\t\tLayout.fillWidth: true
@@ -16102,6 +21273,7 @@ def edits(dev: bool):
         '                        if (cc && cc.isCurrentCollectionStreaming && typeof root !== "undefined" && root && typeof root.scQueueSortSave === "function")\n'
         '                            root.scQueueSortSave(modelData.field, "", true)\n'
         "                        if (sortMenuDialog.sortViewModel) {\n"
+        "                            if (modelData.field !== sortMenuDialog.sortViewModel.currentField && typeof root !== \"undefined\" && root && root.scListSorts) root.scListSorts()\n"
         "                            sortMenuDialog.sortViewModel.selectField(modelData.field)\n"
         "                        }\n"
         "                        onScreen = false\n"
@@ -16119,10 +21291,106 @@ def edits(dev: bool):
         "                var willBeAsc = !sortViewModel.isAscending\n"
         '                root.scQueueSortSave("", willBeAsc ? "asc" : "desc", true)\n'
         "            }\n"
+        "            if (typeof root !== \"undefined\" && root && root.scListSorts) root.scListSorts()\n"
         "            sortViewModel.toggleOrder()\n"
         "        }\n"
         "    }\n",
     )]
+    out["Skins/UIKit/Compounds/Library/SearchScreen.qml"] = [(
+        "                            searchScreen.sortViewModel.toggleOrder()\n",
+        "                            if (typeof root !== \"undefined\" && root && root.scListSorts) root.scListSorts()\n"
+        "                            searchScreen.sortViewModel.toggleOrder()\n",
+    )]
+    # #579: sorted while its first rows are in sight, a list shows its new first rows, and the first one is selected: the knob goes on from what the DJ sees.
+    # Engine goes to where the song that was selected is now, perhaps at the other end, and does so once more when a streamed list has come again. Whatever
+    # it does is put right here, until the list is quiet or the DJ does something. Engine sorts in the background (`sorting`): what the DJ does before that is
+    # done cannot count, the rows are still the old ones; but after two seconds it does, whatever job is running. Further down a list everything is as Engine has it.
+    # A streamed list and one of a CDJ is empty while it is read again. Engine takes the knob away from an empty list, to the tree of playlists, and leaves
+    # it there: the next click would open another playlist. It comes back with the songs, if it was here.
+    def list_top(at_top, sorting, busy, top, sorts="", quiet=""):
+        return ("    property bool scStaysTop: false\n"
+                "    property int scTopTurns: 0 // since the sort\n"
+                "    property int scTopQuiet: 0 // since nothing is on its way\n"
+                "    function scTop() {\n"
+                "        if (!scStaysTop) return\n"
+                + top +
+                "    }\n"
+                "    function scMoves() { if (scTopTurns > 20 || !(" + sorting + ")) scStaysTop = false } // the DJ\n"
+                "    Connections {\n"
+                "        target: root\n"
+                "        function onScListSorts() {\n"
+                "            scStaysTop = visible && " + at_top + "\n"
+                "            scTopTurns = scTopQuiet = 0\n"
+                + sorts +
+                "            scTopEnds.restart()\n"
+                "            Qt.callLater(scTop)\n"
+                "        }\n"
+                "    }\n"
+                "    Timer {\n"
+                "        id: scTopEnds\n"
+                "        interval: 100; repeat: true\n"
+                "        onTriggered: {\n"
+                "            scTopTurns++\n"
+                "            scTopQuiet = root.scListLoads || " + busy + " || (" + sorting + ") ? 0 : scTopQuiet + 1\n"
+                + quiet +
+                "            if (scTopQuiet < 7) return\n"
+                "            scTop()\n"
+                "            scStaysTop = false\n"
+                "            stop()\n"
+                "        }\n"
+                "    }\n")
+    out.setdefault(v + "BrowseView/Components/TrackList.qml", []).extend([
+        ("    signal sortingTriggered()\n",
+         "    signal sortingTriggered()\n" + list_top(
+             "rowCount > 0 && trackListView.contentY < trackListView.rowHeight / 2",
+             "collectionController.isCollectionJobRunning",
+             "updating || Planck.librarianController.streamingInterfaceController.isRefreshingTracklist",
+             "        if (rowCount > 0 && pCurrentIndex.translator.unnormalized !== 0) pCurrentIndex.translator.unnormalized = 0\n"
+             "        trackListView.currentRowIndex = 0\n"
+             "        trackListView.positionViewAtIndex(0)\n",
+             "            scHasKnob = visible && currentFocusArea === focusArea\n",
+             "            if (scTopQuiet > 0 && rowCount > 0 && scHasKnob) {\n"
+             "                scHasKnob = false\n"
+             "                if (visible && currentFocusArea !== focusArea) pFocusArea.translator.string = focusArea\n"
+             "            }\n")
+         + "    property bool scHasKnob: false // when it was sorted\n"
+         "    onCurrentFocusAreaChanged: {\n"
+         "        if (rowCount === 0 || currentFocusArea === focusArea) return\n"
+         "        scHasKnob = false\n"
+         "        scMoves()\n"
+         "    }\n"),
+        ("    function positionViewAtIndex(index) {\n        trackListView.positionViewAtIndex(index)\n",
+         "    function positionViewAtIndex(index) {\n        trackListView.positionViewAtIndex(scStaysTop ? 0 : index)\n"),
+        ("            onMovementStarted: {\n", "            onMovementStarted: {\n                trackList.scMoves()\n"),
+        ("            onRowClicked: mouse => {\n", "            onRowClicked: mouse => {\n                trackList.scMoves()\n"),
+        ("            Keys.onPressed: event => {\n", "            Keys.onPressed: event => {\n                trackList.scMoves()\n"),
+        ("                target: trackListView.pBrowseEncoderClick.translator\n                function onStateChanged() {\n",
+         "                target: trackListView.pBrowseEncoderClick.translator\n                function onStateChanged() {\n                    trackList.scMoves()\n"),
+        ("                target: trackListView.pScrollPage.translator\n                function onStateChanged() {\n",
+         "                target: trackListView.pScrollPage.translator\n                function onStateChanged() {\n                    trackList.scMoves()\n"),
+        ("                    if (trackListView.currentRowIndex !== trackList.pCurrentIndex.translator.unnormalized) {\n",
+         "                    if (trackList.scStaysTop) {\n                        Qt.callLater(trackList.scTop)\n"
+         "                    } else if (trackListView.currentRowIndex !== trackList.pCurrentIndex.translator.unnormalized) {\n"),
+        ("            onCurrentRowIndexChanged: {\n                if (visible) {\n",
+         "            onCurrentRowIndexChanged: {\n                if (trackList.scStaysTop && currentRowIndex !== 0) {\n                    Qt.callLater(trackList.scTop)\n"
+         "                } else if (visible) {\n"),
+    ])
+    out["Skins/UIKit/Compounds/Library/ContentListPane.qml"] = [
+        ("    ListView {\n        id: contentListView\n",
+         list_top("contentListView.count > 0 && contentListView.contentY - contentListView.originY < rowHeight / 2",
+                  "contentListViewModel && (!contentListViewModel.isReady || contentListViewModel.isLoading)", "awaitingRows",
+                  "        if (contentListView.count > 0 && contentListViewModel && contentListViewModel.currentIndex > 0) contentListViewModel.currentIndex = 0\n"
+                  "        contentListView.positionViewAtBeginning()\n")
+         + "    ListView {\n        id: contentListView\n        onMovementStarted: contentListPane.scMoves()\n"),
+        ("            if (!paging) {\n                positionViewAtIndex(currentIndex, ListView.Contain)\n",
+         "            if (contentListPane.scStaysTop && currentIndex > 0) {\n                Qt.callLater(contentListPane.scTop)\n"
+         "            } else if (!paging) {\n                positionViewAtIndex(currentIndex, ListView.Contain)\n"),
+        ("            if (currentIndex < 0) {\n                positionViewAtBeginning()\n",
+         "            if (currentIndex < 0 || contentListPane.scStaysTop) {\n                positionViewAtBeginning()\n"),
+        ("        Keys.onUpPressed: event => {\n", "        Keys.onUpPressed: event => {\n            contentListPane.scMoves()\n"),
+        ("        Keys.onDownPressed: event => {\n", "        Keys.onDownPressed: event => {\n            contentListPane.scMoves()\n"),
+        ("        function turnPage(pages) {\n", "        function turnPage(pages) {\n            contentListPane.scMoves()\n"),
+    ]
     # #99: five views kept by stream-sync (scView* in EmbeddedMain) and Save View.
     # The GUI takes one latched press at a time (scViewCycleProperty); presses
     # made before it ran wait in the module, so each press is one step.
@@ -16413,23 +21681,102 @@ def edits(dev: bool):
         scs_color = "Style.systemBlue01Color" if side == "left" else "Style.systemRed01Color"
         scs_render = "true" if side == "left" else "false"
         # #224: share the left-action template with Deck 2, including Stems-list exclusion.
+        # A row is filled again each time it comes in while the DJ scrolls. Stock's two menus stay as they are then (the same labels), but
+        # ours went from "without Stems" to "with Stems" each time, and Engine made every button of both menus anew: five a row, half as
+        # much time again for each row, and on a streamed row four library lookups. So our actions join the menu only once the row is
+        # touched (scLive; the press comes before the swipe) and stay until it is filled again. (typeof: tests take single lines out of the file.)
+        # On a streamed row stock does the same to itself: the data comes in two steps and "Download" joins the menu with the second. So a menu
+        # that nobody touches is not asked for again when the row gets other data; the press asks for it, for the track the row has then. When Engine
+        # says that its actions changed it is asked for at once, as in stock: the old ones may be gone.
+        # A menu that shows without a finger on the row is mostly the message of the LOAD button. Engine is applying the state that shows it, so nothing is
+        # asked for inside that change (a binding loop and refused state changes in the log, both menus made anew at every load): a moment later the
+        # message runs, and refreshActions leaves the menu alone.
+        idle = 'typeof scLive !== "undefined" && !scLive'
         swipe_edits = [
+            # #513: stock offers its Stems action only on a row that is not streamed (5.4.0 DefaultActionGroup: on-deck rendering, not
+            # isStreamingTrack, no Stems yet), but it asks while a streamed row's data is still on its way, when the row does not count as
+            # streamed yet: the button showed and went. Decide from the list and the row's own data, so it never shows there.
+            (f"    property list<SwipeActionInterface> {a}: actionProvider.{a}(row)\n",
+             f"    property list<SwipeActionInterface> {a}: actionProvider.{a}(row)\n"
+             "    readonly property bool scWanted: row.pressed || swipeAction.visible\n"
+             "    property bool scLive: false\n"
+             "    property bool scFilled: false\n"
+             "    onScWantedChanged: if (scWanted && !scLive) { if (row.pressed) swipeAction.refreshActions(); else Qt.callLater(swipeAction.refreshActions) }\n"
+             '    function scRowActions(list) {\n'
+             '        const m = row.modelData\n'
+             '        const streamed = (typeof trackList !== "undefined" && trackList && trackList.isStreamingCollection) || !!(m && (m.providerName || m.streamingFlags || /^streaming:\\/\\//i.test(String(m.uri || ""))))\n'
+             '        return streamed ? Array.prototype.filter.call(list, action => !/stem/i.test(String(action.display && action.display.label || ""))) : list\n'
+             '    }\n'),
+            (f"            {a} = actionProvider.{a}(row)\n", f"            scFilled = true\n            scLive = scWanted\n            {a} = scLive ? scRowActions(actionProvider.{a}(row)) : actionProvider.{a}(row)\n"),
+            ("        function onModelDataChanged() {\n            swipeAction.refreshActions()\n        }\n",
+             "        function onModelDataChanged() {\n"
+             f"            if (!scFilled || scWanted || scLive || !{a}.length) swipeAction.refreshActions()\n        }}\n"),
             (f"    readonly property list<string> actionLabels: {a}.map(action => action.display.label)\n",
              '    property bool scStemBusy: false\n'
-             '    readonly property bool scStem: !(typeof trackList !== "undefined" && trackList && trackList.isStemsList) && !Planck.librarianController.devicesController.isCurrentDeviceNetworkDrive && ((row.isStreamingTrack || row.streamingProviderName || /^streaming:\\/\\//i.test(String(row.modelData && row.modelData.uri || ""))) ? !(typeof root !== "undefined" && root && root.scScope === "tidal" && root.scTidalLoggedIn) && (row.modelData && row.modelData.uri ? /^streaming:\\/\\/TIDAL\\/Track\\/\\d+$/.test(String(row.modelData.uri)) : !!(row.modelData && row.modelData.trackId > 0 && Planck.librarianController && Planck.librarianController.collectionController && Planck.librarianController.collectionController.getTrackUrisFromUniversalIds && /(?:^|[?&\\r\\n])uri=streaming:\\/\\/TIDAL\\/Track\\/(\\d+)(?:#streaming%3A%2F%2FTIDAL%2FTrack%2F\\1)?(?:$|[\\r\\n])/.test(String(Planck.librarianController.collectionController.getTrackUrisFromUniversalIds([row.modelData.trackId]) || "")))) : !(' + az04_official_stems + ') && !!(row.modelData && row.modelData.trackId > 0)) && !leftActions.some(action => /stem/i.test(String(action.display && action.display.label || "")))\n'
+             # #451: a stock streaming row (Engine's own SoundCloud, Apple Music, Amazon Music...: a streamed row that is not a gateway row)
+             # keeps stock's Stems action where Engine renders Stems on the deck and Official (Engine) is selected. Gateway rows ride
+             # Engine's TIDAL slot (provider TIDAL, streaming://TIDAL/Track/N) and keep the EngineX import path. Read at commit time only:
+             # the library lookup is not a per-row binding.
+             '    function scRowStreamUri() {\n'
+             '        const u = String(row.modelData && row.modelData.uri || "")\n'
+             '        if (/^streaming:\\/\\//i.test(u)) return u\n'
+             '        const c = Planck.librarianController && Planck.librarianController.collectionController\n'
+             '        if (!c || !c.getTrackUrisFromUniversalIds || !(row.modelData && row.modelData.trackId > 0)) return ""\n'
+             '        const m = /(?:^|[?&\\r\\n])uri=(streaming:\\/\\/[^#&\\r\\n]*)/i.exec(String(c.getTrackUrisFromUniversalIds([row.modelData.trackId]) || ""))\n'
+             '        return m ? m[1] : ""\n'
+             '    }\n'
+             # #451: a TIDAL-slot row is a real TIDAL row only in the EngineX TIDAL scope with the real account signed in (the carrier is real
+             # TIDAL, not the stand-in for another service), with no scope change in flight, and only when the row itself arrived under that
+             # settled scope (scRowScope, noted when its data arrives): the same streaming://TIDAL/Track/N of Deezer, Beatport or any other
+             # EngineX service, or a row left over from before a scope switch, keeps the EngineX import.
+             '    property string scRowScope: ""\n'
+             '    function scNoteRowScope() { scRowScope = typeof root !== "undefined" && root && !root.scScopePending ? String(root.scScope || "") : "" }\n'
+             '    Component.onCompleted: scNoteRowScope()\n'
+             '    Connections {\n'
+             '        target: row\n'
+             '        function onModelDataChanged() { scNoteRowScope() }\n'
+             '    }\n'
+             '    function scRealTidalRow() {\n'
+             '        return typeof root !== "undefined" && !!root && root.scScope === "tidal" && !!root.scTidalLoggedIn && !root.scTidalSynthetic && !root.scScopePending && scRowScope === "tidal"\n'
+             '    }\n'
+             '    function scStockStreamRow() {\n'
+             '        if (!(' + stock_official_stems + ')) return false\n'
+             '        const provider = String(row.streamingProviderName || ""), uri = scRowStreamUri()\n'
+             '        if (/^tidal/i.test(provider) || /^streaming:\\/\\/tidal\\//i.test(uri)) return scRealTidalRow()\n'
+             '        return !!provider || /^streaming:\\/\\//i.test(uri)\n'
+             '    }\n'
+             # #513 (maintainer, 2026-12-22): Stems on official streaming rows too, with every Stems target. A row of one of Engine's own services,
+             # or a real TIDAL row (the settled TIDAL scope, or TIDAL's own Offline Library whatever service is open). A TIDAL-slot row outside
+             # the streaming browser (a playlist, History, Prepare, a search on the deck) can be TIDAL's or any EngineX service's. Opened beside a
+             # streaming source, Prepare and History count as "Streaming" to Engine too, so the collection's own name tells them. With the DJ's
+             # TIDAL login on the deck it goes this way too, and the gateway answers whose it is (rowOfTidalSlot).
+             '    function scOfficialRow() {\n'
+             '        const m = row.modelData\n'
+             '        if (!(m && m.song) || typeof root === "undefined" || !root || !root.scStemOfficial || root.scUiLoaded === false) return false\n'
+             '        const provider = String(row.streamingProviderName || m.providerName || ""), uri = String(m.uri || "")\n'
+             '        if (/^(dropbox|eaas)/i.test(provider) || /^streaming:\\/\\/(dropbox|eaas)\\//i.test(uri)) return false\n' # the DJ's own files, no catalogue
+             '        if (/^tidal/i.test(provider) || /^streaming:\\/\\/tidal\\//i.test(uri))\n'
+             '            return typeof trackList !== "undefined" && !!trackList && (typeof CollectionCategoryOfflineLibrary !== "undefined" && trackList.currentCollectionCategory === CollectionCategoryOfflineLibrary || (trackList.isStreamingCollection === false || !!trackList.currentCollection && !/^Streaming/.test(trackList.currentCollection)) && !!root.scTidalLoggedIn) || scRealTidalRow()\n'
+             '        return !!provider || /^streaming:\\/\\//i.test(uri)\n'
+             '    }\n'
+             # Engine's own TIDAL Offline Library: its rows are real TIDAL tracks whatever EngineX service was open last, and there is no
+             # audio file to render from (#332, #513). The EngineX offline list is a view of its own.
+             '    readonly property bool scStem: !(' + idle + ') && !(typeof trackList !== "undefined" && trackList && trackList.isStemsList) && !Planck.librarianController.devicesController.isCurrentDeviceNetworkDrive && ((row.isStreamingTrack || row.streamingProviderName || /^streaming:\\/\\//i.test(String(row.modelData && row.modelData.uri || ""))) ? typeof scOfficialRow === "function" && scOfficialRow() || !(typeof CollectionCategoryOfflineLibrary !== "undefined" && typeof trackList !== "undefined" && trackList && trackList.currentCollectionCategory === CollectionCategoryOfflineLibrary) && !(typeof root !== "undefined" && root && (root.scUiLoaded === false || root.scScope === "tidal" && root.scTidalLoggedIn)) && (row.modelData && row.modelData.uri ? /^streaming:\\/\\/TIDAL\\/Track\\/\\d+$/.test(String(row.modelData.uri)) : !!(row.modelData && row.modelData.trackId > 0 && Planck.librarianController && Planck.librarianController.collectionController && Planck.librarianController.collectionController.getTrackUrisFromUniversalIds && /(?:^|[?&\\r\\n])uri=streaming:\\/\\/TIDAL\\/Track\\/(\\d+)(?:#streaming%3A%2F%2FTIDAL%2FTrack%2F\\1)?(?:$|[\\r\\n])/.test(String(Planck.librarianController.collectionController.getTrackUrisFromUniversalIds([row.modelData.trackId]) || "")))) : !(' + az04_official_stems + ') && !!(row.modelData && row.modelData.trackId > 0)) && !leftActions.some(action => /stem/i.test(String(action.display && action.display.label || "")))\n'
              # The Stems list (Engine's own list of tracks that have Stems) has no "Stems" action; its stemmed local rows get one of
              # ours instead: left Analyze Again, right Delete Stems. Both ask first (scReRoute -> scReAsk) and then use Engine's own removal.
-             '    readonly property bool scStemsRow: typeof trackList !== "undefined" && trackList && trackList.isStemsList && !Planck.librarianController.devicesController.isCurrentDeviceNetworkDrive && !!(row.modelData && row.modelData.trackId > 0 && row.modelData.stems === 3) && !row.isStreamingTrack && !row.streamingProviderName && !/^streaming:\\/\\//i.test(String(row.modelData && row.modelData.uri || "")) && leftActions.every(action => !/stem/i.test(String(action.display && action.display.label || "")))\n'
-             '    readonly property string scStemLabel: !(typeof trackList !== "undefined" && trackList && trackList.isStemsList) && !Planck.librarianController.devicesController.isCurrentDeviceNetworkDrive && !!(row.modelData && row.modelData.trackId > 0 && (row.stemState === 3 || row.modelData.stems === 3)) && !row.isStreamingTrack && !row.streamingProviderName && !/^streaming:\\/\\//i.test(String(row.modelData && row.modelData.uri || "")) ? "Re-analyze" : "Stems"\n'
+             '    readonly property bool scStemsRow: !(' + idle + ') && typeof trackList !== "undefined" && trackList && trackList.isStemsList && !Planck.librarianController.devicesController.isCurrentDeviceNetworkDrive && !!(row.modelData && row.modelData.trackId > 0 && row.modelData.stems === 3) && !row.isStreamingTrack && !row.streamingProviderName && !/^streaming:\\/\\//i.test(String(row.modelData && row.modelData.uri || "")) && leftActions.every(action => !/stem/i.test(String(action.display && action.display.label || "")))\n'
+             '    readonly property string scStemLabel: !(' + idle + ') && !(typeof trackList !== "undefined" && trackList && trackList.isStemsList) && !Planck.librarianController.devicesController.isCurrentDeviceNetworkDrive && !!(row.modelData && row.modelData.trackId > 0 && (row.stemState === 3 || row.modelData.stems === 3)) && !row.isStreamingTrack && !row.streamingProviderName && !/^streaming:\\/\\//i.test(String(row.modelData && row.modelData.uri || "")) ? "Re-analyze" : "Stems"\n'
              f"    readonly property int scDeck: root.scSwipeDeck({right})\n"
              "    function scLabel(s) { return scDeck > 0 ? String(s).replace(/\\d+/, scDeck) : s }\n"
-             f"    readonly property list<string> actionLabels: {a}.map(action => /^stems?$/i.test(String(action.display && action.display.label || \"\")) ? root.scT(scStemLabel) : scLabel(action.display.label)).concat(scStem ? [root.scT(scStemLabel)] : []).concat(scStemsRow ? [root.scT(\"{scs_label}\")] : [])\n"),
+             f"    readonly property list<string> actionLabels: {idle} ? {a}.map(action => action.display.label) : {a}.map(action => /^stems?$/i.test(String(action.display && action.display.label || \"\")) ? root.scT(scStemLabel) : scLabel(action.display.label)).concat(scStem ? [root.scT(scStemLabel)] : []).concat(scStemsRow ? [root.scT(\"{scs_label}\")] : [])\n"),
             (f"    readonly property list<string> actionCommitMessages: {a}.map(action => action.display.commitMessage)\n",
-             f"    readonly property list<string> actionCommitMessages: {a}.map(action => /^stems?$/i.test(String(action.display && action.display.label || \"\")) ? root.scT(scStemBusy ? \"Please wait...\" : scStemLabel) : scLabel(action.display.commitMessage)).concat(scStem ? [root.scT(scStemBusy ? \"Please wait...\" : scStemLabel)] : []).concat(scStemsRow ? [root.scT(\"{scs_label}\")] : [])\n"),
+             f"    readonly property list<string> actionCommitMessages: {idle} ? {a}.map(action => action.display.commitMessage) : {a}.map(action => /^stems?$/i.test(String(action.display && action.display.label || \"\")) ? root.scT(scStemBusy ? \"Please wait...\" : scStemLabel) : scLabel(action.display.commitMessage)).concat(scStem ? [root.scT(scStemBusy ? \"Please wait...\" : scStemLabel)] : []).concat(scStemsRow ? [root.scT(\"{scs_label}\")] : [])\n"),
             (f"    readonly property list<color> actionColors: {a}.map(action => action.display.color)\n",
-             f"    readonly property list<color> actionColors: {a}.map(action => action.display.color).concat(scStem ? [Style.systemBlue01Color] : []).concat(scStemsRow ? [{scs_color}] : [])\n"),
+             f"    readonly property list<color> actionColors: {idle} ? {a}.map(action => action.display.color) : {a}.map(action => action.display.color).concat(scStem ? [Style.systemBlue01Color] : []).concat(scStemsRow ? [{scs_color}] : [])\n"),
             (f"        {a}[actionIndex].trigger(row.index)\n",
-             "        if (actionIndex >= leftActions.length || /stem/i.test(String(leftActions[actionIndex].display && leftActions[actionIndex].display.label || \"\"))) {\n"
+             # #451: stock's own Stems action for a stock streaming row (scStockStreamRow); stock's swipedLeft/Right still follows.
+             "        if (actionIndex < leftActions.length && /stem/i.test(String(leftActions[actionIndex].display && leftActions[actionIndex].display.label || \"\")) && scStockStreamRow()) leftActions[actionIndex].trigger(row.index)\n"
+             "        else if (actionIndex >= leftActions.length || /stem/i.test(String(leftActions[actionIndex].display && leftActions[actionIndex].display.label || \"\"))) {\n"
              "            // streamed rows go through the gateway; local USB/SD tracks are rendered by Engine itself (also via the stock Stem entry)\n"
              "            scStemBusy = false\n"
              # The Stems list's own extra action (scStemsRow) shares this branch for the one message line. It only asks its question
@@ -16437,7 +21784,9 @@ def edits(dev: bool):
              # question or render start below runs for it.
              "            const scStemsAction = scStemsRow && actionIndex >= leftActions.length\n"
              f"            if (scStemsAction && root.scReRoute) root.scReRoute(row, false, {scs_render})\n"
-             "            const scStemmed = scStemsAction ? true : root.scStemStream(row.modelData.trackId)\n"
+             "            const scOfficial = !scStemsAction && typeof scOfficialRow === \"function\" && scOfficialRow()\n"
+             "            const scStemmed = scStemsAction ? true : scOfficial ? root.scStemOfficial(scRowStreamUri(), row.modelData.song, row.modelData.artist, row.modelData.length) : root.scStemStream(row.modelData.trackId)\n"
+             "            if (scOfficial && !scStemmed) root.scReNotice(root.scT(\"Download failed\"), false)\n"
              "            const scReAsked = !scStemmed && !!root.scReRoute && !!root.scReRoute(row, false)\n"
              "            scStemBusy = scStemmed === \"busy\"\n"
              # Stock read the message before the trigger, when the answer was not known yet.
@@ -16513,8 +21862,11 @@ def edits(dev: bool):
         # hasTransitionFx && !hasHardwareFaderFxButtons); UPFADER_ECHO_TILE hides itself there,
         # while Settings -> Mixer keeps Off / All Faders / Upfader Only synced with it.
         v + "StatusBar/LegacyStatusBar.qml": [
+            ("import \"Indicators\"\n", "import \"Indicators\"\nimport UIKit.Compounds 1.0 as Compounds\n"),
             ("            ChannelSoftTakeOverIndicator {\n                stemsView: PlanckGUI.views.stems || null",
-             EQ_BADGES + "            ChannelSoftTakeOverIndicator {\n                stemsView: PlanckGUI.views.stems || null")],
+             EQ_BADGES + "            ChannelSoftTakeOverIndicator {\n                stemsView: PlanckGUI.views.stems || null"),
+            ("            BluetoothIndicator {\n                dividerVisible: statusBar.dividersVisible\n            }\n            WifiIndicator {",
+             "            BluetoothIndicator {\n                dividerVisible: statusBar.dividersVisible\n            }\n" + SOUNDSWITCH_BUTTON + "            WifiIndicator {")],
         v + "StatusBar/SideScreenStatusBar.qml": [
             ("            ChannelSoftTakeOverIndicator {\n                stemsView: PlanckGUI.views.stemsLeft || null",
              EQ_BADGES + "            ChannelSoftTakeOverIndicator {\n                stemsView: PlanckGUI.views.stemsLeft || null")],
@@ -16534,6 +21886,7 @@ def edits(dev: bool):
              "            rightMargin: sliderValueLoader.item ? 8 : 60\n            verticalCenter: parent.verticalCenter\n            verticalCenterOffset: entry.scLineShift\n        }\n        width: entry.scSliderWidth\n"),
             ("            right: parent.right\n            rightMargin: 24\n            verticalCenter: parent.verticalCenter\n",
              "            right: parent.right\n            rightMargin: 24\n            verticalCenter: parent.verticalCenter\n            verticalCenterOffset: entry.scLineShift\n"),
+            ("        sourceComponent: Text {\n            width: 142\n", SLIDER_ROW_STEPS),
         ],
         prefs + "Entries/OutputEQ.qml": [
             ('        buttonText: "Open"\n', '        buttonText: root.scT("Open")\n'),
@@ -16573,6 +21926,12 @@ def edits(dev: bool):
         ],
         v + "MixerMenu/Pages/MicrophonePage/Items/MixerMenuMicFxSpeed.qml": [
             ("        label: `${entry.effectName} Speed`\n", "        label: root.scT(`${entry.effectName} Speed`)\n"),
+            ("        currentValues: entry.controller.micFxSpeeds[entry.effectsWithSpeedIndex]\n"
+             "        onValueSelected: selectedValue => entry.controller.setMicFxSpeed(entry.effectsWithSpeedIndex, selectedValue)\n", MIC_ECHO_SPEED),
+        ],
+        v + "MixerMenu/Pages/MicrophonePage/Items/MicFxSpeeds.qml": [
+            ("            effectName: repeater.controller.micFxEffectsWithSpeed[index]\n        }\n",
+             "            effectName: repeater.controller.micFxEffectsWithSpeed[index]\n        }\n" + MIC_ECHO_BEATS),
         ],
         "Skins/UIKit/Elements/Settings/Entries/SwitchEntry.qml": [
             ("        onToggled: parent.clicked()\n",
@@ -16616,9 +21975,28 @@ def edits(dev: bool):
         v + "StorageMode/StorageModeOverlay.qml": size,
         ROOT + "Items/Pads/PadModeSelectDialogue.qml": size,
         prefs + "Entries/private/ColorWheelDialog.qml": size,
+        # #510: the stock screen saver is a Popup in the same Overlay, centred on the screen; at a defaultScreenSize size its
+        # dim covered only the middle 90 % at UI Scale 90 %, a bright band round the edges. EmbeddedMain's `root` has the alias.
+        v + "Screensaver/Screensaver.qml": size,
         # Settings -> Device -> Pad LED Brightness also dims the on-screen pads.
         ROOT + "Items/Pads/Pads.qml": [("id: pads\n", "id: pads\n    opacity: typeof root !== \"undefined\" && root && root.scLedBrightness ? Math.max(0.2, Math.min(1, root.scLedBrightness / 100)) : 1\n")],
     })
+    # 7-inch player readouts: add breathing room to the Quantize icon and
+    # pitch percentage while leaving consoles and portrait layouts unchanged.
+    scaled[v + "StatusBar/Buttons/QuantizeButton.qml"] = [
+        ("    property int iconWidth: 48\n", "    readonly property bool scLargePlayerReadout: Config.device.isPlayer && !(typeof PlanckGUI !== \"undefined\" && PlanckGUI.views && PlanckGUI.views.isPortrait)\n    property int iconWidth: scLargePlayerReadout ? 56 : 48\n"),
+        ("    property int iconHeight: 48\n", "    property int iconHeight: scLargePlayerReadout ? 56 : 48\n"),
+    ]
+    scaled[ROOT + "Items/SpeedInfo.qml"] = [
+        ("    property alias fontSize: speedFont.pointSizeF\n", "    property alias fontSize: speedFont.pointSizeF\n    readonly property bool scLargePlayerReadout: Config.device.isPlayer && !(typeof PlanckGUI !== \"undefined\" && PlanckGUI.views && PlanckGUI.views.isPortrait)\n"),
+        ("        pointSizeF: 33\n", "        pointSizeF: scLargePlayerReadout ? 38 : 33\n"),
+    ]
+    scaled[v + "ControlCenter/ControlCenter.qml"].append(
+        ("    // Only to reset the GUI state", MAESTRO_CONTROL_CENTER + "    // Only to reset the GUI state"))
+    scaled[v + "ControlCenter/ControlCenterTabView.qml"].append((
+        'icon.source: Qt.resolvedUrl(`Base/img/${modelData.toLowerCase()}.png`)',
+        'icon.source: Qt.resolvedUrl(`Base/img/${modelData === "MaestroDMX" ? "settings" : modelData.toLowerCase()}.png`)',
+    ))
     scaled[v + "MainView/Fx/DJFxSelectCarousel.qml"] = size
     # Keep the stock carousel, entries, controls and native popup selection.
     # A touch tap latches it open; the hardware Selecting property is a
@@ -16723,9 +22101,112 @@ def edits(dev: bool):
             Layout.bottomMargin: pads.scMixstream ? 4 : 16
             spacing: pads.scBeatJumpBank ? 3 : 0
 
+            Loader {
+                objectName: "Deck_BeatJump_Tiles"
+                active: pads.scBeatJumpTiles > 0
+                visible: active
+                Layout.fillWidth: true
+                sourceComponent: GridLayout {
+                    columns: isWideLayout ? 8 : 4
+                    columnSpacing: 4
+                    rowSpacing: 4
+                    Repeater {
+                        model: pads.padViewDeckModeSelect.padViews.length
+                        delegate: Button {
+                            required property int index
+                            readonly property var jump: index < pads.scBeatJumpTiles ? [
+                                {label: "Jump −", action: "JumpBack", light: "#4b88e1"},
+                                {label: "Jump +", action: "JumpForward", light: "#47c957"},
+                                {label: "½", action: "BeatJumpHalve", light: "#ecc622"},
+                                {label: "×2", action: "BeatJumpDouble", light: "#ffffff"}
+                            ][index] : null
+                            objectName: "Deck_BeatJump_Tile"
+                            Layout.fillWidth: true
+                            implicitHeight: 32
+                            implicitWidth: 160
+                            padding: 0
+                            font: Style.mainFont(16)
+                            enabled: jump !== null
+                            text: jump === null ? "" : typeof root !== "undefined" && root.scT ? root.scT(jump.label) : jump.label
+                            contentItem: Text {
+                                text: parent.text
+                                font: parent.font
+                                color: Style.font01Color
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
+                                elide: Text.ElideMiddle
+                            }
+                            background: Rectangle {
+                                color: parent.down ? Style.surface03Color : Style.surface02Color
+                                radius: 4
+                                border.width: 2
+                                border.color: parent.jump ? Style.alpha(parent.jump.light, 0.6) : Style.surface02Color
+                            }
+                            onClicked: pads.scJump(jump.action)
+                        }
+                    }
+                }
+            }
+
+            Loader {
+                objectName: "Deck_Custom_Tiles"
+                active: pads.scCustomPads
+                visible: active
+                Layout.fillWidth: true
+                sourceComponent: GridLayout {
+                    columns: isWideLayout ? 8 : 4
+                    columnSpacing: 4
+                    rowSpacing: 4
+                    Repeater {
+                        model: pads.padViewDeckModeSelect.padViews.length
+                        delegate: Rectangle { // as Pad.qml draws a pad
+                            id: customTile
+                            required property int index
+                            readonly property var job: pads.scPadTile(index)
+                            function scTr(path) { const p = path ? Planck.getProperty(path) : null; return p && p.translator ? p.translator : null }
+                            readonly property var tOn: scTr(job.on)
+                            readonly property var tActive: scTr(job.active)
+                            readonly property var tColor: scTr(job.color)
+                            readonly property var tName: scTr(job.name)
+                            readonly property bool there: job.text !== "" && (!job.on || !!(tOn && tOn.state))
+                            readonly property bool lit: there && (job.fx ? job.out : !!(tActive && tActive.state))
+                            readonly property color light: tColor ? tColor.color : job.light || Style.surface02Color
+                            objectName: "Deck_Custom_Tile"
+                            Layout.fillWidth: true
+                            implicitHeight: 32
+                            implicitWidth: 160
+                            radius: 4
+                            color: Style.surface02Color
+                            border.width: 2
+                            border.color: there ? Style.alpha(light, 0.6) : Style.surface02Color
+                            Rectangle {
+                                anchors.fill: parent
+                                radius: 4
+                                color: customTile.light
+                                opacity: 0.3
+                                visible: customTile.lit
+                            }
+                            Text {
+                                objectName: "Deck_Custom_Tile_Label"
+                                anchors.fill: parent
+                                anchors.margins: 4
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
+                                elide: Text.ElideMiddle
+                                text: customTile.tName && customTile.tName.string ? customTile.tName.string : customTile.job.text
+                                color: customTile.lit ? Style.font02Color : Style.font01Color
+                                opacity: customTile.there ? 1 : 0.5
+                                font: Style.mainFont(16)
+                            }
+                        }
+                    }
+                }
+            }
+
             GridLayout {
                 id: padsLayout
                 objectName: "Deck_Pads_Layout"
+                visible: pads.scBeatJumpTiles === 0 && !pads.scCustomPads
 
                 columns: isWideLayout ? 8 : 4
                 columnSpacing: 4
@@ -16743,7 +22224,13 @@ def edits(dev: bool):
                         implicitHeight: 32
 
                         required property int index
-                        readonly property PadViewInterface view: pads.padViewDeckModeSelect.padViews[index]
+                        // #511: with Stems FX on, tiles 5-8 of the Stems mode show the parts of tiles 1-4 as "Vocal FX" ...
+                        scFxTile: index > 3 && padsLayout.padViewMode === "STEMS" && typeof root !== "undefined" && !!root.scStemsFxOn
+                            || scFxOut && pads.padViewDeckModeSelect.padViews.length <= 4 // ... four tiles are both: "Vocal FX" while its part is out that way
+                        scFxOut: padsLayout.padViewMode === "STEMS" && typeof root !== "undefined" && !!root.scStemsFxOn && root.scStemsFxIsOut(pads.deckIndex, index % 4 + 1)
+                        readonly property PadViewInterface view: pads.padViewDeckModeSelect.padViews[scFxTile && index > 3 ? index - 4 : index]
+                        scFxTap: pads.padViewDeckModeSelect.padViews.length > 4 && padsLayout.padViewMode === "STEMS" && typeof root !== "undefined" && !!root.scStemsFxOn
+                            ? root.scStemsFxTap(pads.deckIndex) : 0
                         model: view.model
                         padStyle: view.padStyle
                         scDeckIndex: pads.deckIndex
@@ -16755,7 +22242,7 @@ def edits(dev: bool):
 
             RowLayout {
                 objectName: "MixstreamBeatJumpBank" + pads.deckIndex
-                visible: pads.scBeatJumpBank
+                visible: pads.scBeatJumpBank && pads.scBeatJumpTiles < 4 // #533: the tiles above are these four
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 spacing: 4
@@ -16788,8 +22275,64 @@ def edits(dev: bool):
         }
     }
 }'''
+    # #533: choosing a mode on the screen ends Beat Jump on that deck's pads, also the mode Engine already has.
+    scaled[ROOT + "Items/Pads/PadModeSelectDialogue.qml"] = scaled[ROOT + "Items/Pads/PadModeSelectDialogue.qml"] + [(
+        "                                    padModeSelect.padViewDeckModeSelect.padViewMode = model.identifier\n",
+        "                                    const scShown = Planck.getProperty(\"/GUI/Scripted/EngineXBeatJumpDeck\" + padModeSelect.deckIndex)\n"
+        "                                    if (scShown && scShown.translator && scShown.translator.value > 0.25) scShown.translator.value = 0\n"
+        "                                    padModeSelect.padViewDeckModeSelect.padViewMode = model.identifier\n",
+    )]
     scaled[ROOT + "Items/Pads/Pads.qml"].extend([
         ('    required property int deckIndex\n', '''    required property int deckIndex
+    // #533: 0, or how many of pads 1-4 are Beat Jump pads on this deck (the controller engine's mode, not Engine's pad mode).
+    readonly property var pScBeatJumpMode: deckIndex > 0 ? Planck.getProperty("/GUI/Scripted/EngineXBeatJumpDeck" + deckIndex) : null
+    readonly property real scBeatJumpMode: pScBeatJumpMode && pScBeatJumpMode.translator ? pScBeatJumpMode.translator.value : 0
+    readonly property int scBeatJumpTiles: scBeatJumpMode > 0.75 ? 4 : scBeatJumpMode > 0.45 ? 2 : 0
+    // #573: this deck's pads are in the mode "Custom": the tiles say each pad's job.
+    readonly property bool scCustomPads: scBeatJumpMode > 0.3 && scBeatJumpMode < 0.45 && typeof root !== "undefined" && !!root.scCustomPadsNow
+    readonly property int scPadPage: {
+        const p = scCustomPads && padViewDeckModeSelect.padViews.length <= 4 ? Planck.getProperty("/Engine/Deck" + deckIndex + "/Pads/IndexOffset") : null
+        return p && p.translator && p.translator.unnormalized > 0 ? 4 : 0
+    }
+    readonly property bool scRightDeck: ["ActiveDeck", "PassiveDeck"].some(function (n) {
+        const p = Planck.getProperty("/GUI/Decks/DeckRight/" + n)
+        return !!p && !!p.translator && p.translator.string === String(deckIndex)
+    })
+    function scPadTile(index) { // the text, and the deck's commands that say how it stands
+        const job = root.scCustomPadsNow[(scRightDeck ? 8 : 0) + scPadPage + index] || "NONE", deck = "/Engine/Deck" + deckIndex + "/", track = deck + "Track/"
+        const at = job.lastIndexOf("_"), what = job.slice(at + 1), t = root.scT, find = function (path, end, count) {
+            for (let k = 1; k <= count; k++) { const p = Planck.getProperty(path + k + end); if (p && p.translator && p.translator.string === what) return k }
+            return 0
+        }
+        if (job.indexOf("CUE") === 0) {
+            const n = job.slice(3), cue = track + "QuickCue" + n
+            return { text: "Cue " + n, name: cue + "Name", on: cue + "Exists", color: cue + "Color", active: cue }
+        }
+        if (job.indexOf("LOOP_") === 0) {
+            const k = find(track + "AutoLoopLabel", "", 12)
+            return k ? { text: "Loop " + what, active: track + "SetAutoLoopState" + k, light: "#ffffff" } : { text: "" }
+        }
+        if (job.indexOf("ROLL_") === 0) {
+            const k = find(track + "Loop/QuickLoop", "Label", 8), roll = track + "Loop/QuickLoop" + k
+            return k ? { text: "Roll " + what, active: roll, color: roll + "Color" } : { text: "" }
+        }
+        if (job.indexOf("JUMP_") === 0) {
+            const back = job.indexOf("JUMP_BACK") === 0, own = job === "JUMP_BACK" || job === "JUMP_FWD"
+            return { text: t(back ? "Jump −" : "Jump +") + (own ? "" : " " + what), light: back ? "#4b88e1" : "#47c957" }
+        }
+        if (job === "STEM_ACAPELLA" || job === "STEM_INSTRUMENTAL")
+            return { text: t(what === "ACAPELLA" ? "Vocal only" : "No vocal"), on: deck + "Stems/VocalState", active: deck + "Stems/" + (what === "ACAPELLA" ? "Acapella" : "Instrumental") + "State", light: "#1571e2" }
+        if (job.indexOf("STEM") === 0) {
+            const part = { VOCAL: "Vocal", MELODY: "Melody", BASS: "Bass", DRUMS: "Drums" }[what], fx = job.indexOf("STEMFX_") === 0
+            const own = fx ? Planck.getProperty(deck + "Stems/" + part + "Fx") : null, end = own && own.translator ? "Fx" : "", path = deck + "Stems/" + part + end
+            if (fx && !end && !root.scStemsFxOn) return { text: "" }
+            const out = !end && root.scStemsFxOn && root.scStemsFxIsOut(deckIndex, ["VOCAL", "MELODY", "BASS", "DRUMS"].indexOf(what) + 1)
+            if (fx && !end || out && padViewDeckModeSelect.padViews.length <= 4) // EngineX's Stems FX (#511): as Pad.qml shows it in the Stems mode
+                return { text: part + " FX", on: path + "State", fx: true, out: out, light: out ? "#f4d338" : Qt.darker("#f4d338", 2.1) }
+            return { text: part + (fx ? " FX" : ""), on: path + "State", color: path + "Color", active: path + "BackgroundActive" }
+        }
+        return { text: "" }
+    }
     readonly property bool scMixstream: Config.audio.fx.hasNHFx
     readonly property bool scBeatJumpBank: scMixstream && Config.audio.deck.hasBeatJump && typeof root !== "undefined" && !!root.scBeatJumpPads
     function scJump(action) {
@@ -16806,6 +22349,11 @@ def edits(dev: bool):
         '    objectName: "Global Assignment Config"\n',
         '    id: scGlobalConfig\n'
         '    objectName: "Global Assignment Config"\n'
+        '    // #553: the screen wants to know that SHIFT is held.\n'
+        '    onShiftChanged: {\n'
+        '        const p = Planck.getProperty("/GUI/Scripted/EngineXShift")\n'
+        '        if (p && p.translator && p.translator.state !== shift) p.translator.state = shift\n'
+        '    }\n'
         '    property bool scHotCueParameterStems: false\n'
         '    property var pHotCueParameterStems: Planck.getProperty("/GUI/Scripted/EngineXHotCueParameterStems")\n'
         '    property var scParameterState: ({})\n'
@@ -16842,6 +22390,21 @@ def edits(dev: bool):
         '    onScPadBrightnessSignalChanged: scSyncPadBrightnessFromState()\n'
         '    property bool scSwapLoopOrder: false\n'
         '    property bool scPitchBendBeatJump: false\n'
+        '    // Both from the GUI at once (/GUI/Scripted/EngineXKnobs, see scSyncKnobs there); the 10 s poll below only until it has spoken.\n'
+        '    property var pKnobs: Planck.getProperty("/GUI/Scripted/EngineXKnobs")\n'
+        '    property bool scKnobsLive: false\n'
+        '    readonly property real scKnobsSignal: pKnobs && pKnobs.translator ? pKnobs.translator.value : 0\n'
+        '    onScKnobsSignalChanged: scSyncKnobsFromState()\n'
+        '    function scSyncKnobsFromState() {\n'
+        '        if (!scGlobalConfig.pKnobs || !scGlobalConfig.pKnobs.translator)\n'
+        '            scGlobalConfig.pKnobs = Planck.getProperty("/GUI/Scripted/EngineXKnobs")\n'
+        '        const t = scGlobalConfig.pKnobs && scGlobalConfig.pKnobs.translator\n'
+        '        const code = t ? Math.round(t.value * 8) - 1 : -1\n'
+        '        if (code < 0) return\n'
+        '        scGlobalConfig.scKnobsLive = true\n'
+        '        scGlobalConfig.scSwapLoopOrder = (code & 1) !== 0\n'
+        '        scGlobalConfig.scPitchBendBeatJump = (code & 2) !== 0\n'
+        '    }\n'
         '    property bool scFineTempoMode: false\n'
         '    property int scFineTempoRange: 4\n'
         '    readonly property bool scFineTempoSupported: typeof Config !== "undefined" && Config && Config.audio && Config.audio.fx && Config.audio.fx.hasNHFx !== undefined ? !!Config.audio.fx.hasNHFx : (typeof Config !== "undefined" && Config && Config.device ? ["NH08", "NH08S", "NH10"].indexOf(String(Config.device.name)) >= 0 : false)\n'
@@ -16995,6 +22558,51 @@ def edits(dev: bool):
         '        const v = t ? t.value : 0\n'
         '        if (v !== scGlobalConfig.scBeatJumpPadsState) scGlobalConfig.scBeatJumpPadsState = v\n'
         '    }\n'
+        '    property var pStemsFx: Planck.getProperty("/GUI/Scripted/EngineXStemsFx")\n'
+        '    readonly property bool scStemsFx: !!(pStemsFx && pStemsFx.translator && pStemsFx.translator.state)\n'
+        '    // #511: the colour Engine has for the pads of its own Stems FX (the 64-bit models), full while the part is out through the pad, else as Engine\n'
+        '    // darkens it: QColor::darker(210). A part, 1-4, is the pad it has in the Stems mode. Which ones are out that way: scStemsFxBack in main.qml.\n'
+        '    readonly property color scStemsFxColor: "#F4D338"\n'
+        '    property var pStemsFxOut: [1, 2, 3, 4].map(n => Planck.getProperty("/GUI/Scripted/EngineXStemsFxOut" + n))\n'
+        '    function scStemsFxMask(deckPath) {\n'
+        '        const p = pStemsFxOut[[2, 4, 8, 16].indexOf(scBeatJumpBit(deckPath))]\n'
+        '        return p && p.translator ? p.translator : null\n'
+        '    }\n'
+        '    property var pStemsFxTap: [1, 2, 3, 4].map(n => Planck.getProperty("/GUI/Scripted/EngineXStemsFxTap" + n))\n'
+        '    function scStemsFxTap(deckPath, part) { // before a press on the FX pad: scStemsFxTap in main.qml\n'
+        '        const p = pStemsFxTap[[2, 4, 8, 16].indexOf(scBeatJumpBit(deckPath))], t = p && p.translator\n'
+        '        if (t) t.value = (part + (Math.round(t.value * 16) < 8 ? 8 : 0)) / 16\n'
+        '    }\n'
+        '    function scStemsFxPadPart(deck, index, job) { // the part of an FX pad, 0: it is another pad\n'
+        '        if (job) return job.fx ? job.part : 0\n'
+        '        return scStemsFx && deck.padsModeIsStems && index > 3 ? index - 3 : 0\n'
+        '    }\n'
+        '    function scStemsFxIsOut(deckPath, part) {\n'
+        '        const t = part > 0 ? scStemsFxMask(deckPath) : null\n'
+        '        return !!t && (Math.round(t.value * 16) >> (part - 1) & 1) === 1\n'
+        '    }\n'
+        '    function scStemsFxPlays(deckPath, part) {\n'
+        '        const t = scPadTranslator(deckPath + "Stems/" + ["Vocal", "Melody", "Bass", "Drums"][part - 1] + "BackgroundActive")\n'
+        '        return !!t && t.state\n'
+        '    }\n'
+        '    function scStemsFxWent(deckPath, part, played) { // after a press on the FX pad: `played` is how the part was before it\n'
+        '        const t = scStemsFxMask(deckPath)\n'
+        '        if (!t) return\n'
+        '        const was = Math.round(t.value * 16), bit = 1 << (part - 1), next = played && !scStemsFxPlays(deckPath, part) ? was | bit : was & ~bit\n'
+        '        if (next !== was) t.value = next / 16\n'
+        '    }\n'
+        '    // #582: a Parameter button in the Stems pad mode is Engine\'s Acapella or Instrumental. With Shift the parts it takes out leave one echo (hook_sfx_arm\n'
+        '    // and sfx_arrow), as on the 64-bit models. The lights of all four FX pads are set here: a part can go out and come back before the screen has\n'
+        '    // seen it (scStemsFxBack in main.qml). False: Stems FX Pads are off.\n'
+        '    function scStemsFxArrow(deckPath, all) {\n'
+        '        const arm = scStemsFx ? scPadTranslator(deckPath + "Stems/AcapellaEcho") : null, echo = scGlobalConfig.shift\n'
+        '        if (!arm || !all) return false\n'
+        '        const played = [1, 2, 3, 4].map(part => scStemsFxPlays(deckPath, part))\n'
+        '        if (echo) arm.state = true\n'
+        '        all.state = true\n'
+        '        played.forEach((was, i) => { if (was || scStemsFxPlays(deckPath, i + 1)) scStemsFxWent(deckPath, i + 1, was && echo) })\n'
+        '        return true\n'
+        '    }\n'
         '    property var pRestoreBpm: Planck.getProperty("/GUI/Scripted/EngineXRestoreBpm")\n'
         '    readonly property bool scRestoreBpmOnUnsync: !!(pRestoreBpm && pRestoreBpm.translator && pRestoreBpm.translator.state)\n'
         '    property int scBpmDecimals: 2\n'
@@ -17020,7 +22628,7 @@ def edits(dev: bool):
         '        if (!diff) for (let i = 0; i < 4; i++) if (scGlobalConfig.scMixstreamFx[i] !== next[i]) { diff = true; break }\n'
         '        if (diff) scGlobalConfig.scMixstreamFx = next\n'
         '    }\n'
-        '    readonly property var scPadModeSlotAll: ["Default", "CUES", "LOOPS", "AUTO", "ROLL", "SLICER", "FIXED", "SAMPLER", "STEMS", "BEAT_JUMP"]\n'
+        '    readonly property var scPadModeSlotAll: ["Default", "CUES", "LOOPS", "AUTO", "ROLL", "SLICER", "FIXED", "SAMPLER", "STEMS", "BEAT_JUMP", "CUSTOM"]\n'
         '    property var scPadModeSlots: ["Default", "Default", "Default", "Default"]\n'
         '    property var pPadModeSlots: [0, 1, 2, 3].map(i => Planck.getProperty("/GUI/Scripted/EngineXPadModeSlot" + i))\n'
         '    property int scCustomBeatJumpDecks: 0\n'
@@ -17034,6 +22642,170 @@ def edits(dev: bool):
         '        const m = scPadModeSlots[idx]\n'
         '        return (m && scPadModeSlotAll.indexOf(m) >= 0) ? m : "Default"\n'
         '    }\n'
+        '    // #573, the pad mode "Custom". Engine\'s pads are only names for commands of the deck: pad 3 of the Hot Cue mode is Track/QuickCue3, with Shift\n'
+        '    // Track/DeleteQuickCue3. A pad of this mode is one for the commands and the lights its job has in the job\'s own mode (scPadJobOf). The deck\n'
+        '    // stays in Engine\'s Hot Cue mode meanwhile; on four pads Engine\'s page (Pads/IndexOffset) is the page of pads 1-4 and 5-8.\n'
+        '    readonly property var scPadJobAll: [].concat(["NONE"], [1, 2, 3, 4, 5, 6, 7, 8].map(n => "CUE" + n), ["1/32", "1/16", "1/8", "1/4", "1/2", "1", "2", "4", "8", "16", "32", "64"].map(n => "LOOP_" + n), ["1/32", "1/16", "1/8", "1/4T", "1/4", "1/2T", "1/2", "1T", "1", "2", "4"].map(n => "ROLL_" + n), ["JUMP_BACK", "JUMP_FWD"], ["1/32", "1/16", "1/8", "1/4", "1/2", "1", "2", "4", "8", "16", "32", "64"].map(n => "JUMP_BACK_" + n), ["1/32", "1/16", "1/8", "1/4", "1/2", "1", "2", "4", "8", "16", "32", "64"].map(n => "JUMP_FWD_" + n), ["VOCAL", "MELODY", "BASS", "DRUMS", "ACAPELLA", "INSTRUMENTAL"].map(n => "STEM_" + n), ["VOCAL", "MELODY", "BASS", "DRUMS"].map(n => "STEMFX_" + n))\n'
+        '    property var scCustomPads: [] // 8 jobs of the left deck and 8 of the right one\n'
+        '    property var pCustomPads: []\n'
+        '    property int scCustomPadDecks: 0 // bit n: deck n is in the mode\n'
+        '    readonly property bool scHasCustomPads: !!scPadModeSlots && scPadModeSlots.indexOf("CUSTOM") >= 0\n'
+        '    onScHasCustomPadsChanged: { if (scHasCustomPads) scSyncCustomPadsFromState(); else scCustomPadDecks = 0 }\n'
+        '    onScCustomPadDecksChanged: scBeatJumpShow()\n'
+        '    function scIsCustomPads(deckPath) { return scCustomPadDecks !== 0 && (scCustomPadDecks & scBeatJumpBit(deckPath)) !== 0 }\n'
+        '    function scSetCustomPads(deckPath, on) {\n'
+        '        const bit = scBeatJumpBit(deckPath)\n'
+        '        if (on) {\n'
+        '            scBeatJumpDecks &= ~bit\n'
+        '            scCustomBeatJumpDecks &= ~bit\n'
+        '        } else if (scCustomPadDecks & bit && scStemsFx) { // as when the Stems mode is left: no echo goes on\n'
+        '            const end = Planck.getProperty(deckPath + "Stems/InstrumentalEcho")\n'
+        '            if (end && end.translator && scCustomPads.some(job => job.indexOf("STEMFX_") === 0)) end.translator.state = true\n'
+        '        }\n'
+        '        const next = on ? (scCustomPadDecks | bit) : (scCustomPadDecks & ~bit)\n'
+        '        if (next !== scCustomPadDecks) scCustomPadDecks = next\n'
+        '    }\n'
+        '    function scSyncCustomPadsFromState() {\n'
+        '        if (!scHasCustomPads) return\n'
+        '        if (scGlobalConfig.pCustomPads.length !== 16) {\n'
+        '            const p = []\n'
+        '            for (let i = 0; i < 16; i++) {\n'
+        '                const one = Planck.getProperty("/GUI/Scripted/EngineXCustomPad" + i)\n'
+        '                if (!one || !one.translator) return // not there yet, or Ultra, whose page has none: then the 10 s poll brings the jobs\n'
+        '                p.push(one)\n'
+        '            }\n'
+        '            scGlobalConfig.pCustomPads = p\n'
+        '        }\n'
+        '        scTakeCustomPads(scGlobalConfig.pCustomPads.map(p => scPadJobAll[Math.round(p.translator.value * 128) - 1]))\n'
+        '    }\n'
+        '    function scTakeCustomPads(list) {\n'
+        '        if (list.length === 16 && list.every(x => scPadJobAll.indexOf(x) >= 0) && list.join() !== scCustomPads.join()) scCustomPads = list\n'
+        '    }\n'
+        '    function scCustomToken(deckName, place) { return scCustomPads[(deckName === "Right" ? 8 : 0) + place] || "NONE" }\n'
+        '    function scCustomPage2(deckName) { return [4, 5, 6, 7].some(i => scCustomToken(deckName, i) !== "NONE") }\n'
+        '    function scPadJob(deck, padIndex) { // what pad 1-8 does now, or null: the deck is not in this mode\n'
+        '        if (!scIsCustomPads(deck.activeDeckPath)) return null\n'
+        '        const page = Config.device.hardwarePadsCount <= 4 && deck.padIndexOffset > 0 ? 4 : 0\n'
+        '        return scPadJobOf(scCustomToken(deck.name, padIndex - 1 + page), deck.activeDeckPath)\n'
+        '    }\n'
+        '    function scPadLength(path, end, count, length) { // Engine\'s number for a length: Hide Roll Triplets changes the rolls\'\n'
+        '        for (let k = 1; k <= count; k++) {\n'
+        '            const p = Planck.getProperty(path + k + end)\n'
+        '            if (p && p.translator && p.translator.string === length) return k\n'
+        '        }\n'
+        '        return 0\n'
+        '    }\n'
+        '    function scPadJobOf(token, deckPath) {\n'
+        '        const track = deckPath + "Track/", at = token.lastIndexOf("_"), kind = at < 0 ? token : token.slice(0, at), what = token.slice(at + 1)\n'
+        '        const job = { mode: "NONE", slot: 0, action: "", shift: "", state: "", color: "", active: "", label: "", enabled: "", jump: "", length: 0, fx: false, shiftFx: false, part: 0, light: "", text: "" }\n'
+        '        if (token.indexOf("CUE") === 0) {\n'
+        '            const cue = track + "QuickCue" + token.slice(3)\n'
+        '            job.mode = "CUES"\n'
+        '            job.slot = Number(token.slice(3))\n'
+        '            job.action = cue\n'
+        '            job.shift = track + "DeleteQuickCue" + job.slot\n'
+        '            job.state = cue + "Exists"\n'
+        '            job.color = cue + "Color"\n'
+        '            job.label = cue + "Name"\n'
+        '            job.text = "CUE " + job.slot\n'
+        '        } else if (kind === "LOOP") {\n'
+        '            const k = scPadLength(track + "AutoLoopLabel", "", 12, what)\n'
+        '            if (!k) return job\n'
+        '            job.mode = "AUTO"\n'
+        '            job.action = track + "SetAutoLoop" + k\n'
+        '            job.state = job.active = track + "SetAutoLoopState" + k\n'
+        '            job.text = "LOOP " + what\n'
+        '        } else if (kind === "ROLL") {\n'
+        '            const k = scPadLength(track + "Loop/QuickLoop", "Label", 8, what)\n'
+        '            if (!k) return job\n'
+        '            job.mode = "ROLL"\n'
+        '            job.action = job.shift = track + "Loop/QuickLoop" + k\n'
+        '            job.color = job.action + "Color"\n'
+        '            job.enabled = track + "Loop/PadsEnabled"\n'
+        '            job.text = "ROLL " + what\n'
+        '        } else if (token.indexOf("JUMP_") === 0) {\n'
+        '            job.mode = "JUMP"\n'
+        '            job.jump = token.indexOf("JUMP_BACK") === 0 ? "JumpBack" : "JumpForward"\n'
+        '            job.length = kind === "JUMP" ? 0 : ["1/32", "1/16", "1/8", "1/4", "1/2", "1", "2", "4", "8", "16", "32", "64"].indexOf(what) + 1\n'
+        '            job.text = "JUMP " + (job.jump === "JumpBack" ? "-" : "+") + (job.length ? what : "")\n'
+        '        } else if (token === "STEM_ACAPELLA" || token === "STEM_INSTRUMENTAL") { // the Parameter buttons have these in the Stems mode\n'
+        '            const all = deckPath + "Stems/" + (what === "ACAPELLA" ? "Acapella" : "Instrumental")\n'
+        '            job.mode = "STEMS"\n'
+        '            job.action = all\n'
+        '            job.state = deckPath + "Stems/VocalState" // the song has Stems\n'
+        '            job.active = all + "State"\n'
+        '            job.light = "#1571e2" // the colour Engine has for a part: full while it is on\n'
+        '            job.text = what === "ACAPELLA" ? "VOCAL ONLY" : "NO VOCAL"\n'
+        '        } else if (kind === "STEM" || kind === "STEMFX") {\n'
+        '            const part = deckPath + "Stems/" + { VOCAL: "Vocal", MELODY: "Melody", BASS: "Bass", DRUMS: "Drums" }[what]\n'
+        '            const own = kind === "STEMFX" ? Planck.getProperty(part + "Fx") : null // Engine\'s own Stems FX: the 64-bit models\n'
+        '            const fx = own && own.translator ? "Fx" : ""\n'
+        '            if (kind === "STEMFX" && !fx && !scStemsFx) return job\n'
+        '            job.mode = "STEMS"\n'
+        '            job.fx = kind === "STEMFX" && !fx // EngineX\'s (#511)\n'
+        '            job.part = ["VOCAL", "MELODY", "BASS", "DRUMS"].indexOf(what) + 1\n'
+        '            job.action = part + fx\n'
+        '            if (kind === "STEM" && scStemsFx && Config.device.hardwarePadsCount <= 4) { // Shift + a Stems pad of a four-pad deck is its Stems FX (#511)\n'
+        '                job.shift = part\n'
+        '                job.shiftFx = true\n'
+        '            }\n'
+        '            job.state = part + fx + "State"\n'
+        '            job.color = part + fx + "Color"\n'
+        '            job.active = part + fx + "BackgroundActive"\n'
+        '            job.label = part + fx + "Label"\n'
+        '            job.text = what\n'
+        '        }\n'
+        '        return job\n'
+        '    }\n'
+        '    function scPadTranslator(path) {\n'
+        '        const p = path ? Planck.getProperty(path) : null\n'
+        '        return p && p.translator ? p.translator : null\n'
+        '    }\n'
+        '    // A press on a pad of this mode. `out` is the pad\'s own ActionOutput, which finds what it holds again when the pad comes up, whatever the mode,\n'
+        '    // the layer or the song is by then. True: there is something to let go.\n'
+        '    function scPadJobPress(job, deckPath, out, channel, value, timestamp) {\n'
+        '        const enabled = scPadTranslator(job.enabled)\n'
+        '        if (enabled && !enabled.state) return false\n'
+        '        let path = scGlobalConfig.shift ? job.shift : job.action, fxPart = 0\n'
+        '        if (scGlobalConfig.leftParameter) {\n'
+        '            path = job.mode === "CUES" ? deckPath + "Track/LoopRegion" + job.slot + "ActiveOnLoad" : ""\n'
+        '        } else if (!scGlobalConfig.shift && job.jump) {\n'
+        '            const go = scPadTranslator(deckPath + "Track/BeatJump/" + job.jump), size = scPadTranslator(deckPath + "Track/BeatJump/BeatJumpIndex")\n'
+        '            if (!go || go.editable === false || (job.length && !size)) return false\n'
+        '            const own = size ? size.index : 0 // the length the DJ has set on this deck\n'
+        '            if (job.length) size.index = job.length - 1\n'
+        '            go.state = true\n'
+        '            if (job.length) size.index = own\n'
+        '            return false\n'
+        '        } else if (!scGlobalConfig.shift && job.mode === "CUES" && scPadCueIsLoop(deckPath, job.slot)) {\n'
+        '            const loop = scPadTranslator(deckPath + "Track/LoopRegionActivate" + job.slot)\n'
+        '            if (loop) loop.trigger()\n'
+        '            return false\n'
+        '        } else if (scGlobalConfig.shift ? job.shiftFx : job.fx) {\n'
+        '            const arm = scPadTranslator(deckPath + "Stems/AcapellaEcho")\n'
+        '            if (!arm) return false\n'
+        '            arm.state = true // tells the hook that the next press is an FX pad\'s (hook_sfx_arm)\n'
+        '            fxPart = job.part\n'
+        '        }\n'
+        '        if (!path) return false\n'
+        '        out.path = path\n'
+        '        const played = fxPart > 0 && scStemsFxPlays(deckPath, fxPart)\n'
+        '        out.press.setValue(channel, value, true, timestamp)\n'
+        '        if (fxPart) scStemsFxWent(deckPath, fxPart, played)\n'
+        '        return true\n'
+        '    }\n'
+        '    function scPadJobRelease(out, channel, assignmentEnabled, timestamp) {\n'
+        '        out.press.setValue(channel, 0, assignmentEnabled, timestamp)\n'
+        '        const t = scPadTranslator(out.path)\n'
+        '        if (t && t.valueType === "HoldAction" && t.state) t.value = 0 // it could not be written, as when the song was taken off the deck\n'
+        '    }\n'
+        '    function scPadCueIsLoop(deckPath, slot) { // a hot cue with a saved loop at the same place: the pad starts the loop\n'
+        '        const track = deckPath + "Track/"\n'
+        '        const exists = scPadTranslator(track + "QuickCue" + slot + "Exists"), filled = scPadTranslator(track + "LoopRegionFilled" + slot)\n'
+        '        if (!exists || !exists.state || !filled || !filled.state) return false\n'
+        '        const cue = scPadTranslator(track + "QuickCue" + slot + "Position"), loop = scPadTranslator(track + "LoopRegionInPosition" + slot)\n'
+        '        return !!cue && !!loop && Math.abs(cue.value - loop.value) <= 512\n'
+        '    }\n'
         '    function scIsCustomBeatJump(deckPath) {\n'
         '        const bit = scBeatJumpBit(deckPath)\n'
         '        return bit !== 0 && (scCustomBeatJumpDecks & bit) !== 0\n'
@@ -17043,6 +22815,39 @@ def edits(dev: bool):
         '        const next = on ? (scCustomBeatJumpDecks | bit) : (scCustomBeatJumpDecks & ~bit)\n'
         '        if (next !== scCustomBeatJumpDecks) scCustomBeatJumpDecks = next\n'
         '    }\n'
+        '    // #533: the on-screen pads show Engine\'s own pad mode, which Beat Jump does not change. Each deck\'s mode goes to the\n'
+        '    // screen (1: pads 1-4 jump, halve and double; 0.5: Shift + LOOP, pads 1 and 2 jump; 0.375: Custom, #573). A mode chosen on the screen\n'
+        '    // writes 0 there, also when it is the mode Engine already has, which changes no padsMode here.\n'
+        '    property var pBeatJumpShow: [1, 2, 3, 4].map(n => Planck.getProperty("/GUI/Scripted/EngineXBeatJumpDeck" + n))\n'
+        '    property var scBeatJumpShown: [0, 0, 0, 0]\n'
+        '    function scBeatJumpShow() {\n'
+        '        for (let n = 1; n <= 4; n++) {\n'
+        '            const custom = (scCustomBeatJumpDecks & (1 << n)) !== 0\n'
+        '            const v = custom ? 1.0 : scBeatJumpPads && (scBeatJumpDecks & (1 << n)) !== 0 ? 0.5 : scCustomPadDecks & (1 << n) ? 0.375 : 0.0\n'
+        '            if (!scGlobalConfig.pBeatJumpShow[n - 1] || !scGlobalConfig.pBeatJumpShow[n - 1].translator) {\n'
+        '                const next = scGlobalConfig.pBeatJumpShow.slice()\n'
+        '                next[n - 1] = Planck.getProperty("/GUI/Scripted/EngineXBeatJumpDeck" + n)\n'
+        '                scGlobalConfig.pBeatJumpShow = next\n'
+        '            }\n'
+        '            const t = scGlobalConfig.pBeatJumpShow[n - 1] && scGlobalConfig.pBeatJumpShow[n - 1].translator\n'
+        '            if (t) t.value = v\n'
+        '        }\n'
+        '    }\n'
+        '    readonly property string scBeatJumpSeen: pBeatJumpShow.map(p => p && p.translator && p.translator.value > 0.25 ? 1 : 0).join("")\n'
+        '    onScBeatJumpSeenChanged: {\n'
+        '        const seen = scBeatJumpSeen.split("").map(Number)\n'
+        '        for (let n = 1; n <= 4; n++) {\n'
+        '            if (scBeatJumpShown[n - 1] && !seen[n - 1]) {\n'
+        '                scCustomBeatJumpDecks &= ~(1 << n)\n'
+        '                scBeatJumpDecks &= ~(1 << n)\n'
+        '                scCustomPadDecks &= ~(1 << n)\n'
+        '            }\n'
+        '        }\n'
+        '        scBeatJumpShown = seen\n'
+        '    }\n'
+        '    Component.onCompleted: scBeatJumpShow()\n'
+        '    onScBeatJumpDecksChanged: scBeatJumpShow()\n'
+        '    onScCustomBeatJumpDecksChanged: scBeatJumpShow()\n'
         '    function scSyncPadModeSlotsFromState() {\n'
         '        if (!scGlobalConfig.pPadModeSlots || scGlobalConfig.pPadModeSlots.length < 4)\n'
         '            scGlobalConfig.pPadModeSlots = [0, 1, 2, 3].map(i => Planck.getProperty("/GUI/Scripted/EngineXPadModeSlot" + i))\n'
@@ -17073,6 +22878,17 @@ def edits(dev: bool):
         '    property var pBpmDecimals: Planck.getProperty("/GUI/Scripted/EngineXBpmDecimals")\n'
         '    property var pSyncGuardPct: Planck.getProperty("/GUI/Scripted/EngineXSyncGuardPct")\n'
         '    property var pLiveStemsMask: Planck.getProperty("/GUI/Scripted/EngineXLiveStemsMask")\n'
+        # #506: a control record holds the deck (scDvsTellHold in EmbeddedMain.qml). The page makes these after this file is read.
+        '    property var pRecordHolds: []\n'
+        '    function scFindRecordHolds() {\n'
+        '        if (scGlobalConfig.pRecordHolds.length === 4) return\n'
+        '        const p = [1, 2, 3, 4].map(d => Planck.getProperty("/GUI/Scripted/EngineXRecordHolds" + d))\n'
+        '        if (p.every(x => x && x.translator)) scGlobalConfig.pRecordHolds = p\n'
+        '    }\n'
+        '    function scRecordHolds(deck) {\n'
+        '        const p = scGlobalConfig.pRecordHolds[parseInt(deck) - 1]\n'
+        '        return !!(p && p.translator && p.translator.state)\n'
+        '    }\n'
         '    property int scLiveStemsMask: 0\n'
         '    function scSyncLiveStemsMaskFromState() {\n'
         '        if (!scGlobalConfig.pLiveStemsMask || !scGlobalConfig.pLiveStemsMask.translator)\n'
@@ -17172,6 +22988,12 @@ def edits(dev: bool):
         '            scGlobalConfig.pReverseJogReady = Planck.getProperty("/GUI/Scripted/EngineXJogInvertReady")\n'
         '        if (!scGlobalConfig.pPerfLibVisible || !scGlobalConfig.pPerfLibVisible.translator)\n'
         '            scGlobalConfig.pPerfLibVisible = Planck.getProperty("/GUI/Scripted/EngineXPerfLibVisible")\n'
+        '        if (!scGlobalConfig.pStemsFx || !scGlobalConfig.pStemsFx.translator)\n'
+        '            scGlobalConfig.pStemsFx = Planck.getProperty("/GUI/Scripted/EngineXStemsFx")\n'
+        '        if (scGlobalConfig.scStemsFx && !scGlobalConfig.pStemsFxOut.every(p => p && p.translator))\n'
+        '            scGlobalConfig.pStemsFxOut = [1, 2, 3, 4].map(n => Planck.getProperty("/GUI/Scripted/EngineXStemsFxOut" + n))\n'
+        '        if (scGlobalConfig.scStemsFx && !scGlobalConfig.pStemsFxTap.every(p => p && p.translator))\n'
+        '            scGlobalConfig.pStemsFxTap = [1, 2, 3, 4].map(n => Planck.getProperty("/GUI/Scripted/EngineXStemsFxTap" + n))\n'
         '        if (!scGlobalConfig.pRestoreBpm || !scGlobalConfig.pRestoreBpm.translator)\n'
         '            scGlobalConfig.pRestoreBpm = Planck.getProperty("/GUI/Scripted/EngineXRestoreBpm")\n'
         '        const ready = !!(scGlobalConfig.pReverseJogReady && scGlobalConfig.pReverseJogReady.translator && scGlobalConfig.pReverseJogReady.translator.state)\n'
@@ -17186,16 +23008,19 @@ def edits(dev: bool):
         '            scGlobalConfig.scSyncReverseJogFromState()\n'
         '            scGlobalConfig.scSyncPadBrightnessFromState()\n'
         '            scGlobalConfig.scSyncBeatJumpPadsFromState()\n'
+        '            scGlobalConfig.scSyncKnobsFromState()\n'
         '            scGlobalConfig.scSyncMixstreamFxFromState()\n'
         '            scGlobalConfig.scSyncPadModeSlotsFromState()\n'
+        '            scGlobalConfig.scSyncCustomPadsFromState()\n'
         '            scGlobalConfig.scSyncLiveStemsMaskFromState()\n'
+        '            scGlobalConfig.scFindRecordHolds()\n'
         '        }\n'
         '    }\n'
         '    Timer {\n'
         '        interval: 10000; running: true; repeat: true; triggeredOnStart: true\n'
         '        onTriggered: {\n'
         '            if (!scGlobalConfig.scPollXhr) {\n'
-        '                const x = new XMLHttpRequest()\n'
+        '                const x = new XMLHttpRequest() // kept: one object for good\n'
         '                x.onreadystatechange = function() {\n'
         '                    if (x.readyState !== XMLHttpRequest.DONE || x.status !== 200) return\n'
         '                    const dg = String(x.getResponseHeader("X-UI-Digest") || "")\n'
@@ -17205,10 +23030,10 @@ def edits(dev: bool):
         '                        if (dg) scGlobalConfig.scPollDigest = dg\n'
         '                        const n = parseInt(j.ledBrightness)\n'
         '                        if (!scGlobalConfig.scPadBrightnessLive && n >= 20 && n <= 100) scGlobalConfig.scPadBrightness = n / 100\n'
-        '                        scGlobalConfig.scSwapLoopOrder = !!j.swapLoopOrder\n'
+        '                        if (!scGlobalConfig.scKnobsLive) scGlobalConfig.scSwapLoopOrder = !!j.swapLoopOrder\n'
         '                        scGlobalConfig.scReverseJogLeft = !!j.jogInvertLeft\n'
         '                        scGlobalConfig.scReverseJogRight = !!j.jogInvertRight\n'
-        '                        scGlobalConfig.scPitchBendBeatJump = !!j.pitchBendBeatJump\n'
+        '                        if (!scGlobalConfig.scKnobsLive) scGlobalConfig.scPitchBendBeatJump = !!j.pitchBendBeatJump\n'
         '                        scGlobalConfig.scFineTempoMode = !!j.fineTempoMode\n'
         '                        if (j.hotCueParameterStems !== undefined) scGlobalConfig.scHotCueParameterStems = !!j.hotCueParameterStems\n'
         '                        if (j.fineTempoRange !== undefined) { const fr = parseInt(j.fineTempoRange); if (!isNaN(fr) && [1, 2, 4, 6, 8].indexOf(fr) >= 0) scGlobalConfig.scFineTempoRange = fr }\n'
@@ -17221,6 +23046,8 @@ def edits(dev: bool):
         '                        }\n'
         '                        if (Array.isArray(j.mixstreamFx) && j.mixstreamFx.length === 4)\n'
         '                            scGlobalConfig.scMixstreamFx = j.mixstreamFx\n'
+        '                        if (Array.isArray(j.customPads) && j.customPads.length === 16 && !scGlobalConfig.pCustomPads.length)\n'
+        '                            scGlobalConfig.scTakeCustomPads(j.customPads.map((job, i) => j.customPads[j.customPadsSplit ? i : i % 8]))\n'
         '                        if (Array.isArray(j.padModeSlots) && j.padModeSlots.length === 4) {\n'
         '                            scGlobalConfig.scPadModeSlots = j.padModeSlots\n'
         '                            if (j.padModeSlots.indexOf("BEAT_JUMP") < 0 && scGlobalConfig.scCustomBeatJumpDecks !== 0)\n'
@@ -17242,10 +23069,23 @@ def edits(dev: bool):
     ]
     # #213: per-deck jog wheel inversion using stock HighSpeedJogWheelAssignment.invert
     # (and swapped Shift+Jog track-search targets on models with hasTrackSearch).
+    # #506: while a control record holds the deck, neither the touch of its own platter nor the release of it reaches Engine. Only another output does that
+    # (as stock's AutoLoopKnob.qml has two). An ActionOutput keeps the property of its last touch and gives it every release that comes, also while the
+    # assignment is switched off and while its path names another property (real JC11 Engine).
     scaled["ControlSurfaceModules/ControlSurfaceModules/JogWheel.qml"] = [
         ('    readonly property string scratchWheelPath: deckConfig.activeDeckPath + "ExternalScratchWheel"\n',
          '    readonly property string scratchWheelPath: deckConfig.activeDeckPath + "ExternalScratchWheel"\n'
-         '    readonly property bool scReverseJogActive: typeof globalConfig !== "undefined" && globalConfig && globalConfig.scIsReverseJog ? !!globalConfig.scIsReverseJog(deckConfig.name) : false\n'),
+         '    readonly property bool scReverseJogActive: typeof globalConfig !== "undefined" && globalConfig && globalConfig.scIsReverseJog ? !!globalConfig.scIsReverseJog(deckConfig.name) : false\n'
+         '    readonly property bool scRecordHolds: typeof globalConfig !== "undefined" && globalConfig && globalConfig.scRecordHolds ? globalConfig.scRecordHolds(deckConfig.activeDeckIndex) : false\n'
+         '    // The hand went down on the deck of the other layer and comes off here, where a record holds the deck: that other deck is let go.\n'
+         '    function scLetOtherGo() {\n'
+         '        const other = deckConfig.passiveDeckIndex, p = other ? Planck.getProperty("/Engine/Deck%1/ExternalScratchWheelTouch".arg(other)) : null\n'
+         '        if (p && p.translator && p.translator.state && !globalConfig.scRecordHolds(other)) p.translator.state = false\n'
+         '    }\n'),
+        ('        output: ActionOutput {\n            target: PropertyTarget {\n                path: module.scratchWheelPath + "Touch"\n',
+         '        output: module.scRecordHolds ? scNoTouch : scTouch\n'
+         '        readonly property QtObject scNoTouch: QtObject { function setValue(channel, value, assignmentEnabled) { if (!value) module.scLetOtherGo() } }\n'
+         '        readonly property QtObject scTouch: ActionOutput {\n            target: PropertyTarget {\n                path: module.scratchWheelPath + "Touch"\n'),
         ('        master: device\n',
          '        master: device\n        invert: module.scReverseJogActive\n'),
         ('                targetLeft: PropertyTarget {\n                    path: deckConfig.activeDeckTrackPath + "SeekBackward"\n                }\n                targetRight: PropertyTarget {\n                    path: deckConfig.activeDeckTrackPath + "SeekForward"\n                }\n',
@@ -17283,6 +23123,12 @@ def edits(dev: bool):
          '                            return\n'
          '                        }\n',
          ''),
+        # #582: with Shift, and Stems FX Pads on, what it takes out leaves an echo.
+        ('                        } else if (deckConfig.padsModeIsStems) {\n'
+         '                            pStemOverride.translator.state = true\n',
+         '                        } else if (deckConfig.padsModeIsStems) {\n'
+         '                            if (!globalConfig.scStemsFxArrow || !globalConfig.scStemsFxArrow(deckConfig.activeDeckPath, pStemOverride.translator))\n'
+         '                                pStemOverride.translator.state = true\n'),
     ]
     pad_brt = '    scBrightness: typeof globalConfig !== "undefined" && globalConfig && globalConfig.scPadBrightness ? globalConfig.scPadBrightness : 1\n'
     # #197: Allow Stems override pads, Stems Level LED/toggle, and parameter latch when external live stems are active.
@@ -17366,7 +23212,7 @@ def edits(dev: bool):
         ('                        deckConfig.activeDeckTrackPath + "Nudge%1".arg(model.direction)\n',
          '                        deckConfig.activeDeckTrackPath + (module.scBeatJumpActive ? ("BeatJump/" + model.jumpAction) : ("Nudge%1".arg(model.direction)))\n'),
     ]
-    # BPM Decimals = 2 snaps near whole tempos; outside the window keep the stock value.
+    # BPM Decimals = 2 holds whole tempos over a calibrated plateau and ramps continuously between them.
     scaled["ControlSurfaceModules/ControlSurfaceModules/SpeedSlider.qml"] = [
         ('    property bool invert: false\n',
          '''    property bool invert: false
@@ -17392,15 +23238,26 @@ def edits(dev: bool):
 
         if (u === 0.0 || u === 0.5 || u === 1.0) return u
         const delta = B * r
-        const raw = B + (2.0 * u - 1.0) * delta
-        const k = Math.round(raw)
+        const low = B - delta
+        const high = B + delta
+        const raw = Math.max(low, Math.min(high, B + (2.0 * u - 1.0) * delta))
         const snapHalfTravelFraction = 0.05 / (124 * 0.08) // Calibrate at 124 BPM and +/-8%.
         const maxSnapBpm = 0.15 // Keep wide ranges precise even as each fader step grows.
         const threshold = Math.min(maxSnapBpm, snapHalfTravelFraction * delta)
-        if (raw < k - threshold || raw > k + threshold) return u
-        // A snap past the center or an endpoint would reverse at that fixed point.
-        if (u < 0.5 ? (k < B - delta || k > B) : (k < B || k > B + delta)) return u
-        return Math.max(0.0, Math.min(1.0, 0.5 + (k - B) / (2.0 * delta)))
+        const whole = Math.floor(raw)
+        // A fractional center or endpoint splits [whole, whole + 1] and must map to itself.
+        const lo = Math.max(whole, u < 0.5 ? low : B)
+        const hi = Math.min(whole + 1, u < 0.5 ? B : high)
+        const span = hi - lo
+        // Ramp continuously between plateaus so leaving a whole BPM never creates a cliff jump;
+        // keep at least half of even a shortened interval for the ramp (slope <= 2x).
+        const halfSpan = span * 0.5
+        const wLo = lo === whole ? Math.min(threshold, halfSpan) : 0
+        const wHi = hi === whole + 1 ? Math.min(threshold, halfSpan) : 0
+        const start = lo + wLo
+        const end = hi - wHi
+        const target = raw <= start ? lo : raw >= end ? hi : lo + span * (raw - start) / (end - start)
+        return Math.max(0.0, Math.min(1.0, 0.5 + (target - B) / (2.0 * delta)))
     }
 
     // #289: with Restore BPM on Sync Off (globalConfig, from /GUI/Scripted/EngineXRestoreBpm), a synced
@@ -17498,6 +23355,29 @@ def edits(dev: bool):
         ("            cc: module.bassCC\n            output: ValueOutput {\n",
          "            cc: module.bassCC\n" + stem_xform + "            output: ValueOutput {\n"),
     ]
+    # #333: on LINE the mixer hardware of PRIME 4 / PRIME 4+ draws the channel's level meter, and its last lights stayed on when the
+    # channel came back to USB with a silent deck: Engine sends a level when it changes, and to Engine it had not.
+    scaled["ControlSurfaceModules/ControlSurfaceModules/VUMeter.qml"] = [(
+        "        onStateChanged: send()\n",
+        "        onStateChanged: send()\n"
+        "\n"
+        "        // Back from LINE: the level again, for two seconds, as nothing says when the hardware lets go of the lights.\n"
+        "        readonly property bool scLineIn: module.vuMeterType === VUMeterType.Channel && mixerChannelConfig.inLineInMode\n"
+        "        onScLineInChanged: {\n"
+        "            scBackFromLine.left = 5\n"
+        "            scBackFromLine.running = !scLineIn\n"
+        "        }\n"
+        "        Timer {\n"
+        "            id: scBackFromLine\n"
+        "            property int left: 0\n"
+        "            interval: 400\n"
+        "            repeat: true\n"
+        "            onTriggered: {\n"
+        "                ledAssignment.send()\n"
+        "                running = --left > 0\n"
+        "            }\n"
+        "        }\n"
+    )]
     scaled["ControlSurfaceModules/ControlSurfaceModules/PadModeSelect.qml"] = [(
         "    property int ledType: LedType.None\n",
         "    property int ledType: LedType.None\n"
@@ -17505,10 +23385,11 @@ def edits(dev: bool):
         "    // unlit in the colour Engine gives an unselected mode button (LOOP's own while LOOP is unselected).\n"
         "    readonly property bool scBeatJumpOn: typeof globalConfig !== \"undefined\" && !!globalConfig && !!globalConfig.scBeatJumpPads && (globalConfig.scBeatJumpDecks & globalConfig.scBeatJumpBit(deckConfig.activeDeckPath)) !== 0\n"
         "    readonly property bool scCustomBeatJumpOn: typeof globalConfig !== \"undefined\" && !!globalConfig && typeof globalConfig.scIsCustomBeatJump === \"function\" && globalConfig.scIsCustomBeatJump(deckConfig.activeDeckPath)\n"
+        "    readonly property bool scCustomPadsOn: typeof globalConfig !== \"undefined\" && !!globalConfig && typeof globalConfig.scIsCustomPads === \"function\" && globalConfig.scIsCustomPads(deckConfig.activeDeckPath) // #573\n"
         "    readonly property bool scHasCustomPadModes: typeof globalConfig !== \"undefined\" && !!globalConfig && !!globalConfig.scHasCustomPadModes\n"
         "    readonly property int scCustomOwnerIndex: {\n"
         "        if (!scHasCustomPadModes && !scCustomBeatJumpOn) return -1\n"
-        "        const target = scCustomBeatJumpOn ? \"BEAT_JUMP\" : deckConfig.padsMode\n"
+        "        const target = scCustomPadsOn ? \"CUSTOM\" : scCustomBeatJumpOn ? \"BEAT_JUMP\" : deckConfig.padsMode\n"
         "        for (let i = 0; i < 4; i++) {\n"
         "            if (globalConfig.scPadModeSlot(i) === target) return i\n"
         "        }\n"
@@ -17528,6 +23409,13 @@ def edits(dev: bool):
         "    readonly property bool scFourPad: typeof Config !== \"undefined\" && Config && Config.device && Config.device.hardwarePadsCount > 0 && Config.device.hardwarePadsCount <= 4 && !Config.device.hasSWBankButton\n"
         "    readonly property var scPStemmed: typeof deckConfig !== \"undefined\" && deckConfig ? Planck.getProperty((deckConfig.activeDeckTrackPath || (deckConfig.activeDeckPath + \"Track/\")) + \"Stemmed\") : null\n"
         "    readonly property bool scStemsAvailable: !!(scPStemmed && scPStemmed.translator && scPStemmed.translator.state)\n"
+        "    // The deck was in Engine's Hot Cue mode under Custom. The button of that mode would go on to its second mode: Engine is in another one first.\n"
+        "    function scLeaveCustomPads(button) {\n"
+        "        globalConfig.scSetCustomPads(deckConfig.activeDeckPath, false)\n"
+        "        const lit = Planck.getProperty(deckConfig.activeDeckPath + \"PadModeButton\" + button + \"Lit\")\n"
+        "        const other = Planck.getProperty(deckConfig.activeDeckPath + \"PadModeButton\" + (button + 1) % 4 + \"Pressed\")\n"
+        "        if (lit && lit.translator && lit.translator.state && other && other.translator) other.translator.trigger()\n"
+        "    }\n"
         "    function scResetStemsPage() {\n"
         "        if (typeof Config !== \"undefined\" && Config && Config.device && Config.device.hardwarePadsCount > 0 && Config.device.hardwarePadsCount <= 4 && typeof deckConfig !== \"undefined\" && deckConfig && deckConfig.padsModeIsStems && deckConfig.pPadIndexOffset && deckConfig.pPadIndexOffset.translator && deckConfig.padIndexOffset !== 0) {\n"
         "            deckConfig.pPadIndexOffset.translator.unnormalized = 0\n"
@@ -17540,6 +23428,7 @@ def edits(dev: bool):
         "        function onPadsModeChanged() {\n"
         "            if (typeof globalConfig !== \"undefined\" && globalConfig && typeof globalConfig.scSetCustomBeatJump === \"function\")\n"
         "                globalConfig.scSetCustomBeatJump(deckConfig.activeDeckPath, false)\n"
+        "            if (module.scCustomPadsOn && deckConfig.padsMode !== \"CUES\") globalConfig.scSetCustomPads(deckConfig.activeDeckPath, false)\n"
         "            module.scResetStemsPage()\n"
         "        }\n"
         "        function onPadIndexOffsetChanged() { module.scResetStemsPage() }\n"
@@ -17586,10 +23475,12 @@ def edits(dev: bool):
         "                        if (globalConfig.shift) {\n"
         "                            if (model.index === 1 && globalConfig.scBeatJumpPads) {\n"
         "                                if (typeof globalConfig.scSetCustomBeatJump === \"function\") globalConfig.scSetCustomBeatJump(deckConfig.activeDeckPath, false)\n"
+        "                                if (module.scCustomPadsOn) globalConfig.scSetCustomPads(deckConfig.activeDeckPath, false)\n"
         "                                globalConfig.scSetBeatJump(deckConfig.activeDeckPath, true)\n"
         "                                return\n"
         "                            }\n"
         "                            if (module.scCustomBeatJumpOn && typeof globalConfig.scSetCustomBeatJump === \"function\") globalConfig.scSetCustomBeatJump(deckConfig.activeDeckPath, false)\n"
+        "                            if (module.scCustomPadsOn) module.scLeaveCustomPads(model.index)\n"
         "                            Planck.getProperty(\n",
     ), (
         "                        } else {\n"
@@ -17598,9 +23489,23 @@ def edits(dev: bool):
         "                            ).translator.trigger()\n"
         "                        }\n",
         "                        } else {\n"
-        "                            if (module.scBeatJumpOn) globalConfig.scSetBeatJump(deckConfig.activeDeckPath, false)\n"
+        "                            const wasBank = module.scBeatJumpOn\n"
+        "                            if (wasBank) globalConfig.scSetBeatJump(deckConfig.activeDeckPath, false)\n"
         "                            const customMode = (typeof globalConfig !== \"undefined\" && globalConfig && typeof globalConfig.scPadModeSlot === \"function\")\n"
         "                                ? globalConfig.scPadModeSlot(model.index) : \"Default\"\n"
+        "                            const wasCustomPads = !!module.scCustomPadsOn\n"
+        "                            if (customMode === \"CUSTOM\") {\n"
+        "                                const page = deckConfig.pPadIndexOffset && deckConfig.pPadIndexOffset.translator\n"
+        "                                if (wasCustomPads) {\n"
+        "                                    if (page && module.scFourPad && globalConfig.scCustomPage2(deckConfig.name)) page.unnormalized = deckConfig.padIndexOffset > 0 ? 0 : 4\n"
+        "                                    return\n"
+        "                                }\n"
+        "                                if (deckConfig.padsMode !== \"CUES\" && deckConfig.pPadsView && deckConfig.pPadsView.translator) deckConfig.pPadsView.translator.string = \"CUES\"\n"
+        "                                if (page) page.unnormalized = 0\n"
+        "                                globalConfig.scSetCustomPads(deckConfig.activeDeckPath, true)\n"
+        "                                return\n"
+        "                            }\n"
+        "                            if (wasCustomPads) globalConfig.scSetCustomPads(deckConfig.activeDeckPath, false)\n"
         "                            if (customMode !== \"Default\") {\n"
         "                                if (customMode === \"BEAT_JUMP\") {\n"
         "                                    if (typeof globalConfig.scSetCustomBeatJump === \"function\")\n"
@@ -17609,7 +23514,7 @@ def edits(dev: bool):
         "                                }\n"
         "                                if (typeof globalConfig.scSetCustomBeatJump === \"function\")\n"
         "                                    globalConfig.scSetCustomBeatJump(deckConfig.activeDeckPath, false)\n"
-        "                                if (deckConfig.padsMode === customMode && module.scFourPad && customMode !== \"STEMS\") {\n"
+        "                                if (deckConfig.padsMode === customMode && module.scFourPad && customMode !== \"STEMS\" && !wasCustomPads) {\n"
         "                                    if (deckConfig.pPadIndexOffset && deckConfig.pPadIndexOffset.translator) {\n"
         "                                        deckConfig.pPadIndexOffset.translator.unnormalized = deckConfig.padIndexOffset > 0 ? 0 : 4\n"
         "                                    }\n"
@@ -17625,7 +23530,7 @@ def edits(dev: bool):
         "                                }\n"
         "                                return\n"
         "                            }\n"
-        "                            const wasCustomBeatJump = !!module.scCustomBeatJumpOn\n"
+        "                            const wasCustomBeatJump = !!module.scCustomBeatJumpOn || wasCustomPads\n"
         "                            if (wasCustomBeatJump && typeof globalConfig.scSetCustomBeatJump === \"function\")\n"
         "                                globalConfig.scSetCustomBeatJump(deckConfig.activeDeckPath, false)\n"
         "                            const wasCustomOwned = module.scCustomOwnerIndex >= 0\n"
@@ -17664,8 +23569,10 @@ def edits(dev: bool):
         "                            }\n"
         "                            const cppLit = !!(button.pLit && button.pLit.translator && button.pLit.translator.state)\n"
         "                            const prevMode = deckConfig.padsMode\n"
-        "                            const primaryMode = [\"CUES\", \"LOOPS\", \"AUTO\", \"ROLL\"][model.index]\n"
-        "                            if (cppLit && ((wasCustomOwned || wasCustomBeatJump) || (module.scHasCustomPadModes && prevMode && prevMode !== \"STEMS\" && prevMode !== primaryMode))) {\n"
+        "                            // The modes this button has on this unit: SYSTEM ONE has ROLL and LOOPS on its second, PRIME 4 G2 has ROLL and FILTER ROLL on its third.\n"
+        "                            const has = [\"primaryPadModes\", \"secondaryPadModes\"].map(function (k) { return Config.device[k] ? Config.device[k][model.index] : undefined })\n"
+        "                            const ownMode = (has[0] || has[1] ? has : [[\"CUES\", \"LOOPS\", \"AUTO\", \"ROLL\"][model.index]]).indexOf(prevMode) >= 0\n"
+        "                            if (cppLit && ((wasBank || wasCustomOwned || wasCustomBeatJump) || (module.scHasCustomPadModes && prevMode && prevMode !== \"STEMS\" && !ownMode))) {\n"
         "                                const other = (model.index + 1) % 4\n"
         "                                const pOther = Planck.getProperty(`${deckConfig.activeDeckPath}PadModeButton${other}Pressed`)\n"
         "                                if (pOther && pOther.translator) pOther.translator.trigger()\n"
@@ -17685,7 +23592,7 @@ def edits(dev: bool):
     # must stay a no-op in STEMS instead of flipping to blank page 2 and blinking the BANK LED.
     scaled["ControlSurfaceModules/ControlSurfaceModules/private/SWBank.qml"] = [(
         "                if (value > 0.5) {\n",
-        "                if (value > 0.5 && !deckConfig.padsModeIsStems) {\n",
+        "                if (value > 0.5 && !deckConfig.padsModeIsStems && !(globalConfig.scCustomPadDecks && globalConfig.scIsCustomPads(deckConfig.activeDeckPath) && !globalConfig.scCustomPage2(deckConfig.name))) {\n",
     )]
     # All three controller drivers below may use nearby cue/loop positions for playback,
     # never for deletion: neither the slot nor the start sample proves a linked loop.
@@ -17709,6 +23616,25 @@ def edits(dev: bool):
         "        const t = p && p.translator\n"
         "        if (t && t.editable !== false) t.state = true\n"
         "    }\n"
+        "    // #511, EngineX's Stems FX: in the Stems pad mode pads 5-8 take out the part of pads 1-4 and leave its echo; four-pad decks\n"
+        "    // have it on Shift + pad. Engine uses neither there. The pad itself is Engine's: Stems/AcapellaEcho only tells the hook\n"
+        "    // (hook_sfx_arm) that the press that follows is the FX pad's.\n"
+        "    readonly property bool scStemsFxMode: deckConfig.padsModeIsStems && typeof globalConfig !== \"undefined\" && !!globalConfig && !!globalConfig.scStemsFx\n"
+        "    function scStemsFxPart(padIndex) {\n"
+        "        if (!scStemsFxMode || globalConfig.leftParameter) return 0\n"
+        "        if (padIndex > 4) return globalConfig.shift ? 0 : padIndex - 4\n"
+        "        return module.padsCount <= 4 && globalConfig.shift ? padIndex : 0\n"
+        "    }\n"
+        "    function scStemsFxPress(part) {\n"
+        "        const arm = Planck.getProperty(deckConfig.activeDeckPath + \"Stems/AcapellaEcho\")\n"
+        "        const pad = Planck.getProperty(deckConfig.activeDeckPath + \"Pads/Pad\" + part + \"/Action\")\n"
+        "        if (!arm || !arm.translator || !pad || !pad.translator) return\n"
+        "        const played = globalConfig.scStemsFxPlays(deckConfig.activeDeckPath, part)\n"
+        "        globalConfig.scStemsFxTap(deckConfig.activeDeckPath, part)\n"
+        "        arm.translator.state = true // as stock's ActionOutput presses an action\n"
+        "        pad.translator.state = true\n"
+        "        globalConfig.scStemsFxWent(deckConfig.activeDeckPath, part, played)\n"
+        "    }\n"
         "    function scIsHotCueLoop(slot) {\n"
         "        if (deckConfig.padsMode !== \"CUES\" || slot < 1 || slot > 8) return false\n"
         "        const base = deckConfig.activeDeckTrackPath\n"
@@ -17731,6 +23657,13 @@ def edits(dev: bool):
         "                output: QtObject {\n"
         "                    // Outside the Beat Jump mode every message goes to the stock ActionOutput, untouched. A pad held\n"
         "                    // when the mode starts is released through it.\n"
+        "                    // #573: a pad of the mode Custom has an output of its own, which lets go what it holds.\n"
+        "                    property QtObject scJobOut: QtObject {\n"
+        "                        id: scJobOutput\n"
+        "                        property string path: actionPad.path + \"Action\"\n"
+        "                        property QtObject press: ActionOutput { target: PropertyTarget { path: scJobOutput.path } }\n"
+        "                    }\n"
+        "                    property bool scJobHeld: false\n"
         "                    property QtObject scStock: ActionOutput {\n"
         "                        target: PropertyTarget {\n"
         "                            path: globalConfig.leftParameter\n"
@@ -17740,15 +23673,37 @@ def edits(dev: bool):
         "                    }\n"
         "                    property bool scStockHeld: false\n"
         "                    property bool scLoopHeld: false\n"
+        "                    property bool scStemsFxHeld: false\n"
         "                    function setValue(channel, value, assignmentEnabled, timestamp) {\n"
         "                        if (value > 0 && assignmentEnabled && globalConfig.scParameterPadPress) globalConfig.scParameterPadPress(deckConfig.name)\n"
+        "                        if (typeof scJobHeld !== \"undefined\" && scJobHeld && !(value > 0)) {\n"
+        "                            scJobHeld = false\n"
+        "                            globalConfig.scPadJobRelease(scJobOut, channel, assignmentEnabled, timestamp)\n"
+        "                            return\n"
+        "                        }\n"
+        "                        const scJob = typeof globalConfig.scPadJob === \"function\" ? globalConfig.scPadJob(deckConfig, actionPad.padIndex) : null\n"
+        "                        if (scJob && (value > 0 || !scStockHeld)) {\n"
+        "                            if (assignmentEnabled && value > 0) scJobHeld = globalConfig.scPadJobPress(scJob, deckConfig.activeDeckPath, scJobOut, channel, value, timestamp)\n"
+        "                            return\n"
+        "                        }\n"
         "                        if (value > 0) scLoopHeld = false\n"
+        "                        if (value > 0) scStemsFxHeld = false\n"
         "                        const anyBj = module.scBeatJumpOn || !!module.scCustomBeatJumpOn\n"
         "                        if (anyBj && !(scStockHeld && !(value > 0))) {\n"
         "                            if (assignmentEnabled && value > 0 && !globalConfig.shift) {\n"
         "                                if (module.scBeatJumpOn) module.scBeatJumpPress(actionPad.padIndex)\n"
         "                                else if (typeof module.scCustomBeatJumpPress === \"function\") module.scCustomBeatJumpPress(actionPad.padIndex)\n"
         "                            }\n"
+        "                            return\n"
+        "                        }\n"
+        "                        if (typeof scStemsFxHeld !== \"undefined\" && scStemsFxHeld && !(value > 0)) {\n"
+        "                            scStemsFxHeld = false\n"
+        "                            return\n"
+        "                        }\n"
+        "                        const scFxPart = assignmentEnabled && value > 0 && typeof module.scStemsFxPart === \"function\" ? module.scStemsFxPart(actionPad.padIndex) : 0\n"
+        "                        if (scFxPart) {\n"
+        "                            scStemsFxHeld = true\n"
+        "                            module.scStemsFxPress(scFxPart)\n"
         "                            return\n"
         "                        }\n"
         "                        if (typeof scLoopHeld !== \"undefined\" && scLoopHeld && !(value > 0)) {\n"
@@ -17769,16 +23724,37 @@ def edits(dev: bool):
         "                    }\n"
         "                }\n",
     ), (
+        "                    readonly property QObjProperty pLabel: Planck.getProperty(actionPad.path + \"Label\")\n",
+        "                    readonly property bool scFxPad: model.index > 3 && module.scStemsFxMode // #511\n"
+        "                    readonly property var scJob: typeof globalConfig.scPadJob === \"function\" ? globalConfig.scPadJob(deckConfig, model.index + 1) : null\n"
+        "                    readonly property int scFxPart: typeof globalConfig.scStemsFxPadPart === \"function\" ? globalConfig.scStemsFxPadPart(deckConfig, model.index, scJob) : 0\n"
+        "                    readonly property var pScJobLabel: scJob && scJob.label ? Planck.getProperty(scJob.label) : null\n"
+        "                    readonly property var pScJobActive: scJob && scJob.active ? Planck.getProperty(scJob.active) : null\n"
+        "                    readonly property var pScJobAction: scJob && scJob.action ? Planck.getProperty(scJob.action) : null\n"
+        "                    readonly property string scPath: scFxPad ? deckConfig.activeDeckPath + \"Pads/Pad\" + (model.index - 3) + \"/\" : actionPad.path\n"
+        "                    readonly property QObjProperty pLabel: Planck.getProperty(scPath + \"Label\")\n",
+    ), (
+        "                    readonly property QObjProperty pFlash: Planck.getProperty(actionPad.path + \"Flash\")\n",
+        "                    readonly property QObjProperty pFlash: Planck.getProperty(scPath + \"Flash\")\n",
+    ), (
+        "                    readonly property QObjProperty pBackgroundActive: Planck.getProperty(\n"
+        "                        actionPad.path + \"BackgroundActive\"\n",
+        "                    readonly property QObjProperty pBackgroundActive: Planck.getProperty(\n"
+        "                        scPath + \"BackgroundActive\"\n",
+    ), (
         "                    readonly property string label: pLabel && pLabel.translator ? pLabel.translator.string : \"\"\n",
-        "                    readonly property string label: module.scBeatJumpOn\n"
+        "                    readonly property string label: scJob ? (pScJobLabel && pScJobLabel.translator && pScJobLabel.translator.string || scJob.text) + (scJob.fx ? \" FX\" : \"\")\n"
+        "                        : module.scBeatJumpOn\n"
         "                        ? (model.index === 0 ? \"JUMP -\" : model.index === 1 ? \"JUMP +\" : \"\")\n"
         "                        : module.scCustomBeatJumpOn\n"
-        "                        ? (model.index === 0 ? \"JUMP -\" : model.index === 1 ? \"JUMP +\" : model.index === 2 ? \"\\u00d71/2\" : model.index === 3 ? \"\\u00d72\" : \"\")\n"
-        "                        : (pLabel && pLabel.translator ? pLabel.translator.string : \"\")\n",
+        "                        ? (model.index === 0 ? \"JUMP -\" : model.index === 1 ? \"JUMP +\" : model.index === 2 ? \"x1/2\" : model.index === 3 ? \"x2\" : \"\") // plain ASCII: a SYSTEM ONE pad display shows ? for anything else\n"
+        "                        : (pLabel && pLabel.translator ? pLabel.translator.string : \"\") + (scFxPad && pLabel && pLabel.translator && pLabel.translator.string ? \" FX\" : \"\")\n",
     ), (
         "                    invertDisplay: (pFlash && pFlash.translator && pFlash.translator.state) ||\n"
         "                        (pBackgroundActive && pBackgroundActive.translator && pBackgroundActive.translator.state)\n",
-        "                    invertDisplay: !module.scBeatJumpOn && !module.scCustomBeatJumpOn && ((pFlash && pFlash.translator && pFlash.translator.state) ||\n"
+        "                    invertDisplay: !module.scBeatJumpOn && !module.scCustomBeatJumpOn && (scFxPart ? globalConfig.scStemsFxIsOut(deckConfig.activeDeckPath, scFxPart) : scJob\n"
+        "                        ? !!(pScJobAction && pScJobAction.translator && pScJobAction.translator.state) || !!(pScJobActive && pScJobActive.translator && pScJobActive.translator.state) :\n"
+        "                        (pFlash && pFlash.translator && pFlash.translator.state) ||\n"
         "                        (pBackgroundActive && pBackgroundActive.translator && pBackgroundActive.translator.state))\n",
     )]
     # Beat Jump pad mode on QuadPads (PRIME 4 G2 / JP24 MPCe pads): XY and Quadrant modes.
@@ -17819,6 +23795,14 @@ def edits(dev: bool):
         "            }\n"
         "        }\n",
         "        output: QtObject {\n"
+        "            // #573: a pad of the mode Custom has an output of its own, which lets go what it holds.\n"
+        "            property QtObject scJobOut: QtObject {\n"
+        "                id: scJobOutput\n"
+        "                property string path: quadPad.path + \"Action\"\n"
+        "                property QtObject press: ActionOutput { target: PropertyTarget { path: scJobOutput.path } }\n"
+        "            }\n"
+        "            property bool scJobHeld: false\n"
+        "            Component.onDestruction: if (scJobHeld) globalConfig.scPadJobRelease(scJobOut, deckConfig.midiChannel, true, 0) // another pads mode takes these pads away\n"
         "            property QtObject scStock: ActionOutput {\n"
         "                target: PropertyTarget {\n"
         "                    path: globalConfig.leftParameter\n"
@@ -17830,6 +23814,16 @@ def edits(dev: bool):
         "            property bool scLoopHeld: false\n"
         "            function setValue(channel, value, assignmentEnabled, timestamp) {\n"
         "                if (value > 0 && assignmentEnabled && globalConfig.scParameterPadPress) globalConfig.scParameterPadPress(deckConfig.name)\n"
+        "                if (typeof scJobHeld !== \"undefined\" && scJobHeld && !(value > 0)) {\n"
+        "                    scJobHeld = false\n"
+        "                    globalConfig.scPadJobRelease(scJobOut, channel, assignmentEnabled, timestamp)\n"
+        "                    return\n"
+        "                }\n"
+        "                const scJob = typeof globalConfig.scPadJob === \"function\" ? globalConfig.scPadJob(deckConfig, quadPad.padIndex) : null\n"
+        "                if (scJob && (value > 0 || !scStockHeld)) {\n"
+        "                    if (assignmentEnabled && value > 0) scJobHeld = globalConfig.scPadJobPress(scJob, deckConfig.activeDeckPath, scJobOut, channel, value, timestamp)\n"
+        "                    return\n"
+        "                }\n"
         "                if (value > 0) scLoopHeld = false\n"
         "                const anyBj = quadPad.scBeatJumpOn || !!quadPad.scCustomBeatJumpOn\n"
         "                if (anyBj && !(scStockHeld && !(value > 0))) {\n"
@@ -18132,7 +24126,7 @@ def edits(dev: bool):
     scaled[performance] += [
         ("    Separator {\n        visible: !spacer2.visible && softTakeoverIndicators.visible\n    }\n    Item {\n        id: spacer2\n        Layout.fillWidth: true\n        visible: false\n",
          "    Separator {\n        visible: !spacer1.visible && softTakeoverIndicators.visible\n    }\n" +
-         cue_capsule("    ", "deckPerformanceDataContent.deckData.deckIndex", 22, 16, compact=True, lead_sep=False, fill_width=False, min_width_expr="Config.audio.fx.hasNHFx ? 0 : 112", fill_width_expr="Config.audio.fx.hasNHFx") +
+         cue_capsule("    ", "deckPerformanceDataContent.deckData.deckIndex", 22, 16, compact=True, lead_sep=False, fill_width=False, min_width_expr="Config.audio.fx.hasNHFx ? 0 : 112", fill_width_expr="Config.audio.fx.hasNHFx", badge=True) +
          "\n    Item {\n        id: spacer2\n        Layout.fillWidth: true\n        visible: true\n"),
         ("        id: autoLoop\n", "        id: autoLoop\n        Layout.fillWidth: false\n        Layout.rightMargin: 4\n"),
         ("        id: beatJump\n", "        id: beatJump\n        Layout.fillWidth: false\n"),
@@ -18239,30 +24233,83 @@ def edits(dev: bool):
         anchor = ("        view: deckPerformanceDataContent.deckView." + view + "\n" +
                   ("        deckIndex: deckPerformanceDataContent.deckView.deckData.deckIndex\n" if control == "beatJump" else ""))
         scaled[performance].append((anchor + "        spacing: 6\n", anchor + "        spacing: 4\n"))
+    # Glide to Original Tempo (opt-in): hold a deck's pitch value 1 s to glide it back to 0 % (root scGlideStart), tap to stop; the value
+    # blinks meanwhile. Off by default: the handler is disabled. Three official pages draw that value: SpeedInfo beside the wide header,
+    # and a text of its own in the upright one, once for each of Engine's two ways to build a deck.
+    def glide_hold(pad, item, deck, text, extra=""):
+        return "".join(pad + line + "\n" for line in (
+            'readonly property bool scGlideOk: typeof root !== "undefined" && !!root && !!root.scGlideToOriginal && ' + deck + " > 0" + extra,
+            "readonly property bool scGlideBlink: scGlideOk && !!root.scGlideOn && !!root.scGlideOn[" + deck + "]",
+            "TapHandler {",
+            '    objectName: "EngineX_GlideTap"',
+            "    enabled: " + item + "scGlideOk",
+            "    margin: 12",  # the value is 27 to 32 pixels high, about 4 mm
+            "    longPressThreshold: 1.0",
+            "    onLongPressed: { if (root.scGlideCanStart(" + item + deck + ")) root.scGlideStart(" + item + deck + ", Date.now()) }",
+            "    onTapped: { if (root.scGlideActive(" + item + deck + ")) root.scGlideCancel(" + item + deck + ") }",
+            "}",
+            "SequentialAnimation {",
+            "    running: " + item + "scGlideBlink",
+            "    loops: Animation.Infinite",
+            "    NumberAnimation { target: " + text + '; property: "opacity"; to: 0.35; duration: 500 }',
+            "    NumberAnimation { target: " + text + '; property: "opacity"; to: 1; duration: 500 }',
+            "    onRunningChanged: if (!running) " + text + ".opacity = 1",
+            "}"))
+    for rel, deck, line in (
+        ("DeckPerformanceData/PortraitDeckPerformanceDataContent.qml", "deckData", "\n"),
+        ("Deck/DeckSharedItems/DeckSharedItems.qml", "deckSharedItems.deckData", ""),
+    ):
+        # #537 here too: a deck that follows a control record shows the record's %, not the fader's.
+        scaled[bj + rel] += [
+            ('            objectName: "Deck_SpeedInfo_PitchValue"\n',
+             '            id: scPitchValue\n            objectName: "Deck_SpeedInfo_PitchValue"\n'
+             "            readonly property int scDeckIdx: " + deck + ".deckIndex\n"
+             '            readonly property real scRecord: typeof root !== "undefined" && root && root.scDvsSpeedOf ? root.scDvsSpeedOf(scDeckIdx) : 0\n'
+             "            readonly property real scShownSpeed: scRecord > 0 ? (scRecord - 1) * 100 : " + deck + ".speedState\n"
+             + glide_hold(" " * 12, "scPitchValue.", "scDeckIdx", "scPitchValue") + line),
+            ('text: `${' + deck + '.speedState > 0 ? "+" : ""}${' + deck + ".speedState.toFixed(Math.abs(" + deck + ".speedState) === 100 ? 0 : 2)}%`",
+             'text: `${scShownSpeed > 0 ? "+" : ""}${scShownSpeed.toFixed(Math.abs(scShownSpeed) === 100 ? 0 : 2)}%`'),
+        ]
     # Size the right speed group (▲▼, range, pitch %) from the worst-case strings
     # ("±100" and "-100.00%") measured with TextMetrics in the active font when
     # speed*TextWidth is 0, while keeping stock >0 widths 100% unchanged.
     scaled[bj + "Deck/DeckItem/SpeedInfo.qml"] = [
         ("    Text {\n        id: speedRangeText\n",
          '    readonly property int scDeckIdx: typeof deckPerformanceDataContent !== "undefined" && deckPerformanceDataContent && deckPerformanceDataContent.deckView && deckPerformanceDataContent.deckView.deckData ? deckPerformanceDataContent.deckView.deckData.deckIndex : (typeof deckTrackDataContent !== "undefined" && deckTrackDataContent ? deckTrackDataContent.deckIndex : (typeof scDisplay !== "undefined" && scDisplay ? scDisplay.deck : 0))\n'
+         # #537: a deck that follows a control record: the record's %, not the fader's.
+         '    readonly property int scRecordDeck: scDeckIdx > 0 ? scDeckIdx : typeof deckSharedItems !== "undefined" && deckSharedItems && deckSharedItems.deckData ? deckSharedItems.deckData.deckIndex : typeof control !== "undefined" && control && control.deckData ? control.deckData.deckIndex : 0\n'
+         '    readonly property real scRecord: typeof root !== "undefined" && root && root.scDvsSpeedOf ? root.scDvsSpeedOf(scRecordDeck) : 0\n'
+         '    readonly property real scShownSpeed: scRecord > 0 ? (scRecord - 1) * 100 : speedState\n'
          '    readonly property var scFineDeckProp: scDeckIdx > 0 ? Planck.getProperty("/GUI/Scripted/EngineXFineTempoDeck" + scDeckIdx) : null\n'
          '    readonly property real scFineDeckVal: scFineDeckProp && scFineDeckProp.translator ? scFineDeckProp.translator.value : 0\n'
          '    TextMetrics { id: scRangeWorstMetrics; font: speedRangeText.font; text: "\\u00b1100" }\n'
-         '    TextMetrics { id: scFineRangeWorstMetrics; font: speedRangeText.font; text: "FINE \\u00b18%" }\n'
+         # "FINE ±N%" can show only where Fine Tempo Mode exists (the Mixstream boards: hasNHFx, as scFineTempoSupported), so only there
+         # does the range keep its width; elsewhere the slot is the "±100" one and the deck header row keeps that room (photo 2026-12-20:
+         # the 2-deck pitch % cut at the pane edge on PRIME 4 / 4+ / SC LIVE 4).
+         # Hardware reason: Fine Tempo Mode exists only on the short-fader Mixstream boards (NH08/NH08S/NH10).
+         '    readonly property bool scFineTempoBoard: typeof Config !== "undefined" && Config && Config.audio && Config.audio.fx && Config.audio.fx.hasNHFx !== undefined ? !!Config.audio.fx.hasNHFx : (typeof Config !== "undefined" && Config && Config.device ? ["NH08", "NH08S", "NH10"].indexOf(String(Config.device.name)) >= 0 : false)\n'
+         '    TextMetrics { id: scFineRangeWorstMetrics; font: speedRangeText.font; text: scFineTempoBoard ? "FINE \\u00b18%" : "" }\n'
          '    TextMetrics { id: scStateWorstMetrics; font: speedStateText.font; text: "-100.00%" }\n'
-         '    Binding { target: speedRangeText; property: "text"; when: scFineDeckVal > 0; value: scFineDeckVal < 0.5 ? "FINE 0" : ("FINE \\u00b1" + (typeof root !== "undefined" && root ? root.scFineTempoRange : 4) + "%") }\n'
-         '    Binding { target: speedRangeText; property: "color"; when: scFineDeckVal > 0; value: scFineDeckVal < 0.5 ? "#ffb020" : "#4cd964" }\n\n'
+         '    Binding { target: speedRangeText; property: "text"; when: scFineTempoBoard && scFineDeckVal > 0; value: scFineDeckVal < 0.5 ? "FINE 0" : ("FINE \\u00b1" + (typeof root !== "undefined" && root ? root.scFineTempoRange : 4) + "%") }\n'
+         '    Binding { target: speedRangeText; property: "color"; when: scFineTempoBoard && scFineDeckVal > 0; value: scFineDeckVal < 0.5 ? "#ffb020" : "#4cd964" }\n'
+         # Never on a shadow header (scDisplay).
+         + glide_hold("    ", "", "scRecordDeck", "speedStateText", ' && !(typeof scDisplay !== "undefined" && scDisplay)') + "\n"
          "    Text {\n        id: speedRangeText\n"),
         ("        Layout.minimumWidth: speedRangeTextWidth\n",
          "        Layout.minimumWidth: speedRangeTextWidth > 0 ? speedRangeTextWidth : Math.max(speedRangeTextWidth, Math.ceil(scRangeWorstMetrics.width), Math.ceil(scFineRangeWorstMetrics.width))\n"
          "        Layout.maximumWidth: speedRangeTextWidth > 0 ? Number.POSITIVE_INFINITY : Math.max(speedRangeTextWidth, Math.ceil(scRangeWorstMetrics.width), Math.ceil(scFineRangeWorstMetrics.width))\n"),
+        ("    readonly property bool isPositiveSpeed: speedState > 0\n", "    readonly property bool isPositiveSpeed: scShownSpeed > 0\n"),
+        ("${speedState.toFixed(Math.abs(speedState) === 100 ? 0 : 2)}%`", "${scShownSpeed.toFixed(Math.abs(scShownSpeed) === 100 ? 0 : 2)}%`"),
         ("        Layout.minimumWidth: speedStateTextWidth\n        Layout.maximumWidth: speedStateTextWidth\n",
          "        Layout.minimumWidth: speedStateTextWidth > 0 ? speedStateTextWidth : Math.max(speedStateTextWidth, Math.ceil(scStateWorstMetrics.width))\n"
          "        Layout.maximumWidth: speedStateTextWidth > 0 ? speedStateTextWidth : Math.max(speedStateTextWidth, Math.ceil(scStateWorstMetrics.width))\n"),
     ]
     scaled[performance] += [
         ("        Layout.fillWidth: true\n        Layout.preferredHeight: 24\n        Layout.maximumWidth: 200\n        Layout.leftMargin: 24\n        Layout.rightMargin: 24\n",
-         "        Layout.fillWidth: false\n        Layout.preferredHeight: 24\n        Layout.minimumWidth: 164\n        Layout.preferredWidth: 164\n        Layout.maximumWidth: 164\n        Layout.leftMargin: 6\n        Layout.rightMargin: 6\n"),
+         # LEAD keeps its 164 px wherever the row has the room; where it has not (UI Scale above 100 % on the 2-deck all-in-ones) it gives
+         # way down to 88 px the stock way (stock: fillWidth, up to 200), so the pitch % and every other item keep theirs. Its width
+         # depends only on the pane (every other item of the row has a fixed width), so it never changes while a deck plays.
+         "        Layout.fillWidth: true\n        Layout.preferredHeight: 24\n        Layout.minimumWidth: 88\n        Layout.preferredWidth: 164\n        Layout.maximumWidth: 164\n        Layout.leftMargin: 6\n        Layout.rightMargin: 6\n"),
         ("                Layout.leftMargin: 24\n                Layout.rightMargin: 12\n",
          "                Layout.leftMargin: 4\n                Layout.rightMargin: 4\n"),
         ("                target: softTakeoverIndicators\n                Layout.rightMargin: 32\n",
@@ -18281,14 +24328,23 @@ def edits(dev: bool):
         ]
     mini = bj + "DeckTrackData/GroupedMiniDeckTrackDataContent.qml"
     scaled[mini] += [
-        # #288: stock hides the artist once a track loads; keep ArtistSong's stock two-line default (as SplitMini).
-        ("                    artistVisible: !deckTrackDataContent.songLoaded\n", ""),
-        ("                SoftTakeoverIndicators {\n", cue_capsule("                ", "deckTrackDataContent.deckIndex", 22, 16, compact=True, lead_sep=False, fill_width=True) + "\n                SoftTakeoverIndicators {\n                    iconWidth: 14\n                    iconHeight: 10\n                    flow: Flow.LeftToRight\n                    spacing: -4\n"),
+        # #288: stock hides the artist once a track loads; keep the artist on every deck (as SplitMini shows it).
+        # #501 (maintainer: "use the factory default"): both lines keep stock ArtistSong's own fonts (songTextFont Style.fontH0,
+        # artistTextFont Style.fontH3; this header sets neither), never a fitted size. With a track loaded the title column is
+        # 33 px tall (fonts H0/H3 = 26/18 px, lines 31/22): one stock line, which is why stock hides the artist there, and the
+        # #496 overlap. So a loaded deck shows the artist beside the title on that line (scArtistBeside in ArtistSong.qml); an
+        # unloaded deck keeps stock's two lines (60 px column). The 2-deck view (GroupedMain) is unchanged.
+        ("                    artistVisible: !deckTrackDataContent.songLoaded\n",
+         "                    scArtistBeside: deckTrackDataContent.songLoaded\n"),
+        ("                SoftTakeoverIndicators {\n", cue_capsule("                ", "deckTrackDataContent.deckIndex", 22, 16, compact=True, lead_sep=False, fill_width=True, badge=True) + "\n                SoftTakeoverIndicators {\n                    iconWidth: 14\n                    iconHeight: 10\n                    flow: Flow.LeftToRight\n                    spacing: -4\n"),
         ("                spacing: 16\n                visible: deckTrackDataContent.songLoaded\n", "                spacing: 2\n                visible: deckTrackDataContent.songLoaded\n"),
         ("                    Layout.alignment: Qt.AlignLeft\n                    Layout.preferredWidth: 72\n", "                    Layout.fillWidth: false\n                    Layout.alignment: Qt.AlignLeft\n                    Layout.preferredWidth: 52\n"),
         ("                    textFont: Style.fontH1\n                    Layout.preferredWidth: 72\n", "                    Layout.fillWidth: false\n                    textFont: Style.fontH3\n                    Layout.preferredWidth: 64\n"),
+        # LEAD in the 4-deck row: 135 px wherever the row has the room; at UI Scale 110 % the row's other items need all but 88 of it
+        # (their minimum, 492 px with a fixed 135, against 477), so LEAD gives way down to 88 px, the stock way (fillWidth), instead of
+        # pushing the BPM and the pitch % past the header's edge.
         ("                    Layout.preferredHeight: 24\n                    Layout.fillWidth: true\n                    Layout.maximumWidth: 200\n",
-         "                    Layout.preferredHeight: 24\n                    Layout.fillWidth: false\n                    Layout.minimumWidth: 135\n                    Layout.preferredWidth: 135\n                    Layout.maximumWidth: 135\n"),
+         "                    Layout.preferredHeight: 24\n                    Layout.fillWidth: true\n                    Layout.minimumWidth: 88\n                    Layout.preferredWidth: 135\n                    Layout.maximumWidth: 135\n"),
         ("                    speedRangeTextFont: Style.fontH1\n                    speedStateTextFont: Style.fontH1\n                    speedRangeTextHorizontalAlignment: Text.AlignRight\n                    speedStateTextHorizontalAlignment: Text.AlignRight\n                    textLayoutAlignment: Qt.AlignRight | Qt.AlignVCenter\n                    flat: true\n",
          "                    speedRangeTextFont: Style.fontH1\n                    speedRangeTextWidth: 0\n                    speedRangeTextHorizontalAlignment: Text.AlignRight\n                    speedStateTextFont: Style.fontH1\n                    speedStateTextWidth: 0\n                    speedStateTextHorizontalAlignment: Text.AlignRight\n                    textLayoutAlignment: Qt.AlignRight | Qt.AlignVCenter\n                    columnSpacing: 8\n                    flat: true\n"),
     ]
@@ -18338,7 +24394,7 @@ def edits(dev: bool):
         ("        JP07SyncIndicator {\n", split_controls + "\n        JP07SyncIndicator {\n"),
         ("            Layout.fillWidth: true\n            Layout.preferredHeight: 24\n            Layout.maximumWidth: 160\n            Layout.leftMargin: 24\n            Layout.rightMargin: 40\n",
          "            Layout.fillWidth: false\n            Layout.preferredHeight: 24\n            Layout.minimumWidth: 160\n            Layout.preferredWidth: 160\n            Layout.maximumWidth: 160\n            Layout.leftMargin: 4\n            Layout.rightMargin: 4\n"),
-        ("        DeckInfoTimeInfo {\n", cue_capsule("        ", "deckTrackDataContent.deckIndex", 22, 16, compact=True, lead_sep=False, fill_width=False) + "\n" + split_speed + "\n        DeckInfoTimeInfo {\n"),
+        ("        DeckInfoTimeInfo {\n", cue_capsule("        ", "deckTrackDataContent.deckIndex", 22, 16, compact=True, lead_sep=False, fill_width=False, badge=True) + "\n" + split_speed + "\n        DeckInfoTimeInfo {\n"),
         ("            horizontalSpacing: 36\n", "            horizontalSpacing: 18\n"),
     ]
     for item, text_id in (("AutoLoop", "autoLoopText"), ("BeatJump", "beatJumpText")):
@@ -18353,6 +24409,8 @@ def edits(dev: bool):
          '    readonly property var scDeckView: deckIndex > 0 && typeof PlanckGUI !== "undefined" && PlanckGUI.views && PlanckGUI.views.performanceViewController && PlanckGUI.views.performanceViewController.deckController ? PlanckGUI.views.performanceViewController.deckController.deckViews[deckIndex - 1] : null\n'
          "    readonly property var scDeckData: scDeckView ? scDeckView.deckData : null\n"
          '    readonly property var scOrigBpm: deckIndex > 0 ? Planck.getProperty("/Engine/Deck%1/OriginalBPM".arg(deckIndex)) : null\n'
+         '    readonly property var scLoading: deckIndex > 0 ? Planck.getProperty("/Engine/Deck%1/Track/SongLoading".arg(deckIndex)) : null\n'
+         '    readonly property bool scSongLoading: !!(scLoading && scLoading.translator && scLoading.translator.state)\n'
          '    readonly property var scSpeed: deckIndex > 0 ? Planck.getProperty("/Engine/Deck%1/SpeedState".arg(deckIndex)) : null\n'
          "    readonly property real scPitch: {\n"
          '        if (bpmPropertyName !== "CurrentBPM") return 0\n'
@@ -18368,9 +24426,12 @@ def edits(dev: bool):
         ("if (songAnalyzed && pCurrentBPM && pCurrentBPM.translator)",
          'const peer = !externalBpm && typeof root !== "undefined" && root && root.scShadowHeadOf && typeof deckIndex !== "undefined" && bpmPropertyName === "CurrentBPM" ? root.scShadowHeadOf(deckIndex) : null\n'
          '        if (peer && peer.liveBpm > 0) return peer.liveBpm.toFixed(bpm.decimalPlaces).split(".")\n'
+         '        const record = typeof root !== "undefined" && root && root.scDvsSpeedOf && !externalBpm && bpmPropertyName === "CurrentBPM" ? root.scDvsSpeedOf(deckIndex) : 0\n'
+         '        if (record > 0 && songAnalyzed && scOrigBpm && scOrigBpm.translator && scOrigBpm.translator.unnormalized > 0) return (scOrigBpm.translator.unnormalized * record).toFixed(bpm.decimalPlaces).split(".")\n'
          "        if (songAnalyzed)"),
         ("    text: deckLoaded && currentBPMSplitValid ? currentBPMSplit[0] + fractionSeparator : emptyIntegral\n",
-         "    readonly property bool scCalculating: deckLoaded && !songAnalyzed && !currentBPMSplitValid && bpmPropertyName === \"CurrentBPM\"\n"
+         "    readonly property bool scCalculating: (deckLoaded || scSongLoading) && !songAnalyzed && !currentBPMSplitValid && bpmPropertyName === \"CurrentBPM\"\n"
+         "    width: scCalculating ? Math.min(implicitWidth, font.pixelSize > 0 ? 3 * font.pixelSize : 96) : implicitWidth\n"
          '    text: scCalculating ? "Calculating" : deckLoaded && currentBPMSplitValid ? currentBPMSplit[0] + fractionSeparator : emptyIntegral\n'
          "    fontSizeMode: scCalculating ? Text.HorizontalFit : Text.FixedSize\n"),
         ("pCurrentBPM.translator.unnormalized.toFixed(bpm.decimalPlaces)", "return bpmValue.toFixed(bpm.decimalPlaces)"),
@@ -18380,21 +24441,25 @@ def edits(dev: bool):
          "            const orig = scOrigBpm && scOrigBpm.translator ? scOrigBpm.translator.unnormalized : 0\n"
          '            const metaRaw = hasMetaDataBpm ? metaDataBpm.trim() : ""\n'
          '            const meta = metaRaw ? (parseFloat(metaRaw.replace(",", ".")) || 0) : 0\n'
-         "            if (orig === 120 || (!orig && bpmValue === 120))\n"
-         '                return meta > 0 ? (meta * (1 + scPitch / 100)).toFixed(bpm.decimalPlaces).split(".") : []\n'
+         "            const pitchFactor = 1 + scPitch / 100\n"
+         "            const unpitchedBpm = (bpmValue > 0 && pitchFactor > 0.1) ? bpmValue / pitchFactor : bpmValue\n"
+         "            if ((orig > 0 && Math.abs(orig - 120) < 0.005) || (!orig && bpmValue > 0 && (Math.abs(bpmValue - 120) < 0.05 || Math.abs(unpitchedBpm - 120) < 0.05)))\n"
+         '                return meta > 0 ? (meta * pitchFactor).toFixed(bpm.decimalPlaces).split(".") : []\n'
          "            if (orig > 0) {\n"
-         "                const live = bpmValue > 0 && Math.abs(bpmValue - orig) >= 0.001 ? bpmValue : orig * (1 + scPitch / 100)\n"
+         "                const live = bpmValue > 0 && Math.abs(bpmValue - orig) >= 0.001 ? bpmValue : orig * pitchFactor\n"
          '                return Math.max(0, live).toFixed(bpm.decimalPlaces).split(".")\n'
          "            }\n"
          "            const metaTol = !/[.,]/.test(metaRaw) ? 0.5001 : (/^[+-]?\\d+[.,]\\d$/.test(metaRaw) ? 0.0501 : 0.001)\n"
          "            if (bpmValue > 0 && meta > 0) {\n"
-         "                const live = Math.abs(bpmValue - meta) <= metaTol ? bpmValue * (1 + scPitch / 100) : bpmValue\n"
+         "                const live = Math.abs(bpmValue - meta) <= metaTol ? bpmValue * pitchFactor : bpmValue\n"
          '                return Math.max(0, live).toFixed(bpm.decimalPlaces).split(".")\n'
          "            }\n"
          "            const base = (bpmValue > 0 ? bpmValue : 0) || (meta > 0 ? meta : 0)\n"
          "            if (base > 0)\n"
-         '                return Math.max(0, base * (1 + scPitch / 100)).toFixed(bpm.decimalPlaces).split(".")\n'
+         '                return Math.max(0, base * pitchFactor).toFixed(bpm.decimalPlaces).split(".")\n'
          "            return []\n"),
+        ("        visible: parent.deckLoaded || bpm.emptyFraction\n",
+         "        visible: !parent.scCalculating && (parent.deckLoaded || bpm.emptyFraction)\n"),
     ]
     # Two decimals, and nothing else: the stock Row, colours and tap stay, and whatever stock
     # shows without an analysed tempo ("-", an unanalysed track) is stock's own text.
@@ -18426,9 +24491,10 @@ def edits(dev: bool):
          "    readonly property bool scNoSkipKeys: [\"JP11\", \"JP11S\", \"NH08\", \"NH08S\", \"NH10\"].indexOf(Config.device.name) >= 0\n"
          "    readonly property QObjProperty pScPlay: deckIndex > 0 ? Planck.getProperty(`/Engine/Deck${deckIndex}/PlayState`) : null\n"
          "    readonly property bool scPlaying: !!(pScPlay && pScPlay.translator && pScPlay.translator.state)\n"
+         + skip_keys_rest("    ") +
          "    Row {\n"
          "        id: scSkipKeys\n"
-         "        visible: artistSong.scNoSkipKeys && artistSong.deckIndex > 0 && !(artistSong.scHead && artistSong.scHead.title)\n"
+         "        visible: artistSong.scSkipKeysOn && artistSong.deckIndex > 0 && !(artistSong.scHead && artistSong.scHead.title)\n"
          "        Layout.fillHeight: true\n"
          "        Layout.alignment: Qt.AlignVCenter\n"
          "        opacity: artistSong.scPlaying ? 0.3 : 1\n"
@@ -18472,6 +24538,11 @@ def edits(dev: bool):
     # Shadow deck waveforms draw the source's active/inactive loop region natively in Engine's Loop / overview items;
     # the copy's own loop transport remains off so copy playback never fights the source's position.
     scaled[v + "Common/Waveform/Waveform.qml"] = [
+        # The playhead in samples is read only by a loop that has one end so far. Stock's own file runs this line as compiled code;
+        # a changed file is interpreted, and every waveform ran it at every picture.
+        ("    property int nowLinePositionInSamples: positionItem ? positionItem.currentPosition : 0\n",
+         "    readonly property bool scNowLineRead: loopRegionCreationIndex >= 0 || (loopStatus !== 0 && (loopStatus & 0x03) !== 0x03)\n"
+         "    property int nowLinePositionInSamples: scNowLineRead && positionItem ? positionItem.currentPosition : 0\n"),
         (
             "    property real currentLoopInPosition: waveformView.deckData\n"
             "        ? waveformView.deckData.loopRegions.currentLoopInPosition\n"
@@ -18723,8 +24794,10 @@ def edits(dev: bool):
         ("    readonly property bool isActive: controller.active\n",
          "    readonly property bool isActive: " + head("deckIndex", "phaseActive", "controller.active") + "\n"),
         # The source's phase: the copy's own offset jumps as the copy follows (lines jumped on green, needle wild off it).
+        # A Binding works its value out whether `when` lets it through or not: with the deck's own offset here, every phase meter
+        # of every local deck ran this on each step of the phase (1.2 ms of the main thread a second, on a CPU four times a unit's).
         ("        value: controller.phaseOffset\n",
-         '        value: typeof root !== "undefined" && root && root.scShadowHeadOf && typeof root.scShadowHeadOf(deckIndex).phase === "number" ? root.scShadowHeadOf(deckIndex).phase : controller.phaseOffset\n'),
+         '        value: typeof root !== "undefined" && root && root.scShadowHeadOf && typeof root.scShadowHeadOf(deckIndex).phase === "number" ? root.scShadowHeadOf(deckIndex).phase : phaseMeter.scPhaseTarget\n'),
         # Shadow deck phase updates arrive on deck posts (~500 ms heartbeat + immediate edges), while local decks
         # get per-frame C++ phaseOffset from TrackDeck. Keep local decks on stock direct Binding, and extrapolate
         # shadow decks forward at the tempo difference (leadBpm - srcBpm) / 60 via native C++ QML animations
@@ -18994,21 +25067,32 @@ def edits(dev: bool):
          '    readonly property var scDeckView: deckIndex > 0 && typeof PlanckGUI !== "undefined" && PlanckGUI.views && PlanckGUI.views.performanceViewController && PlanckGUI.views.performanceViewController.deckController ? PlanckGUI.views.performanceViewController.deckController.deckViews[deckIndex - 1] : null\n'
          "    readonly property var scDeckData: scDeckView ? scDeckView.deckData : null\n"
          '    readonly property var scLoaded: deckIndex > 0 ? Planck.getProperty("/Engine/Deck%1/Track/SongLoaded".arg(deckIndex)) : null\n'
+         '    readonly property var scLoading: deckIndex > 0 ? Planck.getProperty("/Engine/Deck%1/Track/SongLoading".arg(deckIndex)) : null\n'
          '    readonly property var scOrigBpm: deckIndex > 0 ? Planck.getProperty("/Engine/Deck%1/OriginalBPM".arg(deckIndex)) : null\n'
          '    readonly property var scBpm: deckIndex > 0 ? Planck.getProperty("/Engine/Deck%1/CurrentBPM".arg(deckIndex)) : null\n'
          '    readonly property var scAnalyzed: deckIndex > 0 ? Planck.getProperty("/Engine/Deck%1/Track/SongAnalyzed".arg(deckIndex)) : null\n'
          '    readonly property var scSpeed: deckIndex > 0 ? Planck.getProperty("/Engine/Deck%1/SpeedState".arg(deckIndex)) : null\n'
          '    readonly property var scMetaBpm: deckIndex > 0 ? Planck.getProperty("/Engine/Deck%1/Track/MetaDataBPM".arg(deckIndex)) : null\n'
+         # Every deck has this display once per layout, and a layout out of sight works nothing out: with all of them following the
+         # tempo, a hand on the pitch fader cost the main thread 0.7 ms a step on a CPU four times a unit's. The question that is
+         # "no" for every analysed track comes first, so its other parts are not followed either.
+         '    readonly property bool scBpmPending: !!(!(typeof bpmInfo !== "undefined" && !bpmInfo.visible) && scAnalyzed && scAnalyzed.translator && scAnalyzed.translator.state === false && bpmInfoView && ((scDeckData && typeof scDeckData.songLoaded === "boolean" ? scDeckData.songLoaded : !!(scLoaded && scLoaded.translator && scLoaded.translator.state)) || !!(typeof scLoading !== "undefined" && scLoading && scLoading.translator && scLoading.translator.state)) && !(typeof root !== "undefined" && root && root.scShadowHeadOf && typeof deckIndex !== "undefined" && root.scShadowHeadOf(deckIndex) && root.scShadowHeadOf(deckIndex).liveBpm > 0) && !(scMetaBpm && scMetaBpm.translator && scMetaBpm.translator.string && parseFloat(scMetaBpm.translator.string.trim().replace(",", ".")) > 0) && !(scOrigBpm && scOrigBpm.translator && scOrigBpm.translator.unnormalized > 0 && Math.abs(scOrigBpm.translator.unnormalized - 120) >= 0.005) && ((!!scBpm2 && !scBpm2.length) || (!(scOrigBpm && scOrigBpm.translator && scOrigBpm.translator.unnormalized > 0) && !(scBpm && scBpm.translator && scBpm.translator.unnormalized > 0))))\n'
          "    readonly property var scBpm2: {\n"
+         '        if (typeof bpmInfo !== "undefined" && !bpmInfo.visible) return null\n'
          '        const dec = typeof root !== "undefined" && root && root.scBpmDecimals === 1 ? 1 : 2\n'
+         '        const loading = !!(typeof scLoading !== "undefined" && scLoading && scLoading.translator && scLoading.translator.state)\n'
          '        const loaded = scDeckData && typeof scDeckData.songLoaded === "boolean"\n'
          "            ? scDeckData.songLoaded\n"
          '            : (scLoaded && scLoaded.translator && typeof scLoaded.translator.state === "boolean"\n'
          "                ? scLoaded.translator.state\n"
          '                : !!(bpmInfoView && bpmInfoView.bpmText && bpmInfoView.bpmText !== "-"))\n'
-         "        if (!bpmInfoView || !loaded) return null\n"
+         "        if (!bpmInfoView || (!loaded && !loading)) return null\n"
          '        const peer = typeof root !== "undefined" && root && root.scShadowHeadOf && typeof deckIndex !== "undefined" ? root.scShadowHeadOf(deckIndex) : null\n'
          '        if (peer && peer.liveBpm > 0) return peer.liveBpm.toFixed(dec).split(".")\n'
+         # #537: a deck that follows a control record plays at the record's speed, whatever its own fader says.
+         '        const record = typeof root !== "undefined" && root && root.scDvsSpeedOf && typeof deckIndex !== "undefined" ? root.scDvsSpeedOf(deckIndex) : 0\n'
+         "        if (record > 0 && scOrigBpm && scOrigBpm.translator && scOrigBpm.translator.unnormalized > 0 && scAnalyzed && scAnalyzed.translator && scAnalyzed.translator.state)\n"
+         '            return (scOrigBpm.translator.unnormalized * record).toFixed(dec).split(".")\n'
          "        if (scAnalyzed && scAnalyzed.translator && scAnalyzed.translator.state\n"
          "            && scBpm && scBpm.translator && scBpm.translator.unnormalized > 0)\n"
          '            return dec === 1 ? null : scBpm.translator.unnormalized.toFixed(2).split(".")\n'
@@ -19025,54 +25109,88 @@ def edits(dev: bool):
          '        const meta = metaRaw ? (parseFloat(metaRaw.replace(",", ".")) || 0) : 0\n'
          '        const textRaw = bpmInfoView.bpmText && bpmInfoView.bpmText !== "-" ? (bpmInfoView.bpmText + (bpmInfoView.bpmFractionalText || "")).trim() : ""\n'
          '        const textVal = textRaw ? (parseFloat(textRaw.replace(",", ".")) || 0) : 0\n'
-         "        if (scAnalyzed && scAnalyzed.translator && scAnalyzed.translator.state === false && (orig === 120 || (!orig && cur === 120)))\n"
-         '            return meta > 0 ? (meta * (1 + pitch / 100)).toFixed(dec).split(".") : []\n'
+         "        const pitchFactor = 1 + pitch / 100\n"
+         "        const curBase = (cur > 0 && pitchFactor > 0.1) ? cur / pitchFactor : cur\n"
+         "        const isPlaceholder120 = (orig > 0 && Math.abs(orig - 120) < 0.005)\n"
+         "            || (!orig && cur > 0 && (Math.abs(cur - 120) < 0.05 || Math.abs(curBase - 120) < 0.05))\n"
+         "            || (!orig && !cur && textVal > 0 && Math.abs(textVal - 120) < 0.05)\n"
+         "        if (scAnalyzed && scAnalyzed.translator && scAnalyzed.translator.state === false && (isPlaceholder120 || (loading && !orig && !cur)))\n"
+         '            return meta > 0 ? (meta * pitchFactor).toFixed(dec).split(".") : []\n'
          "        const metaTol = !/[.,]/.test(metaRaw) ? 0.5001 : (/^[+-]?\\d+[.,]\\d$/.test(metaRaw) ? 0.0501 : 0.001)\n"
          "        const synced = orig > 0\n"
          "            ? (cur > 0 && Math.abs(cur - orig) >= 0.001)\n"
          "            : (cur > 0 && meta > 0 && Math.abs(cur - meta) > metaTol)\n"
          "        if (dec === 1 && pitch === 0 && !synced) return null\n"
          "        if (orig > 0) {\n"
-         "            const live = synced ? cur : orig * (1 + pitch / 100)\n"
+         "            const live = synced ? cur : orig * pitchFactor\n"
          '            return Math.max(0, live).toFixed(dec).split(".")\n'
          "        }\n"
          "        if (cur > 0 && meta > 0) {\n"
-         "            const live = synced ? cur : cur * (1 + pitch / 100)\n"
+         "            const live = synced ? cur : cur * pitchFactor\n"
          '            return Math.max(0, live).toFixed(dec).split(".")\n'
          "        }\n"
          "        const base = (cur > 0 ? cur : 0) || (meta > 0 ? meta : 0) || (textVal > 0 ? textVal : 0)\n"
          "        if (base <= 0) return null\n"
-         '        return Math.max(0, base * (1 + pitch / 100)).toFixed(dec).split(".")\n'
+         '        return Math.max(0, base * pitchFactor).toFixed(dec).split(".")\n'
          "    }\n"),
         ("                text: bpmInfoView && bpmInfoView.bpmText\n",
-         '                readonly property bool scCalculating: !!bpmInfo.scBpm2 && !bpmInfo.scBpm2.length\n'
+         '                readonly property bool scCalculating: (!!bpmInfo.scBpm2 && !bpmInfo.scBpm2.length) || bpmInfo.scBpmPending\n'
          '                width: scCalculating ? Math.min(implicitWidth, bpmInfo.font.pixelSize > 0 ? 3 * bpmInfo.font.pixelSize : 96) : implicitWidth\n'
          '                fontSizeMode: scCalculating ? Text.HorizontalFit : Text.FixedSize\n'
-         '                text: scCalculating ? (Math.scI18n ? Math.scI18n.t("Calculating") : "Calculating") : bpmInfo.scBpm2 ? bpmInfo.scBpm2[0] : bpmInfoView && bpmInfoView.bpmText\n'),
+         '                text: scCalculating ? "Calculating" : bpmInfo.scBpm2 ? bpmInfo.scBpm2[0] : bpmInfoView && bpmInfoView.bpmText\n'),
         ("                text: bpmInfoView && bpmInfoView.bpmFractionalText\n",
-         '                text: bpmInfo.scBpm2 ? (bpmInfo.scBpm2.length ? "." + bpmInfo.scBpm2[1] : "") : bpmInfoView && bpmInfoView.bpmFractionalText\n'),
+         '                text: bpmInfo.scBpmPending || (bpmInfo.scBpm2 && !bpmInfo.scBpm2.length) ? "" : bpmInfo.scBpm2 ? "." + bpmInfo.scBpm2[1] : bpmInfoView && bpmInfoView.bpmFractionalText\n'),
     ]
+    # #511: with Stems FX on, pads 5-8 of the Stems mode stand for the parts of pads 1-4. Like the pads of Engine's own Stems FX they have a colour of
+    # their own, dim while they wait and full while their part is out through them.
+    stems_fx_led = ("    readonly property string padPath: deckConfig.activeDeckPath + \"Pads/Pad%1/\".arg(padIndex)\n",
+                    "    readonly property string padPath: deckConfig.activeDeckPath + \"Pads/Pad%1/\".arg(index > 3 && deckConfig.padsModeIsStems &&\n"
+                    "        typeof globalConfig !== \"undefined\" && !!globalConfig && !!globalConfig.scStemsFx ? index - 3 : padIndex)\n")
+    stems_fx_state = (
+        "    readonly property int scFxPart: typeof globalConfig !== \"undefined\" && !!globalConfig && typeof globalConfig.scStemsFxPadPart === \"function\" ? globalConfig.scStemsFxPadPart(deckConfig, index, scJob) : 0\n"
+        "    readonly property bool scFxOut: scFxPart > 0 && globalConfig.scStemsFxIsOut(deckConfig.activeDeckPath, scFxPart) && !(pBackgroundActive && pBackgroundActive.translator && pBackgroundActive.translator.state)\n")
     scaled["ControlSurfaceModules/ControlSurfaceModules/private/ActionPadRGBLed.qml"] = [
+        stems_fx_led,
         ("    enabled: deckConfig.inDJMode\n", "    enabled: deckConfig.inDJMode\n" + pad_brt),
         # Beat Jump pad mode (players + custom pad mode button): stock palette colours through the same brightness path.
         ("    readonly property int padIndex: index + 1\n",
          "    readonly property int padIndex: index + 1\n"
-         "    readonly property bool scBeatJumpOn: typeof globalConfig !== \"undefined\" && !!globalConfig && ((!!globalConfig.scBeatJumpPads && (globalConfig.scBeatJumpDecks & globalConfig.scBeatJumpBit(deckConfig.activeDeckPath)) !== 0) || (typeof globalConfig.scIsCustomBeatJump === \"function\" && globalConfig.scIsCustomBeatJump(deckConfig.activeDeckPath)))\n"
-         "    readonly property color scBeatJumpColor: !deckConfig.padsEnabled || index > ((typeof globalConfig !== \"undefined\" && !!globalConfig && typeof globalConfig.scIsCustomBeatJump === \"function\" && globalConfig.scIsCustomBeatJump(deckConfig.activeDeckPath)) ? 3 : 1) ? globalConfig.padDisabledColor\n"
+         "    readonly property var scJob: typeof globalConfig !== \"undefined\" && !!globalConfig && typeof globalConfig.scPadJob === \"function\" ? globalConfig.scPadJob(deckConfig, padIndex) : null\n"
+         + stems_fx_state +
+         "    readonly property string scPadsMode: scJob ? scJob.mode : deckConfig.padsMode\n"
+         "    readonly property var pScJobEnabled: scJob && scJob.enabled ? Planck.getProperty(scJob.enabled) : null\n"
+         "    readonly property bool scPadsEnabled: !scJob ? deckConfig.padsEnabled : deckConfig.performanceModesEnabled && scJob.mode !== \"NONE\" && (!pScJobEnabled || !pScJobEnabled.translator || pScJobEnabled.translator.state)\n"
+         "    function scPadProp(job, name) {\n"
+         "        return !scJob ? Planck.getProperty(padPath + name) : job ? Planck.getProperty(job) : null\n"
+         "    }\n"
+         "    readonly property bool scBeatJumpOn: typeof globalConfig !== \"undefined\" && !!globalConfig && ((!!globalConfig.scBeatJumpPads && (globalConfig.scBeatJumpDecks & globalConfig.scBeatJumpBit(deckConfig.activeDeckPath)) !== 0) || (typeof globalConfig.scIsCustomBeatJump === \"function\" && globalConfig.scIsCustomBeatJump(deckConfig.activeDeckPath)) || (!!scJob && (scJob.mode === \"JUMP\" || scJob.mode === \"NONE\")))\n"
+         "    readonly property color scBeatJumpColor: scJob ? (!scPadsEnabled ? globalConfig.padDisabledColor : scJob.jump === \"JumpBack\" ? globalConfig.systemBlueLedColor : globalConfig.padsModeSelectedAltColor)\n"
+         "        : !deckConfig.padsEnabled || index > ((typeof globalConfig !== \"undefined\" && !!globalConfig && typeof globalConfig.scIsCustomBeatJump === \"function\" && globalConfig.scIsCustomBeatJump(deckConfig.activeDeckPath)) ? 3 : 1) ? globalConfig.padDisabledColor\n"
          "        : index === 0 ? globalConfig.systemBlueLedColor : index === 1 ? globalConfig.padsModeSelectedAltColor : index === 2 ? globalConfig.ledYellowColor : globalConfig.systemWhiteLedColor\n"),
         ("    listenToEditable: true\n", "    listenToEditable: !scBeatJumpOn\n"),
         ("    listenToFlash: deckConfig.inDJMode\n", "    listenToFlash: deckConfig.inDJMode && !scBeatJumpOn\n"),
-        ("    pState: Planck.getProperty(padPath + \"State\")\n", "    pState: scBeatJumpOn ? null : Planck.getProperty(padPath + \"State\")\n"),
-        ("    pColor: deckConfig.padsEnabled && !colorOverride && !deckConfig.padsModeIsSlicer\n",
-         "    pColor: !scBeatJumpOn && deckConfig.padsEnabled && !colorOverride && !deckConfig.padsModeIsSlicer\n"),
+        ("    pAction: Planck.getProperty(padPath + \"Action\")\n", "    pAction: scPadProp(scJob && scJob.action, \"Action\")\n"),
+        ("    pState: Planck.getProperty(padPath + \"State\")\n", "    pState: scBeatJumpOn ? null : scPadProp(scJob && scJob.state, \"State\")\n"),
+        ("    readonly property QObjProperty pBackgroundActive: Planck.getProperty(padPath + \"BackgroundActive\")\n"
+         "    readonly property bool colorOverride: !deckConfig.padsModeIsStems &&\n",
+         "    readonly property QObjProperty pBackgroundActive: scPadProp(scJob && scJob.active, \"BackgroundActive\")\n"
+         "    readonly property bool colorOverride: scPadsMode !== \"STEMS\" &&\n"),
+        ("    readonly property QObjProperty pPadFlashState: Planck.getProperty(padPath + \"Flash\")\n",
+         "    readonly property QObjProperty pPadFlashState: scPadProp(scJob && scJob.action, \"Flash\")\n"),
+        ("    pColor: deckConfig.padsEnabled && !colorOverride && !deckConfig.padsModeIsSlicer\n"
+         "        ? Planck.getProperty(padPath + \"Color\")\n",
+         "    pColor: !scBeatJumpOn && !scFxPart && scPadsEnabled && !colorOverride && !deckConfig.padsModeIsSlicer\n"
+         "        ? scPadProp(scJob && scJob.color, \"Color\")\n"),
         ("    onColor: {\n        if (deckConfig.padsEnabled) {\n",
-         "    onColor: {\n        if (scBeatJumpOn) {\n            scBeatJumpColor\n        } else if (deckConfig.padsEnabled) {\n"),
+         "    onColor: {\n        if (scBeatJumpOn) {\n            scBeatJumpColor\n        } else if (scJob && scJob.light) {\n            pBackgroundActive && pBackgroundActive.translator && pBackgroundActive.translator.state ? scJob.light : Qt.darker(scJob.light)\n        } else if (scFxPart && scPadsEnabled) {\n            scFxOut ? globalConfig.scStemsFxColor : Qt.darker(globalConfig.scStemsFxColor, 2.1)\n        } else if (scPadsEnabled) {\n"),
+        ("    offColor: {\n        if (deckConfig.padsEnabled) {\n            deckConfig.padsModeIsAutoLoop\n", "    offColor: {\n        if (scPadsEnabled) {\n            scPadsMode === \"AUTO\"\n"),
+        ("                : deckConfig.padsModeIsStems\n", "                : scPadsMode === \"STEMS\"\n"),
         ("        if ((deckConfig.padsModeIsLoop && colorOverride) || (deckConfig.padsModeIsAutoLoop && padState)) {\n"
          "            deckConfig.pTempoSyncedFlashState\n",
-         "        if ((deckConfig.padsModeIsLoop && colorOverride) || (deckConfig.padsModeIsAutoLoop && padState)) {\n"
+         "        if ((deckConfig.padsModeIsLoop && colorOverride) || (scPadsMode === \"AUTO\" && padState)) {\n"
          "            deckConfig.pTempoSyncedFlashState\n"
-         "        } else if (deckConfig.padsMode === \"CUES\" && (function() {\n"
-         "            const slot = (deckConfig.padIndexOffset || 0) + padIndex\n"
+         "        } else if (scPadsMode === \"CUES\" && (function() {\n"
+         "            const slot = scJob ? scJob.slot : (deckConfig.padIndexOffset || 0) + padIndex\n"
          "            if (slot < 1 || slot > 8) return false\n"
          "            const base = deckConfig.activeDeckTrackPath\n"
          "            const pBg = Planck.getProperty(base + \"LoopRegion\" + slot + \"BackgroundActive\")\n"
@@ -19087,13 +25205,22 @@ def edits(dev: bool):
          "            deckConfig.pTempoSyncedFlashState\n"),
     ]
     scaled["ControlSurfaceModules/ControlSurfaceModules/private/ActionPadSimpleLed.qml"] = [
+        stems_fx_led,
         ("    readonly property int padIndex: index + 1\n",
          "    readonly property int padIndex: index + 1\n"
+         "    readonly property var scJob: typeof globalConfig !== \"undefined\" && !!globalConfig && typeof globalConfig.scPadJob === \"function\" ? globalConfig.scPadJob(deckConfig, padIndex) : null\n"
+         + stems_fx_state +
+         "    readonly property string scPadsMode: scJob ? scJob.mode : deckConfig.padsMode\n"
+         "    readonly property var pScJobEnabled: scJob && scJob.enabled ? Planck.getProperty(scJob.enabled) : null\n"
+         "    readonly property bool scPadsEnabled: !scJob ? deckConfig.padsEnabled : deckConfig.performanceModesEnabled && scJob.mode !== \"NONE\" && (!pScJobEnabled || !pScJobEnabled.translator || pScJobEnabled.translator.state)\n"
+         "    function scPadProp(job, name) {\n"
+         "        return !scJob ? Planck.getProperty(padPath + name) : job ? Planck.getProperty(job) : null\n"
+         "    }\n"
          "    readonly property bool scBeatJumpOn: typeof globalConfig !== \"undefined\" && !!globalConfig && !!globalConfig.scBeatJumpPads && (globalConfig.scBeatJumpDecks & globalConfig.scBeatJumpBit(deckConfig.activeDeckPath)) !== 0\n"
          "    readonly property bool scCustomBeatJumpOn: typeof globalConfig !== \"undefined\" && !!globalConfig && typeof globalConfig.scIsCustomBeatJump === \"function\" && globalConfig.scIsCustomBeatJump(deckConfig.activeDeckPath)\n"
-         "    readonly property int scHotCueSlot: (deckConfig.padIndexOffset || 0) + padIndex\n"
+         "    readonly property int scHotCueSlot: scJob ? scJob.slot : (deckConfig.padIndexOffset || 0) + padIndex\n"
          "    readonly property bool scHotCueLoopActive: {\n"
-         "        if (deckConfig.padsMode !== \"CUES\" || scHotCueSlot < 1 || scHotCueSlot > 8) return false\n"
+         "        if (scPadsMode !== \"CUES\" || scHotCueSlot < 1 || scHotCueSlot > 8) return false\n"
          "        const base = deckConfig.activeDeckTrackPath\n"
          "        const pBg = Planck.getProperty(base + \"LoopRegion\" + scHotCueSlot + \"BackgroundActive\")\n"
          "        if (!(pBg && pBg.translator && pBg.translator.state)) return false\n"
@@ -19105,7 +25232,13 @@ def edits(dev: bool):
          "        return !!(pQp && pQp.translator && pLp && pLp.translator && Math.abs(pQp.translator.value - pLp.translator.value) <= 512)\n"
          "    }\n"),
         ("    readonly property int ledValue: {\n        if (deckConfig.padsEnabled) {\n",
-         "    readonly property int ledValue: {\n        if (scBeatJumpOn) {\n            deckConfig.padsEnabled && index <= 1 ? 127 : 0\n        } else if (scCustomBeatJumpOn) {\n            deckConfig.padsEnabled && index <= 3 ? 127 : 0\n        } else if (deckConfig.padsEnabled) {\n"),
+         "    readonly property int ledValue: {\n        if (scBeatJumpOn) {\n            deckConfig.padsEnabled && index <= 1 ? 127 : 0\n        } else if (scCustomBeatJumpOn) {\n            deckConfig.padsEnabled && index <= 3 ? 127 : 0\n        } else if (scPadsMode === \"JUMP\") {\n            scPadsEnabled ? 127 : 0\n        } else if (scPadsEnabled) {\n"),
+        ("            switch (deckConfig.padsMode) {\n", "            switch (scPadsMode) {\n"),
+        ("                        backgroundActive ? 127 : 1\n", "                        (scFxPart ? scFxOut : backgroundActive) ? 127 : 1\n"),
+        ("    readonly property QObjProperty pAction: Planck.getProperty(padPath + \"Action\")\n", "    readonly property QObjProperty pAction: scPadProp(scJob && scJob.action, \"Action\")\n"),
+        ("    readonly property QObjProperty pShiftAction: Planck.getProperty(padPath + \"ShiftAction\")\n", "    readonly property QObjProperty pShiftAction: scPadProp(scJob && scJob.shift, \"ShiftAction\")\n"),
+        ("    readonly property QObjProperty pState: Planck.getProperty(padPath + \"State\")\n", "    readonly property QObjProperty pState: scPadProp(scJob && scJob.state, \"State\")\n"),
+        ("    readonly property QObjProperty pBackgroundActive: Planck.getProperty(padPath + \"BackgroundActive\")\n", "    readonly property QObjProperty pBackgroundActive: scPadProp(scJob && scJob.active, \"BackgroundActive\")\n"),
         ("                case \"CUES\":\n"
          "                    if (padState) {\n"
          "                        isPressed ? 1 : 127\n"
@@ -19122,26 +25255,45 @@ def edits(dev: bool):
     scaled["ControlSurfaceModules/ControlSurfaceModules/private/QuadPadRGBLed.qml"] = [
         ("    idx: note\n",
          "    idx: note\n" + pad_brt
-         + "    readonly property bool scBeatJumpOn: typeof globalConfig !== \"undefined\" && !!globalConfig && !!globalConfig.scBeatJumpPads && (globalConfig.scBeatJumpDecks & globalConfig.scBeatJumpBit(deckConfig.activeDeckPath)) !== 0\n"
+         + "    readonly property var scJob: typeof globalConfig !== \"undefined\" && !!globalConfig && typeof globalConfig.scPadJob === \"function\" ? globalConfig.scPadJob(deckConfig, padIndex) : null\n"
+         + "    readonly property string scPadsMode: scJob ? scJob.mode : deckConfig.padsMode\n"
+         + "    readonly property var pScJobEnabled: scJob && scJob.enabled ? Planck.getProperty(scJob.enabled) : null\n"
+         + "    readonly property bool scPadsEnabled: !scJob ? deckConfig.padsEnabled : deckConfig.performanceModesEnabled && scJob.mode !== \"NONE\" && (!pScJobEnabled || !pScJobEnabled.translator || pScJobEnabled.translator.state)\n"
+         + "    function scPadProp(job, name) {\n"
+         + "        return !scJob ? Planck.getProperty(padPath + name) : job ? Planck.getProperty(job) : null\n"
+         + "    }\n"
+         + "    readonly property bool scBeatJumpOn: typeof globalConfig !== \"undefined\" && !!globalConfig && !!globalConfig.scBeatJumpPads && (globalConfig.scBeatJumpDecks & globalConfig.scBeatJumpBit(deckConfig.activeDeckPath)) !== 0 || (!!scJob && (scJob.mode === \"JUMP\" || scJob.mode === \"NONE\"))\n"
          + "    readonly property bool scCustomBeatJumpOn: typeof globalConfig !== \"undefined\" && !!globalConfig && typeof globalConfig.scIsCustomBeatJump === \"function\" && globalConfig.scIsCustomBeatJump(deckConfig.activeDeckPath)\n"
-         + "    readonly property color scBeatJumpColor: !deckConfig.padsEnabled || padIndex > 2 ? globalConfig.padDisabledColor\n"
+         + "    readonly property color scBeatJumpColor: scJob ? (!scPadsEnabled ? globalConfig.padDisabledColor : scJob.jump === \"JumpBack\" ? globalConfig.systemBlueLedColor : globalConfig.padsModeSelectedAltColor)\n"
+         + "        : !deckConfig.padsEnabled || padIndex > 2 ? globalConfig.padDisabledColor\n"
          + "        : padIndex === 1 ? globalConfig.systemBlueLedColor : globalConfig.padsModeSelectedAltColor\n"
          + "    readonly property color scCustomBeatJumpColor: !deckConfig.padsEnabled || padIndex > 4 ? globalConfig.padDisabledColor\n"
          + "        : padIndex === 1 ? globalConfig.systemBlueLedColor : padIndex === 2 ? globalConfig.padsModeSelectedAltColor : padIndex === 3 ? globalConfig.ledYellowColor : globalConfig.systemWhiteLedColor\n"),
         ("    listenToEditable: !perQuadrantColors\n", "    listenToEditable: !scBeatJumpOn && !scCustomBeatJumpOn && !perQuadrantColors\n"),
         ("    listenToFlash: !perQuadrantColors\n", "    listenToFlash: !scBeatJumpOn && !scCustomBeatJumpOn && !perQuadrantColors\n"),
         ("    pState: perQuadrantColors ? null : Planck.getProperty(padPath + \"State\")\n",
-         "    pState: scBeatJumpOn || scCustomBeatJumpOn || perQuadrantColors ? null : Planck.getProperty(padPath + \"State\")\n"),
+         "    pState: scBeatJumpOn || scCustomBeatJumpOn || perQuadrantColors ? null : scPadProp(scJob && scJob.state, \"State\")\n"),
+        ("    pAction: perQuadrantColors ? null : Planck.getProperty(padPath + \"Action\")\n", "    pAction: perQuadrantColors ? null : scPadProp(scJob && scJob.action, \"Action\")\n"),
+        ("        : Planck.getProperty(padPath + \"BackgroundActive\")\n"
+         "    readonly property bool colorOverride: !deckConfig.padsModeIsStems &&\n",
+         "        : scPadProp(scJob && scJob.active, \"BackgroundActive\")\n"
+         "    readonly property bool colorOverride: scPadsMode !== \"STEMS\" &&\n"),
+        ("pPadFlashState: perQuadrantColors ? null : Planck.getProperty(padPath + \"Flash\")\n", "pPadFlashState: perQuadrantColors ? null : scPadProp(scJob && scJob.action, \"Flash\")\n"),
+        ("        } else if (deckConfig.padsEnabled && !colorOverride && !deckConfig.padsModeIsSlice) {\n            Planck.getProperty(padPath + \"Color\")\n",
+         "        } else if (scPadsEnabled && !colorOverride && !deckConfig.padsModeIsSlice) {\n            scPadProp(scJob && scJob.color, \"Color\")\n"),
+        ("    offColor: {\n        if (deckConfig.padsEnabled) {\n", "    offColor: {\n        if (scPadsEnabled) {\n"),
+        ("            } else if (deckConfig.padsModeIsAutoLoop) {\n", "            } else if (scPadsMode === \"AUTO\") {\n"),
+        ("            } else if (deckConfig.padsModeIsStems) {\n", "            } else if (scPadsMode === \"STEMS\") {\n"),
         ("    pColor: {\n        if (deckConfig.padsEnabled && perQuadrantColors) {\n",
          "    pColor: {\n        if (scBeatJumpOn || scCustomBeatJumpOn) {\n            null\n        } else if (deckConfig.padsEnabled && perQuadrantColors) {\n"),
         ("    onColor: {\n        if (deckConfig.padsEnabled) {\n",
-         "    onColor: {\n        if (scBeatJumpOn) {\n            scBeatJumpColor\n        } else if (scCustomBeatJumpOn) {\n            scCustomBeatJumpColor\n        } else if (deckConfig.padsEnabled) {\n"),
+         "    onColor: {\n        if (scBeatJumpOn) {\n            scBeatJumpColor\n        } else if (scCustomBeatJumpOn) {\n            scCustomBeatJumpColor\n        } else if (scJob && scJob.light) {\n            pBackgroundActive && pBackgroundActive.translator && pBackgroundActive.translator.state ? scJob.light : Qt.darker(scJob.light)\n        } else if (scPadsEnabled) {\n"),
         ("        } else if ((deckConfig.padsModeIsLoop && colorOverride) || (deckConfig.padsModeIsAutoLoop && padState)) {\n"
          "            deckConfig.pTempoSyncedFlashState\n",
-         "        } else if ((deckConfig.padsModeIsLoop && colorOverride) || (deckConfig.padsModeIsAutoLoop && padState)) {\n"
+         "        } else if ((deckConfig.padsModeIsLoop && colorOverride) || (scPadsMode === \"AUTO\" && padState)) {\n"
          "            deckConfig.pTempoSyncedFlashState\n"
-         "        } else if (deckConfig.padsMode === \"CUES\" && (function() {\n"
-         "            const slot = (deckConfig.padIndexOffset || 0) + padIndex\n"
+         "        } else if (scPadsMode === \"CUES\" && (function() {\n"
+         "            const slot = scJob ? scJob.slot : (deckConfig.padIndexOffset || 0) + padIndex\n"
          "            if (slot < 1 || slot > 8) return false\n"
          "            const base = deckConfig.activeDeckTrackPath\n"
          "            const pBg = Planck.getProperty(base + \"LoopRegion\" + slot + \"BackgroundActive\")\n"
@@ -19158,13 +25310,37 @@ def edits(dev: bool):
     scaled["airAssignments/OutputAssignment/ColorOutputAssignment.qml"] = ([
         ("    property bool debug: false\n",
          "    property bool debug: false\n"
-         "    // EngineX: dimming now happens after gamma in the C hook (snd_seq_event_output_direct); QML sends the stock colour.\n"
+         "    // EngineX: SysEx decks dim after gamma in the C hook (snd_seq_event_output_direct) and get stock colours here.\n"
+         "    // JP21 (SC LIVE 4) packs RGB into 2-bit-per-channel NoteOn velocity via device.colorToMidiVelocity, which the\n"
+         "    // hook passes straight through, so scScaled() dims JP21's 2-bit levels directly (#475).\n"
          "    property real scBrightness: typeof globalConfig !== \"undefined\" && globalConfig && globalConfig.scPadBrightness ? globalConfig.scPadBrightness : 1\n"
          "    onScBrightnessChanged: if (enabled) device.sendColor(channel, idx, privatePart.scScaled())\n"),
         ("                device.sendColor(channel, idx, outputColor)\n", "                device.sendColor(channel, idx, scScaled())\n"),
         ("        id: privatePart\n",
          "        id: privatePart\n"
-         "        function scScaled() { return outputColor }\n"),
+         "        function scScaled() {\n"
+         "            if (typeof device === \"undefined\" || !device || typeof device.colorToMidiVelocity !== \"function\")\n"
+         "                return outputColor\n"
+         "            if (scBrightness >= 0.99) return outputColor\n"
+         "            function q(v) { return Math.min(3, Math.floor(Math.max(0, Math.min(1, v)) * 4.5)) }\n"
+         "            var qr = q(outputColor.r), qg = q(outputColor.g), qb = q(outputColor.b)\n"
+         "            var m = Math.max(qr, qg, qb)\n"
+         "            if (m === 0) return outputColor\n"
+         "            // The SC LIVE 4 panel has three lit levels per colour and no dimming\n"
+         "            // command, and stock uses all three: a set hot cue is 3, Roll's other\n"
+         "            // sizes 2 next to the active 3, an empty pad level-1 grey (#475).\n"
+         "            // 80/60%: one level down, so those states stay apart. 50% and below:\n"
+         "            // the lowest lit level. A colour never becomes the empty pad's level-1\n"
+         "            // grey unless it was grey or white: then only its strongest channels stay\n"
+         "            // lit (lavender #AA72FF is (1,0,1), not (1,1,1)). A lit pad stays lit.\n"
+         "            var down = scBrightness >= 0.55 ? 1 : 2\n"
+         "            var target = Math.max(1, m - down)\n"
+         "            function sc(c) { return c === 0 ? 0 : target === 1 ? Math.round(c / m) : Math.min(target, Math.max(1, Math.round(c * target / m))) }\n"
+         "            var enc = [0, 0.30, 0.55, 0.85]\n"
+         "            var lr = sc(qr), lg = sc(qg), lb = sc(qb)\n"
+         "            if (target === 1 && lr && lg && lb && !(qr === qg && qg === qb)) { lr = qr === m ? 1 : 0; lg = qg === m ? 1 : 0; lb = qb === m ? 1 : 0 }\n"
+         "            return Qt.rgba(enc[lr], enc[lg], enc[lb], outputColor.a)\n"
+         "        }\n"),
     ])
     # Stock defects that surface mid-set when the deck booted offline (path is
     # /Engine/DeckN/PlayState, as PausePlayingDeckHint.qml reads it).
@@ -19218,7 +25394,7 @@ def edits(dev: bool):
         ("                id: albumArt\n",
          "                id: albumArt\n" + art_retry("                ", "microDeck.deckIndex", "microDeck.loadedDeckAlbumArtPath", "albumArt")),
         ("                source: microDeck.loadedDeckAlbumArtPath\n",
-         f"                source: {GUARD} ? root.scDeckArtUrl(microDeck.deckIndex, microDeck.loadedDeckAlbumArtPath, albumArt.scArtTick, microDeck.loadedDeckSongName) : microDeck.loadedDeckAlbumArtPath\n")]
+         f"                source: {GUARD} ? root.scDeckArtUrl(microDeck.deckIndex, microDeck.loadedDeckAlbumArtPath, albumArt.scArtTick, microDeck.loadedDeckSongName, albumArt.scArtMissed) : microDeck.loadedDeckAlbumArtPath\n")]
     scaled["Skins/EngineOS/UI/CompositeControls/MediaDeck/MediaDeckLoader.qml"] = [(
         "    readonly property bool isPlaylistDeck: playlistView && playlistView.isOpen && deckIndex === playlistDeckIndex\n",
         "    readonly property bool isPlaylistDeck: playlistView && playlistView.isOpen && deckIndex === playlistDeckIndex\n"
@@ -19238,6 +25414,10 @@ def edits(dev: bool):
     scaled["Skins/EngineOS/UI/CompositeControls/Deck/Deck.qml"] = [(
         "            layer.enabled: deck.contentOpacity < 1\n",
         "            layer.enabled: false\n",
+    ), (
+        "        id: contentLoader\n        sourceComponent: deck.useLayoutProxyDeck ? newDeckContentComponent : legacyDeckContentComponent\n",
+        "        id: contentLoader\n" + later_loader("deck.visible", "true", " " * 8) + "\n"
+        "        sourceComponent: deck.useLayoutProxyDeck ? newDeckContentComponent : legacyDeckContentComponent\n",
     )]
     scaled["Skins/EngineOS/UI/CompositeControls/Waveform/Waveform.qml"] = [(
         "                visible: lockedDeckHint.active\n",
@@ -19273,6 +25453,66 @@ def edits(dev: bool):
         "            Layout.topMargin: artistSong.titleTopPadding\n"
         '            scKeepScroll: ["JP07", "JP08", "JP13", "JP14"].indexOf(Config.device.name) >= 0\n',
     ))
+    # #501: scArtistBeside (set only by the 4-deck GroupedMini header of a loaded deck) puts the artist beside the title, both in
+    # their stock fonts (songTextFont / artistTextFont; no size is changed), when the column has room for one stock line only.
+    # The title takes its own width (text plus its icons) up to the room left by the artist, but never under 60 % of the column;
+    # the artist gets the rest. A longer text is clipped with the stock fade and scrolls on the active deck (stock
+    # ScrollableWrapper), so the two never overlap. Widths go through Layout.maximumWidth, not preferredWidth, so the row's
+    # implicit width does not follow its own width (no binding loop). The artist sits on the title's baseline.
+    # Those child maxima follow ArtistSong's own width, and a layout's implicit maximum is the sum of its children's: the header
+    # row could then shrink ArtistSong but never widen it again (a header created on a loaded deck, 2 -> 4 decks mid-set, kept
+    # 157 of 258 px). ArtistSong's own maximum is therefore set explicitly to stock's (unbounded: stock's children have none).
+    scaled[bj + "Deck/DeckItem/ArtistSong.qml"] += [
+        # The stock artist line under the title steps aside through its own artistVisible (default true, so every other header
+        # and a header that sets artistVisible keep stock behaviour); its stock visible binding stays as it is.
+        ("    property bool artistVisible: true\n",
+         "    property bool scArtistBeside: false\n    property bool artistVisible: !scArtistBeside\n"
+         "    Layout.maximumWidth: Number.POSITIVE_INFINITY\n"),
+        ("    ColumnLayout {\n        id: textColumn\n        Layout.fillHeight: true\n        Layout.fillWidth: true\n",
+         "    ColumnLayout {\n        id: textColumn\n        Layout.fillHeight: true\n        Layout.fillWidth: true\n"
+         "        Layout.maximumWidth: artistSong.scBesideShown ? artistSong.scTitleWidth : Number.POSITIVE_INFINITY\n"),
+        ("    readonly property bool scNoSkipKeys: ",
+         "    readonly property bool scBesideShown: scArtistBeside && !onlyFileName && artistName.length > 0\n"
+         # The provider icon shows for a streaming track and, through the pack's own service mark (#305), on a shadow copy of a
+         # streaming deck: the same condition as the icon's.
+         "    readonly property string scTitleMark: typeof root !== \"undefined\" && root && root.scSlotIcon ? root.scSlotIcon(trackSource, deckIndex) : \"\"\n"
+         "    readonly property real scTitleIcons: {\n"
+         "        let n = 0\n"
+         "        if (isStemmed && (Planck.hasStemsPreRenderedPlayback() || (isDemoContent && Config.device.hasDemoContentPreRenderedStems))) n++\n"
+         "        if (isComputerDeck && iconImage !== \"\") n++\n"
+         "        if (isStreamingTrack || scTitleMark !== \"\") n++\n"
+         "        if (isDownloaded) n++\n"
+         "        if (explicitLyrics) n++\n"
+         "        return n * (iconWidth + 4)\n"
+         "    }\n"
+         "    readonly property real scBesideRoom: Math.max(0, width - spacing - (scSkipKeys.visible ? scSkipKeys.width + spacing : 0))\n"
+         "    readonly property real scTitleWidth: Math.floor(Math.min(Math.ceil(songTextMetrics.advanceWidth) + scTitleIcons,\n"
+         "        Math.max(scBesideRoom * 0.6, scBesideRoom - Math.ceil(artistTextMetrics.advanceWidth))))\n"
+         "    FontMetrics {\n        id: scSongMetrics\n        font: artistSong.songTextFont\n    }\n"
+         "    FontMetrics {\n        id: scArtistMetrics\n        font: artistSong.artistTextFont\n    }\n"
+         "    ScrollableWrapper {\n"
+         "        objectName: \"EngineX_ArtistBeside\"\n"
+         "        visible: artistSong.scBesideShown\n"
+         "        Layout.fillHeight: true\n"
+         "        Layout.fillWidth: true\n"
+         "        Layout.maximumWidth: Math.max(0, artistSong.scBesideRoom - artistSong.scTitleWidth)\n"
+         "        horizontalAlignment: Qt.AlignLeft\n"
+         "        scroll: artistSong.scroll\n"
+         "        itemComponent: Text {\n"
+         "            objectName: \"Deck_Artist\"\n"
+         "            readonly property int scBaseline: Math.round((scArtistMetrics.height - scSongMetrics.height) / 2 + scSongMetrics.ascent - scArtistMetrics.ascent)\n"
+         "            anchors.verticalCenter: parent.verticalCenter\n"
+         "            topPadding: Math.max(0, 2 * scBaseline)\n"
+         "            bottomPadding: Math.max(0, -2 * scBaseline)\n"
+         "            font: artistSong.artistTextFont\n"
+         "            color: artistSong.artistTextColor\n"
+         "            text: artistSong.artistName\n"
+         "            textFormat: Text.PlainText\n"
+         "            verticalAlignment: Text.AlignVCenter\n"
+         "        }\n"
+         "    }\n"
+         "    readonly property bool scNoSkipKeys: "),
+    ]
     # #461: swapping one layer for another momentarily reports a different
     # waveform count. Coalesce only the size calculation, never the layer,
     # input target, visible deck identities or audio. Keep hidden loaders
@@ -19290,9 +25530,8 @@ def edits(dev: bool):
     readonly property int visibleWaveformCount: scFastLayers && scStableCount >= 0 ? scStableCount : scRawCount
     readonly property int scRawCount: control.waveformViews.filter(""",
     )]
-    # A hidden vertical bank still binds four waveform renderers to each
-    # layer change. Leave its loaders in place and recreate their content
-    # only when entering vertical view. Keep other boards on the stock path.
+    # Stock keeps the waveforms of both directions and of all decks. Those out of sight wait for root.scLater; a hidden vertical bank
+    # still binds four waveform renderers to each layer change, so in the four-player view it is only there while it is shown.
     vertical = []
     for bank in ("left", "right"):
         anchor = f"""                id: {bank}WaveformLoader
@@ -19304,10 +25543,13 @@ def edits(dev: bool):
                 readonly property PerformanceViewWaveformInterface waveformView: control.getWaveformView(modelData)
                 readonly property PerformanceViewDeckDataInterface deckData: waveformView && waveformView.deckData
 
-                active: waveformView"""
-        vertical.append((anchor, anchor + """ && !(Config.device.name === "JP07" &&
+"""
+        vertical.append((anchor + "                active: waveformView", anchor + later_loader(
+            """!!waveformView && waveformView.visible && verticalWaveforms.control.waveformOrientation === Qt.Vertical &&
+                    waveformView.isActiveOnScreen(planckQuickView.screenLocation, verticalWaveforms.deckStyle)""",
+            """waveformView && !(Config.device.name === "JP07" &&
                     !Config.device.isPlayer && !verticalWaveforms.isPortrait &&
-                    verticalWaveforms.control.waveformOrientation === Qt.Horizontal)"""))
+                    verticalWaveforms.control.waveformOrientation === Qt.Horizontal)""", " " * 16)))
     scaled[wave_dir + "VerticalWaveforms.qml"] = vertical
     scaled[wave_dir + "HorizontalWaveforms.qml"] = [(
         "                    height: Math.min(horizontalWaveforms.waveformMaxHeight, parent.height) -",
@@ -19315,18 +25557,33 @@ def edits(dev: bool):
                         Config.device.name === "JP07" && !Config.device.isPlayer &&
                         !horizontalWaveforms.isPortrait && horizontalWaveforms.visible
                             ? waveformsContainer.calculateHeight(true) : parent.height) -""",
+    ), (
+        "                    active: waveformView\n",
+        later_loader(
+            """!!waveformView && waveformView.visible && horizontalWaveforms.control.waveformOrientation === Qt.Horizontal &&
+                        waveformView.isActiveOnScreen(planckQuickView.screenLocation, horizontalWaveforms.deckStyle)""",
+            "waveformView", " " * 20) + "\n",
     )]
-    # Each horizontal Waveform also owns a second, invisible vertical
-    # subtree. Its slip renderer still processes active-deck changes.
+    # Stock builds every Waveform twice, lying and standing, and shows the one of its container's direction, which never changes
+    # (HorizontalWaveforms and VerticalWaveforms name it as a constant). The other one is not built: it cost half of the waveforms' share
+    # of a start and went on following its deck unseen (#461 measured it at layer changes).
     scaled["Skins/EngineOS/UI/CompositeControls/Waveform/Waveform.qml"].extend([
-        ("        Item {\n            anchors.fill: parent\n            visible: waveform.waveformOrientation === Qt.Vertical\n",
+        ("        Item {\n            anchors.fill: parent\n            visible: waveform.waveformOrientation === Qt.Horizontal\n",
          """        Loader {
             anchors.fill: parent
-            active: !(Config.device.name === "JP07" && !Config.device.isPlayer &&
-                !waveform.isPortrait && waveform.waveformOrientation === Qt.Horizontal)
+            active: waveform.waveformOrientation === Qt.Horizontal
             sourceComponent: Item {
             anchors.fill: parent
-            visible: waveform.waveformOrientation === Qt.Vertical
+"""),
+        ("        }\n\n        Item {\n            anchors.fill: parent\n            visible: waveform.waveformOrientation === Qt.Vertical\n",
+         """            }
+        }
+
+        Loader {
+            anchors.fill: parent
+            active: waveform.waveformOrientation === Qt.Vertical
+            sourceComponent: Item {
+            anchors.fill: parent
 """),
         ("        }\n    }\n\n    background: Rectangle {\n        color: waveform.backgroundColor",
          "            }\n        }\n    }\n\n    background: Rectangle {\n        color: waveform.backgroundColor"),
@@ -19381,7 +25638,7 @@ def edits(dev: bool):
          "                Layout.preferredWidth: 400\n"
          "                deckIndex: modelData\n",
          "            model: deckPads.persistent ? deckPads.scPersistentDecks : deckPads.padsModel\n\n"
-         "            Pads {\n"
+         "            Loader {\n"
          "                required property int index\n"
          "                required property var modelData\n"
          "                readonly property int scDeckNum: Number(modelData)\n"
@@ -19393,7 +25650,8 @@ def edits(dev: bool):
          "                Layout.preferredWidth: 400\n"
          "                Layout.row: 0\n"
          "                Layout.column: deckPads.persistent ? (scSlot >= 0 ? scSlot : 0) : index\n"
-         "                deckIndex: scDeckNum\n"),
+         + later_loader("visible", "true", " " * 16) + "\n"
+         "                sourceComponent: Pads { deckIndex: scDeckNum }\n"),
     ]
     scaled["Skins/EngineOS/UI/CompositeControls/Decks/Decks.qml"] = [(
         "                    active: control.padsVisible &&\n"
@@ -19444,6 +25702,22 @@ def edits(dev: bool):
          "    property int scDeckIndex: 0\n"
          "    property string scPadMode: \"\"\n"
          "    property int scSlotIndex: -1\n"
+         "    property bool scFxTile: false // #511: a tile of EngineX's Stems FX, in the colour of Engine's own; scFxOut: its part is out through it\n"
+         "    property bool scFxOut: false\n"
+         "    // The tiles of an FX pad and of the plain pad of the same part have one model, and it flashes for a press on either. Each shows its own.\n"
+         "    property int scFxTap: 0 // the last press on an FX pad (scStemsFxTap in main.qml); 0: no tiles of their own here\n"
+         "    property int scFxTapSeen: 0\n"
+         "    property bool scFxTapped: false\n"
+         "    signal scFxFlash\n"
+         "    onScFxTapChanged: {\n"
+         "        const was = scFxTapSeen\n"
+         "        scFxTapSeen = scFxTap\n"
+         "        if (was >> 4 !== scFxTap >> 4 || (scFxTap & 7) !== scSlotIndex % 4 + 1) return\n"
+         "        scFxTapped = true\n"
+         "        scFxTapRest.restart()\n"
+         "        if (scFxTile) scFxFlash()\n"
+         "    }\n"
+         "    Timer { id: scFxTapRest; interval: 600; onTriggered: pad.scFxTapped = false }\n"
          "    readonly property var pScPadOffset: scDeckIndex > 0 ? Planck.getProperty(\"/Engine/Deck\" + scDeckIndex + \"/Pads/IndexOffset\") : null\n"
          "    readonly property int scRealSlot: scSlotIndex >= 0 ? (scSlotIndex + 1 + (pScPadOffset && pScPadOffset.translator ? Math.round(pScPadOffset.translator.unnormalized) : 0)) : 0\n"
          "    readonly property var pScQcExists: pad.visible && scPadMode === \"CUES\" && scDeckIndex > 0 && scRealSlot >= 1 && scRealSlot <= 8\n"
@@ -19456,10 +25730,21 @@ def edits(dev: bool):
          "        ? Planck.getProperty(\"/Engine/Deck\" + scDeckIndex + \"/Track/LoopRegionInPosition\" + scRealSlot) : null\n"
          "    readonly property bool scIsHotCueLoop: !!(pScQcPos && pScQcPos.translator && pScLrIn && pScLrIn.translator &&\n"
          "        Math.abs(pScQcPos.translator.value - pScLrIn.translator.value) <= 512)\n"),
+        ("            height: parent ? parent.height : 0\n",
+         "            height: parent ? parent.height : 0\n"
+         "            readonly property bool scLit: pad.scFxTile ? pad.scFxOut : model.backgroundActive\n"
+         "            readonly property color scColor: !pad.scFxTile ? model.color : pad.scFxOut ? \"#F4D338\" : Qt.darker(\"#F4D338\", 2.1)\n"),
+        ("            border.color: model.colorizeBorder ? Style.alpha(model.color, 0.6) : Style.surface02Color\n",
+         "            border.color: model.colorizeBorder ? Style.alpha(scColor, 0.6) : Style.surface02Color\n"),
+        ("                color: model.empty ? Style.surface02Color : model.color\n                visible: model.backgroundActive || shouldFlash",
+         "                color: model.empty ? Style.surface02Color : parent.scColor\n                visible: parent.scLit || shouldFlash"),
         ("                property bool shouldFlash: model.flash &&\n",
          "                readonly property bool scPadVisible: pad.visible\n"
          "                onScPadVisibleChanged: if (!scPadVisible && flashAnimation.running) { flashAnimation.stop(); opacity = Qt.binding(function() { return model.empty ? 1 : 0.3 }) }\n"
-         "                property bool shouldFlash: pad.visible && model.flash &&\n"),
+         "                Connections { target: pad; function onScFxFlash() { if (pad.visible) flashAnimation.restart() } }\n"
+         "                property bool shouldFlash: false\n"
+         "                onScFlashChanged: shouldFlash = scFlash && !(pad.scFxTap && (pad.scFxTile || pad.scFxTapped))\n"
+         "                readonly property bool scFlash: pad.visible && model.flash &&\n"),
         ("                    from: 1\n                    to: 0.3\n                }\n\n                Behavior on color {\n",
          "                    from: 1\n                    to: 0.3\n                }\n\n                Behavior on color {\n                    enabled: pad.visible\n"),
         ("                visible: model.activeSymbol\n",
@@ -19493,10 +25778,10 @@ def edits(dev: bool):
          "                visible: pad.padStyle === PadViewInterface.Verbal\n"
          "                elide: Text.ElideMiddle\n"
          "                readonly property string scRawLabel: model.label ? String(model.label) : \"\"\n"
-         "                text: scRawLabel.trim() !== \"\" ? scRawLabel\n"
+         "                text: scRawLabel.trim() !== \"\" ? scRawLabel + (pad.scFxTile ? \" FX\" : \"\")\n"
          "                    : (!model.empty && index === 0 && pad.scRealSlot >= 1 && pad.scPadMode === \"CUES\" ? (\"Cue \" + pad.scRealSlot)\n"
          "                    : (!model.empty && index === 0 && pad.scRealSlot >= 1 && pad.scPadMode === \"LOOPS\" ? (\"Loop \" + pad.scRealSlot) : scRawLabel))\n"
-         "                color: model.backgroundActive ? Style.font02Color : Style.font01Color\n"
+         "                color: parent.scLit ? Style.font02Color : Style.font01Color\n"
          "                Behavior on color {\n"
          "                    enabled: pad.visible\n"
          "                    ColorAnimation {\n"
@@ -19532,14 +25817,14 @@ def edits(dev: bool):
          "        Loader {\n"
          "            id: mainLoader\n"
          "            anchors.fill: parent\n"
-         "            active: control.scGrouped || control.scSplit\n"
+         + later_loader("control.visible && control.scSizeMode === PerformanceViewDeckInterface.Main", "(control.scGrouped || control.scSplit)", " " * 12) + "\n"
          "            visible: active && control.visible && control.scSizeMode === PerformanceViewDeckInterface.Main\n"
          "            sourceComponent: control.scSplit ? splitMainDeckComp : groupedMainDeckComp\n"
          "        }\n\n"
          "        Loader {\n"
          "            id: miniLoader\n"
          "            anchors.fill: parent\n"
-         "            active: control.scCanMini\n"
+         + later_loader("control.visible && control.scSizeMode === PerformanceViewDeckInterface.Mini", "control.scCanMini", " " * 12) + "\n"
          "            visible: active && control.visible && control.scSizeMode === PerformanceViewDeckInterface.Mini\n"
          "            sourceComponent: control.scSplit ? splitMiniDeckComp : groupedMiniDeckComp\n"
          "        }\n\n"
@@ -19559,7 +25844,8 @@ def edits(dev: bool):
     ]
     scaled[bj + "DeckOverview/DeckOverview.qml"].extend([
         ("            active: false\n            visible: active && control.deckData.songLoaded\n",
-         "            active: control.deckView.deckGroupMode === PerformanceViewDeckControllerInterface.Split\n"
+         later_loader("control.visible && control.deckView.deckSizeMode === PerformanceViewDeckInterface.Mini",
+                        "control.deckView.deckGroupMode === PerformanceViewDeckControllerInterface.Split", " " * 12) + "\n"
          "            visible: active && control.deckView.deckSizeMode === PerformanceViewDeckInterface.Mini && control.deckData.songLoaded\n"),
         ("            PropertyChanges {\n                target: rightComponentLoader\n                active: true\n            }\n", ""),
     ])
@@ -19583,12 +25869,43 @@ def edits(dev: bool):
         "                        Binding {\n"
         "                            target: floatTextItem\n"
         '                            property: "text"\n'
-        '                            value: control.timeInfo ? ".%1".arg(control.timeInfo.milliseconds) : ""\n'
+        # Out of sight it keeps its text (a Binding works its value out also while `when` is false).
+        '                            value: control.visible && showing && control.timeInfo ? ".%1".arg(control.timeInfo.milliseconds) : floatTextItem.text\n'
         "                            when: control.visible && showing\n"
         "                            restoreMode: Binding.RestoreNone\n"
         "                        }\n"
         "                    }\n",
     )]
+    # The beat grid editor and the Touch FX view: a tenth of a start's building, and nobody opens them before the first track.
+    # The shell of the editor (Overlay.qml, shared with other dialogs, which stay as they are) is there from the start, its content waits.
+    scaled[ROOT + "Items/Base/Overlay.qml"] = [
+        ("    property Component contentComponent\n", "    property Component contentComponent\n    property bool scWaits: false // the content is not needed at a start\n"),
+        ("    Loader {\n        width: parent.width\n        height: parent.height\n",
+         "    Loader {\n        width: parent.width\n        height: parent.height\n"
+         + later_loader("!dialog.scWaits || dialog.shown", "true", " " * 8, "scLast") + "\n"),
+        ("            topMargin: dialog.topMargin\n", "            topMargin: dialog.topMargin\n            scSlices: dialog.scWaits && !dialog.shown && root.scOwnTimes\n")]
+    # The two parts belong to the dialog's own file, so Qt does not count them to this Loader's slices: each says it itself.
+    scaled[ROOT + "Items/Base/OverlayContent.qml"] = [
+        ("    property real bottomMargin: 60\n", "    property real bottomMargin: 60\n    property bool scSlices: false\n"),
+        *((f"        id: {i}\n", f"        id: {i}\n        asynchronous: scSlices\n") for i in ("headerLoader", "contentLoader"))]
+    scaled.setdefault(ROOT + "Views/Common/BeatGridEditView/BeatGridEditView.qml", []).append((
+        '    objectName: "UniversalBeatGridEditor"\n', '    objectName: "UniversalBeatGridEditor"\n    scWaits: true\n'))
+    scaled[ROOT + "Views/TouchFx/TouchFxViewLoader.qml"] = [
+        ("    active: true\n", later_loader(
+            """{ const p = Planck.getProperty("/GUI/TouchFxViewEnabled"); return !!(p && p.translator && p.translator.state) }""", "true", "    ", "scLast") + "\n")]
+    # Built in slices, a Loader's item may come after the state that asks for it: stock turned the two sides over blindly and
+    # would leave both of them empty then.
+    scaled[ROOT + "Items/TimeInfo.qml"].extend([
+        ("            front.item.showing = !front.item.showing\n            back.item.showing = !back.item.showing\n"
+         "            implicitHeight = Qt.binding(_ => (front.item.showing ? front.implicitHeight : back.implicitHeight))\n"
+         "            implicitWidth = Qt.binding(_ => (front.item.showing ? front.implicitWidth : back.implicitWidth))\n",
+         "            if (front.item) front.item.showing = side === Flipable.Front\n            if (back.item) back.item.showing = side === Flipable.Back\n"
+         "            implicitHeight = Qt.binding(_ => (side === Flipable.Front ? front.implicitHeight : back.implicitHeight))\n"
+         "            implicitWidth = Qt.binding(_ => (side === Flipable.Front ? front.implicitWidth : back.implicitWidth))\n"),
+        ("            onItemChanged: if (item) item.showing = true\n", "            onItemChanged: if (item) item.showing = flipable.side === Flipable.Front\n"
+         "            Component.onCompleted: if (typeof root !== \"undefined\" && root.scOwnTimes === false) root.scOwnTimes = true\n"),
+        ("            onItemChanged: if (item) item.showing = false\n", "            onItemChanged: if (item) item.showing = flipable.side === Flipable.Back\n"),
+    ])
     scaled["Skins/EngineOS/UI/CompositeControls/Deck/DeckItem/AlbumArt.qml"] = [(
         "        id: image\n"
         "        anchors.fill: parent\n"
@@ -19601,12 +25918,14 @@ def edits(dev: bool):
         "        antialiasing: true\n"
         "        fillMode: Image.PreserveAspectCrop\n"
         "        property int scArtTick: 0\n"
+        '        property string scArtMissed: ""\n'
+        f"        onStatusChanged: if (status === Image.Error && {GUARD}) scArtMissed = root.scDeckArtMissed(albumArt.deckIndex, albumArt.albumArtPath, source, scArtMissed)\n"
         "        Timer {\n"
         "            interval: 500; repeat: true\n"
         f"            running: albumArt.visible && albumArt.useOpacityMask && {GUARD} && root.scDeckArtPending(albumArt.deckIndex, albumArt.albumArtPath, image.source)\n"
         "            onTriggered: image.scArtTick = (image.scArtTick + 1) & 0xffff\n"
         "        }\n"
-        f"        source: {GUARD} ? root.scDeckArtUrl(albumArt.deckIndex, albumArt.albumArtPath, image.scArtTick, albumArt.deckView && albumArt.deckView.artistSongView ? albumArt.deckView.artistSongView.songName : \"\") : albumArt.albumArtPath\n"
+        f"        source: {GUARD} ? root.scDeckArtUrl(albumArt.deckIndex, albumArt.albumArtPath, image.scArtTick, albumArt.deckView && albumArt.deckView.artistSongView ? albumArt.deckView.artistSongView.songName : \"\", image.scArtMissed) : albumArt.albumArtPath\n"
         "        visible: false\n",
     )]
     # In the 4-deck layout the deck colour came out white (measured on a 1+3 deck with
@@ -19827,10 +26146,84 @@ def edits(dev: bool):
             '                            "/Engine/Deck%1/Color".arg(scColorDeck)\n'
             '                        )\n',
         ),
+        # Stock asks a mixer once how many channels it has, and only that answer makes it ask for the assignments. Asked while one of
+        # the two is still starting it never comes, and the page stays empty until Engine restarts (#583, the same as id-1130 round 3
+        # between two units). Ask again until it is there: Unregister, then Register, each cleared first (a repeated value is no change).
+        (
+            '    pShow: Planck.getProperty("/GUI/Scripted/ShowEngineConnect")\n',
+            '    pShow: Planck.getProperty("/GUI/Scripted/ShowEngineConnect")\n'
+            '    readonly property QObjProperty pScMixer: Planck.getProperty("/Client/EngineConnect/MixerUuid")\n'
+            '    readonly property string scMixer: pScMixer && pScMixer.translator ? pScMixer.translator.string : ""\n'
+            '    readonly property bool scUnanswered: scMixer !== "" && Planck.engineConnect.numberOfMixerChannels === 0\n'
+            '    property int scAsked: 0\n'
+            '    onScMixerChanged: scAsked = 0\n'
+            '    function scAskMixer() {\n'
+            '        for (const name of ["Unregister", "Register"]) {\n'
+            '            const p = Planck.getProperty("/RemoteState/%1/%2".arg(scMixer).arg(name))\n'
+            '            if (!p || !p.translator) return\n'
+            '            p.translator.string = ""\n'
+            '            p.translator.string = "/Mixer/NumberOfChannels"\n'
+            '        }\n'
+            '    }\n'
+            '    property Timer scAsk: Timer {\n'
+            '        interval: Math.min(30000, 1000 << Math.min(scAsked, 5))\n'
+            '        running: scUnanswered\n'
+            '        repeat: true\n'
+            '        onTriggered: { scAsked = scAsked + 1; scAskMixer() }\n'
+            '        onRunningChanged: if (!running) scAsked = 0\n'
+            '    }\n'
+            # One short line at every change for the log each unit can save (#583): how far this player has come with the mixer. No ids and no
+            # addresses: a channel is mine, another player's, nobody's (-) or not told (?).
+            '    readonly property QObjProperty pScMe: Planck.getProperty("/Network/NetworkId")\n'
+            '    readonly property string scMe: pScMe && pScMe.translator ? pScMe.translator.string : ""\n'
+            '    readonly property QObjProperty pScNumber: Planck.getProperty("/Client/Preferences/Player")\n'
+            '    readonly property QObjProperty pScChannel1: scChannel(1)\n'
+            '    readonly property QObjProperty pScChannel2: scChannel(2)\n'
+            '    readonly property QObjProperty pScChannel3: scChannel(3)\n'
+            '    readonly property QObjProperty pScChannel4: scChannel(4)\n'
+            '    function scChannel(n) { return scMixer !== "" ? Planck.getProperty("/RemoteState/%1/RemoteProperties/Mixer/ChannelAssignment%2".arg(scMixer).arg(n)) : null }\n'
+            '    function scOwner(p) {\n'
+            '        if (!p || !p.translator) return "?"\n'
+            '        let told = String(p.translator.string)\n'
+            '        if (told === "") return "?"\n'
+            '        try { told = String(JSON.parse(told).string) } catch (e) {} // another unit\'s value comes as {"string": ..., "type": 8}\n'
+            '        const who = told.split(",")\n'
+            '        return !who[0] ? "-" : (who[0] === scMe ? "mine:" : "other:") + (who[1] === "2" ? "B" : "A")\n'
+            '    }\n'
+            '    readonly property string scLine: "mixer=" + (scMixer !== "" ? "known" : "none") + " channels=" + Planck.engineConnect.numberOfMixerChannels\n'
+            '        + " assigned=" + [pScChannel1, pScChannel2, pScChannel3, pScChannel4].map(scOwner).join("/")\n'
+            '        + " asked=" + (scAsked < 6 ? scAsked : "6+") + " page=" + (startConnectTo.length > 0 ? "open" : "closed")\n'
+            '        + " player=" + (pScNumber && pScNumber.translator ? pScNumber.translator.string : "?")\n'
+            '        + " role=" + (typeof root !== "undefined" && root && root.scFourDeckRole ? root.scFourDeckRole : "stock")\n'
+            '        + (typeof root !== "undefined" && root && root.scRoleConflict ? " conflict=yes" : "")\n'
+            '    property Timer scTell: Timer { interval: 1000; onTriggered: console.warn("EngineX connect " + scLine) }\n'
+            '    onScLineChanged: scTell.restart()\n',
+        ),
     ]
+    # A mixer can leave its channel count at 0 (an SC6000 with an X1800), and stock then draws no
+    # channel button to assign the layer with. Engine Connect mixers have four. A button is there only
+    # for a channel the mixer has told us of: without one a press had nothing to write to (#583).
+    scaled[v + "EngineConnect/Layer.qml"] = [(
+        "                model: Planck.engineConnect.numberOfMixerChannels\n",
+        "                model: Planck.engineConnect.numberOfMixerChannels || 4\n",
+    ), (
+        "                    selected: thisLayer.currentAssignedChannel == index\n",
+        "                    selected: thisLayer.currentAssignedChannel == index\n"
+        "                    visible: !!pMixerChannelAssignment.translator\n",
+    )]
     scaled[v + "TouchFx/TouchFxViewLowerBar.qml"] = [(
         "            visible: Config.device.isPlayer && PlanckGUI.views.touchFxView.hasMute\n",
         f"            visible: {is_player} && PlanckGUI.views.touchFxView.hasMute\n",
+    ), (  # #509: hidden Beat FX leave the Touch FX list too; the loaded one stays listed.
+        "                    model: PlanckGUI.views.touchFxView.fxList\n"
+        "                    index: model.indexOf(PlanckGUI.views.touchFxView.loadedEffectName)\n",
+        "                    readonly property var scAll: Array.from(PlanckGUI.views.touchFxView.fxList || [])\n"
+        "                    readonly property var scShown: scAll.map((n, i) => i).filter(i => typeof root === \"undefined\" || !root.scBeatFxIsHidden || !root.scBeatFxIsHidden(scAll[i]) || scAll[i] === PlanckGUI.views.touchFxView.loadedEffectName)\n"
+        "                    model: scShown.map(i => scAll[i])\n"
+        "                    index: model.indexOf(PlanckGUI.views.touchFxView.loadedEffectName)\n",
+    ), (
+        "                        PlanckGUI.views.touchFxView.selectEffect(result)\n",
+        "                        PlanckGUI.views.touchFxView.selectEffect(popup.scShown[result])\n",
     )]
     scaled[ROOT + "Items/Base/DialogHeader.qml"] = [(
         "        if (Config.device.isPlayer) {\n",
@@ -19855,9 +26248,11 @@ def edits(dev: bool):
     out.setdefault(v + "BrowseView/Components/TrackList.qml", []).extend([(
         "\t\t\t\treadonly property int stemState: modelData.stems || 0\n"
         "\t\t\t\treadonly property real stemsRenderProgress: modelData.stemsRenderProgress || 0.0\n",
-        '\t\t\t\treadonly property string scStem: typeof root !== "undefined" && root && root.scStemState ? root.scStemState(modelData.trackId) : ""\n'
-        '\t\t\t\treadonly property int stemState: scStem === "render" ? 2 : scStem === "wait" ? 1 : (modelData.stems || 0)\n'
-        '\t\t\t\treadonly property real stemsRenderProgress: scStem === "render" ? Math.max(root.scStemOwn, 0.001) : (modelData.stemsRenderProgress || 0.0)\n',
+        '\t\t\t\treadonly property string scStem: (typeof root !== "undefined" && root && (root.scStemTotal === undefined || root.scStemTotal > 0 || root.scStemMarked) && root.scStemState) ? root.scStemState(modelData.trackId) : ""\n'
+        '\t\t\t\treadonly property int stemState: scStem === "render" ? 2 : scStem === "wait" ? 1 : (modelData.stems || 0) || (typeof root !== "undefined" && root && root.scStemMade && !isStreamingTrack && root.scStemByComputer(modelData.trackId) ? 3 : 0)\n'
+        '\t\t\t\treadonly property real stemsRenderProgress: scStem === "render" ? Math.max(root.scStemOwn, 0.001) : (modelData.stemsRenderProgress || 0.0)\n'
+        # #513: a streamed row whose Stems exist shows the icon and what made them. Only that: Engine has no Stems for the row itself, so everything else of it stays.
+        '\t\t\t\treadonly property var scStreamStem: isStreamingTrack && !stemState && typeof root !== "undefined" && root && root.scStreamStems ? root.scStreamStem(modelData.song, modelData.trackId) : undefined\n',
     )])
     out.setdefault(row_parts + "PreviewProgress.qml", []).extend([
         ("row.modelData.stems === 2 ? Qt.darker(Style.systemBlue01Color, 1.2)", "row.stemState === 2 ? Qt.darker(Style.systemBlue01Color, 1.2)"),
@@ -19866,15 +26261,15 @@ def edits(dev: bool):
     out.setdefault(row_parts + "StemsIcon.qml", []).extend([
         ("readonly property bool isStemmed: row.modelData.stems === 3\n",
          "readonly property int scStems: row.stemState !== undefined ? row.stemState : (row.modelData.stems || 0)\n"
-         "\treadonly property bool isStemmed: scStems === 3\n"),
+         "\treadonly property bool isStemmed: scStems === 3 || (scStems === 0 && row.scStreamStem !== undefined)\n"),
         ("readonly property bool renderingInProgress: row.modelData.stems === 2", "readonly property bool renderingInProgress: scStems === 2"),
         ("readonly property bool inStemsQueue: row.modelData.stems === 1", "readonly property bool inStemsQueue: scStems === 1"),
-        ("&& row.modelData.stems !== 0", "&& scStems !== 0"),
+        ("&& row.modelData.stems !== 0", "&& (scStems !== 0 || row.scStreamStem !== undefined)"),
         # Which engine or model made this track's Stems: a small label right of the icon, inside the icon's own item. Every layout state
         # anchors the title to stemsIcon.right, so a wider icon item moves the title over and nothing else needs to change. The text is
         # read from root.scStemSrcLabel (memory only; see scStemSrcPoll), and only a stemmed row shows it.
         ("    width: 24\n    height: 24\n    visible:",
-         "    readonly property string scSrcText: typeof root !== \"undefined\" && root && root.scStemSrcLabel && row.modelData ? root.scStemSrcLabel(row.modelData.trackId) : \"\"\n"
+         "    readonly property string scSrcText: (isStemmed && typeof root !== \"undefined\" && root && !root.scMinimalVisuals && root.scStemSrcLabel && row.modelData) ? (scStems === 3 ? root.scStemSrcLabel(row.modelData.trackId) : root.scStemSrcName(row.scStreamStem)) : \"\"\n"
          "    width: 24 + (scLabel.visible ? scLabel.width + 5 : 0)\n    height: 24\n    visible:"),
         ("        anchors.centerIn: parent\n        visible: isStemmed || inStemsQueue",
          "        x: 0\n        anchors.verticalCenter: parent.verticalCenter\n        visible: isStemmed || inStemsQueue"),
@@ -19903,94 +26298,51 @@ def edits(dev: bool):
         "\t\t\troot.scStemText(row.scStem, row.stemsRenderProgress, root.scStemLeft)\n"
         "\t\t} else if (row.isRenderingStems) {",
     )])
+    # As stock does while it renders a row: "Download failed" and "Stems…" need the place of the rating (#513, seen on the real screen).
+    out.setdefault(row_parts + "BrowseViewRating.qml", []).append((
+        "        !row.isRenderingStems &&\n", "        !row.isRenderingStems &&\n        !row.scStem &&\n"))
     # #336 S7: long-session UI longevity.
-    # 1) BreadcrumbView proxy-model lifecycle: StackViewHandler parents each
-    # root proxy model to breadcrumbView without destroying it on replace(),
-    # and BreadcrumbStackView overwrites/splices/clears childModels[] or pushes
-    # deepSelect models without releasing replaced instances. Track ownership
-    # with scOwnsModel, publish childModels mutations via observable
-    # scChildModelsRev (without reading it inside the childModel binding) so
-    # currentItemChildModel refreshes before old proxies are destroyed, and
-    # release unreferenced models via scReleaseChildModel() (O(depth) per
-    # released model; O(k * depth) for k models on bulk splice/clear).
-    svh_rel = v + "BrowseView/Components/BreadcrumbView/Handlers/StackViewHandler.qml"
+    # 1) The browser's lists keep their models as in stock: nothing is freed before its list goes (freeing them ourselves restarted
+    # decks, #499).
+    # A row Engine asks for while a list slides waits for the end of the slide. Its plain index still says "valid" after its
+    # drive has gone, and Engine does not survive it. The breadcrumb's models keep theirs as a persistent index, which turns
+    # into "no row" then, so the request waits in one of those (scHold). An index that means "no row" from the start (the
+    # header) passes as in stock.
     bsv_rel = v + "BrowseView/Components/BreadcrumbView/BreadcrumbStackView.qml"
-    bv_rel = v + "BrowseView/Components/BreadcrumbView/BreadcrumbView.qml"
     ind = "    "
-    out.setdefault(svh_rel, []).extend([(
-        "                        model: breadcrumbView.createModelComponent(\n"
-        "                            breadcrumbView,\n"
-        "                            breadcrumbView.model,\n"
-        "                            breadcrumbView.rootModelIndex\n"
-        "                        ),\n",
-        "                        model: breadcrumbView.createModelComponent(\n"
-        "                            breadcrumbView,\n"
-        "                            breadcrumbView.model,\n"
-        "                            breadcrumbView.rootModelIndex\n"
-        "                        ),\n"
-        "                        scOwnsModel: true,\n",
-    )])
-
-    def _breadcrumb_lifecycle_edits(i):
-        clear_body = (
-            f"{i*5}const prevModels = contentView.childModels\n"
-            f"{i*5}contentView.childModels = []\n"
-            f"{i*5}stackView.scNotifyChildModels(contentView)\n"
-            f"{i*5}for (let i = 0; i < prevModels.length; i++) stackView.scReleaseChildModel(prevModels[i])\n"
-        )
-        rows_inserted = (f"{i*5}contentView.childModels = []\n", clear_body)
-        return [
-            (f"{i}function deepSelectRememberedLocation(",
-             f"{i}property var scChildModelsSeq: ({{ n: 0 }})\n\n"
-             f"{i}function scNotifyChildModels(cv) {{\n"
-             f"{i*2}if (!cv) return\n"
-             f"{i*2}scChildModelsSeq.n = (scChildModelsSeq.n + 1) % 1000000000\n"
-             f"{i*2}cv.scChildModelsRev = scChildModelsSeq.n\n"
-             f"{i}}}\n\n"
-             f"{i}function scReleaseChildModel(m) {{\n"
-             f"{i*2}if (!m || typeof m.destroy !== \"function\") return\n"
-             f"{i*2}for (let i = 0; i < stackView.depth; i++) {{\n"
-             f"{i*3}const it = stackView.get(i, StackView.DontLoad)\n"
-             f"{i*3}if (it && it.model === m) {{\n"
-             f"{i*4}it.scOwnsModel = true\n"
-             f"{i*4}return\n"
-             f"{i*3}}}\n"
-             f"{i*2}}}\n"
-             f"{i*2}m.destroy()\n"
-             f"{i}}}\n\n"
-             f"{i}function deepSelectRememberedLocation("),
-            (f"{i*6}model: childModel,\n{i*6}name: itemId,\n",
-             f"{i*6}model: childModel,\n{i*6}scOwnsModel: true,\n{i*6}name: itemId,\n"),
-            (f"{i*7}model: childModel,\n{i*7}name: currentItem.model.data(index),\n",
-             f"{i*7}model: childModel,\n{i*7}scOwnsModel: true,\n{i*7}name: currentItem.model.data(index),\n"),
-            (f"{i*3}property var childModels: []\n",
-             f"{i*3}property var childModels: []\n{i*3}property bool scOwnsModel: false\n{i*3}property int scChildModelsRev: 0\n"),
-            (f"{i*4}breadcrumbView.stackviewContentDestroyed()\n{i*3}}}\n",
-             f"{i*4}breadcrumbView.stackviewContentDestroyed()\n"
-             f"{i*4}if (scOwnsModel && model && typeof model.destroy === \"function\") {{\n"
-             f"{i*5}model.destroy()\n"
-             f"{i*4}}}\n"
-             f"{i*3}}}\n"),
-            (f"{i*5}contentView.childModels.splice(first, last - first + 1)\n",
-             f"{i*5}const removed = contentView.childModels.splice(first, last - first + 1)\n"
-             f"{i*5}stackView.scNotifyChildModels(contentView)\n"
-             f"{i*5}for (let i = 0; i < removed.length; i++) stackView.scReleaseChildModel(removed[i])\n"),
-            rows_inserted,
-            (f"{i*6}contentView.childModels[rowIndex] = newChildModel\n",
-             f"{i*6}const prevChild = contentView.childModels[rowIndex]\n"
-             f"{i*6}contentView.childModels[rowIndex] = newChildModel\n"
-             f"{i*6}stackView.scNotifyChildModels(contentView)\n"
-             f"{i*6}if (prevChild && prevChild !== newChildModel) {{\n"
-             f"{i*7}stackView.scReleaseChildModel(prevChild)\n"
-             f"{i*6}}}\n"),
-        ]
-
-    out.setdefault(bsv_rel, []).extend(_breadcrumb_lifecycle_edits(ind))
-    out.setdefault(bv_rel, []).extend([(
-        f"{ind*3}contentContainer.stackView.currentItem.childModels[currentIndex]\n",
-        f"{ind*3}contentContainer.stackView.currentItem && contentContainer.stackView.currentItem.scChildModelsRev !== -1\n"
-        f"{ind*4}? contentContainer.stackView.currentItem.childModels[currentIndex] : null\n",
-    )])
+    out.setdefault(bsv_rel, []).extend([
+        (f"{ind}function deepSelectRememberedLocation(",
+         f"{ind}Component {{\n"
+         f"{ind*2}id: scWaitingRow\n"
+         f"{ind*2}HierarchyFilterModel {{ readonly property bool scHeld: true }}\n"
+         f"{ind}}}\n\n"
+         f"{ind}function scHold(at) {{\n"
+         f"{ind*2}return at && at.valid ? scWaitingRow.createObject(stackView, {{ sourceModel: at.model, sourceParentIndex: at }}) : at\n"
+         f"{ind}}}\n\n"
+         f"{ind}function scQueueRow(at) {{\n"
+         f"{ind*2}const old = queuedSelectionInfo.index\n"
+         f"{ind*2}queuedSelectionInfo.index = scHold(at)\n"
+         f"{ind*2}if (old && old.scHeld) old.destroy()\n"
+         f"{ind}}}\n\n"
+         f"{ind}function deepSelectRememberedLocation("),
+        (f"{ind*3}queuedSelectionInfo.index = modelIndex\n",
+         f"{ind*3}scQueueRow(modelIndex)\n"),
+        (f"{ind*3}if (queuedSelectionInfo.index !== null) {{\n"
+         f"{ind*4}selectIndexInDelegate(\n"
+         f"{ind*5}queuedSelectionInfo.index,\n",
+         f"{ind*3}if (queuedSelectionInfo.index !== null) {{\n"
+         f"{ind*4}const scHeld = !!queuedSelectionInfo.index && !!queuedSelectionInfo.index.scHeld\n"
+         f"{ind*4}const scRow = scHeld ? queuedSelectionInfo.index.sourceParentIndex : queuedSelectionInfo.index\n"
+         f"{ind*4}if (!scHeld || scRow && scRow.valid) selectIndexInDelegate(\n"
+         f"{ind*5}scRow,\n"),
+        (f"{ind*4}queuedSelectionInfo.index = null\n",
+         f"{ind*4}scQueueRow(null)\n"),
+    ])
+    # A current item without a model for a moment: the last index stays (stock's handler throws there, #499).
+    out.setdefault(v + "BrowseView/Components/BreadcrumbView/Handlers/CurrentModelIndexHandler.qml", []).append((
+        "                stackView.currentItem.model.sourceParentIndex\n",
+        "                stackView.currentItem.model ? stackView.currentItem.model.sourceParentIndex : currentModelIndexHandler.currentModelIndex\n",
+    ))
     # 2) Bounded async album art on non-BrowseView slots: set explicit
     # sourceSize + asynchronous: true to request smaller decoded textures off
     # the main UI thread instead of unscaled full-resolution textures.
@@ -20024,7 +26376,25 @@ def edits(dev: bool):
     property string scComment: String(trackData.comment || "")
     property string scLabel: String(trackData.label || "")
     property string scEditField: ""
+    property string scMetadataDialogTitle: ""
+    property string scMetadataDialogLabel: ""
+    property string scMetadataDialogText: ""
+    property bool scMetadataDialogOpen: false
+    property string scEditMetadataTrack: ""
     property string scMetadataStatus: ""
+    property var scHotCueNames: ["", "", "", "", "", "", "", ""]
+    property var scHotCueExists: [false, false, false, false, false, false, false, false]
+    property int scEditHotCueIndex: -1
+    property int scEditHotCueDeck: 0
+    property string scEditHotCueDrive: ""
+    property int scEditHotCueTrackId: 0
+    property string scEditHotCueTrackUri: ""
+    property string scEditHotCueTrackNetworkPath: ""
+    property string scHotCueDialogTitle: ""
+    property string scHotCueDialogLabel: ""
+    property string scHotCueDialogText: ""
+    property bool scHotCueDialogOpen: false
+    property string scHotCueStatus: ""
     readonly property QObjProperty scDeckTrackUri: trackData.infoFromDeck && trackData.deckIndex > 0
         ? Planck.getProperty("/Engine/Deck%1/Track/TrackUri".arg(trackData.deckIndex)) : null
     readonly property QObjProperty scDeckTrackNetworkPath: trackData.infoFromDeck && trackData.deckIndex > 0
@@ -20032,6 +26402,25 @@ def edits(dev: bool):
     readonly property QObjProperty scDeckTrackId: trackData.infoFromDeck && trackData.deckIndex > 0
         ? Planck.getProperty("/Engine/Deck%1/Track/TrackId".arg(trackData.deckIndex)) : null
     readonly property bool scMetadataEditable: trackData.infoFromDeck && trackData.deckIndex > 0
+    // #545: the number of the shown track when a list opened this screen and the track has Stems of its own on a drive, else null. Read from the
+    // list as fileMissing is, so it follows the selection, and again whenever the list says that something in it changed: the screen stays open while
+    // the Stems are deleted. Streamed tracks, network drives and a deck's own track have none to delete here.
+    property var scStemsTrack: null
+    onCurrentModelIndexChanged: scStemsTrack = scStemsTrackAt(currentModelIndex)
+    Connections {
+        target: trackInfo.visible ? trackInfo.collectionModel : null
+        function onDataChanged() { trackInfo.scStemsTrack = trackInfo.scStemsTrackAt(trackInfo.currentModelIndex) }
+    }
+
+    function scStemsTrackAt(index) {
+        if (!showTrackInfoFromList || showTrackInfoFromDeck || !collectionModel || !index) return null
+        if (Planck.librarianController.devicesController.isCurrentDeviceNetworkDrive) return null
+        const role = AbstractCollectionModel
+        if (Number(collectionModel.data(index, role.Stems)) !== 3) return null
+        if (collectionModel.data(index, role.IsStreamingTrack) || collectionModel.data(index, role.ProviderName)) return null
+        const track = collectionModel.data(index, role.TrackId)
+        return track > 0 ? track : null
+    }
 
     function scTranslatorString(prop) {
         return prop && prop.translator ? String(prop.translator.string || "") : ""
@@ -20045,10 +26434,11 @@ def edits(dev: bool):
     function scOpenMetadata(field, value) {
         if (!scMetadataEditable) return
         scEditField = field
-        scMetadataDialog.field.title = root.scT("Edit %1").arg(field)
-        scMetadataDialog.field.label = root.scT(field)
-        scMetadataDialog.field.text = value
-        scMetadataDialog.field.placeholder = value
+        scMetadataDialogTitle = root.scT("Edit %1").arg(root.scT(field))
+        scMetadataDialogLabel = root.scT(field)
+        scMetadataDialogText = String(value || "")
+        scEditMetadataTrack = scMetadataTrack()
+        scMetadataDialogOpen = true
         root.openDialogComponent(scMetadataDialog)
     }
 
@@ -20071,7 +26461,23 @@ def edits(dev: bool):
         return match ? match[1] : ""
     }
 
+    // Which song the deck holds; "" when the song has no identity of its own.
+    function scMetadataTrack() {
+        const id = scTranslatorNumber(scDeckTrackId)
+        const uri = scTranslatorString(scDeckTrackUri)
+        const net = scTranslatorString(scDeckTrackNetworkPath)
+        if (!scMetadataEditable || !(id > 0 || uri !== "" || net !== "")) return ""
+        return JSON.stringify([trackData.deckIndex, scMetadataDrive(), id, uri, net])
+    }
+
     function scCommitMetadata(field, value) {
+        // The deck can load the next song while the keyboard is open, or before the reply arrives.
+        const track = scEditMetadataTrack
+        const sameTrack = () => track !== "" && scMetadataTrack() === track
+        if (!sameTrack()) {
+            scMetadataStatus = root.scT("Metadata edit was not saved")
+            return
+        }
         const next = {genre: scGenre, comment: scComment, label: scLabel}
         next[field.toLowerCase()] = String(value)
         const previous = {genre: scGenre, comment: scComment, label: scLabel}
@@ -20081,7 +26487,7 @@ def edits(dev: bool):
         scLabel = next.label
         const req = new XMLHttpRequest()
         req.onreadystatechange = function() {
-            if (req.readyState !== 4) return
+            if (req.readyState !== 4 || !sameTrack()) return
             if (req.status !== 200) {
                 if (!stockWrite) {
                     scGenre = previous.genre
@@ -20113,17 +26519,175 @@ def edits(dev: bool):
 
     readonly property Component scMetadataDialog: TextInputDialog {
         id: scMetadataDialog
+        objectName: "TrackInfo_MetadataDialog"
+        field.title: trackInfo.scMetadataDialogTitle
+        field.label: trackInfo.scMetadataDialogLabel
+        field.text: trackInfo.scMetadataDialogText
+        field.placeholder: trackInfo.scMetadataDialogText
         field.doneButtonTitle: root.scT("Done")
         field.cancelButtonTitle: root.scT("Cancel")
         onDone: text => trackInfo.scCommitMetadata(trackInfo.scEditField, text)
+        Component.onDestruction: trackInfo.scMetadataDialogOpen = false
+    }
+
+    function scHotCueReadOnly() {
+        // Not by the "Read-only media" setting: a rekordbox drive mounted read-only keeps its
+        // library on the deck. The request is refused (403) when it would write to a drive.
+        try {
+            const lib = Planck && Planck.librarianController
+            const drv = scMetadataDrive()
+            if (lib && drv) {
+                const mp = "/media/" + drv
+                if (lib.isDeviceRegistered && lib.isDeviceRegistered(mp) &&
+                    lib.isStreamingStorageCandidate && !lib.isStreamingStorageCandidate(mp)) {
+                    return true
+                }
+            }
+            if (lib && lib.devicesController && lib.devicesController.isCurrentDeviceReadOnly) {
+                return true
+            }
+        } catch (e) {}
+        return false
+    }
+
+    function scRefreshHotCues() {
+        const names = ["", "", "", "", "", "", "", ""]
+        const exists = [false, false, false, false, false, false, false, false]
+        if (scMetadataEditable) {
+            for (let i = 0; i < 8; i++) {
+                try {
+                    const exProp = Planck.getProperty("/Engine/Deck%1/Track/QuickCue%2Exists".arg(trackData.deckIndex).arg(i + 1))
+                    const nmProp = Planck.getProperty("/Engine/Deck%1/Track/QuickCue%2Name".arg(trackData.deckIndex).arg(i + 1))
+                    exists[i] = !!(exProp && exProp.translator && (exProp.translator.state || exProp.translator.value))
+                    names[i] = scTranslatorString(nmProp)
+                } catch (e) {}
+            }
+        }
+        scHotCueExists = exists
+        scHotCueNames = names
+        scHotCueStatus = ""
+    }
+
+    function scOpenHotCue(index) {
+        if (!scMetadataEditable || index < 0 || index > 7) return
+        if (scHotCueReadOnly()) {
+            scHotCueStatus = root.scT("Read-only media: hot cue comments cannot be saved")
+            return
+        }
+        scEditHotCueIndex = index
+        scEditHotCueDeck = trackData.deckIndex
+        scEditHotCueDrive = scMetadataDrive()
+        scEditHotCueTrackId = scTranslatorNumber(scDeckTrackId)
+        scEditHotCueTrackUri = scTranslatorString(scDeckTrackUri)
+        scEditHotCueTrackNetworkPath = scTranslatorString(scDeckTrackNetworkPath)
+        const current = String((scHotCueNames && scHotCueNames[index]) || "")
+        const title = root.scT("Hot Cue %1").arg(index + 1)
+        scHotCueDialogTitle = root.scT("Edit %1").arg(title)
+        scHotCueDialogLabel = title
+        scHotCueDialogText = current
+        scHotCueDialogOpen = true
+        root.openDialogComponent(scHotCueDialog)
+    }
+
+    function scWriteStockHotCueName(deckIdx, index, value) {
+        if (deckIdx <= 0 || index < 0 || index > 7) return false
+        try {
+            const prop = Planck.getProperty("/Engine/Deck%1/Track/QuickCue%2Name".arg(deckIdx).arg(index + 1))
+            if (!prop || !prop.translator) return false
+            prop.translator.string = String(value)
+            return true
+        } catch (e) {
+            return false
+        }
+    }
+
+    function scCommitHotCue(index, value) {
+        if (index < 0 || index > 7) return
+        if (scHotCueReadOnly()) {
+            scHotCueStatus = root.scT("Read-only media: hot cue comments cannot be saved")
+            return
+        }
+        // A deck number can already belong to the next song when the reply arrives.
+        const deckIdx = scEditHotCueDeck
+        const drive = scEditHotCueDrive
+        const trackId = scEditHotCueTrackId
+        const trackUri = scEditHotCueTrackUri
+        const netPath = scEditHotCueTrackNetworkPath
+        const sameTrack = () => trackData.infoFromDeck && trackData.deckIndex === deckIdx &&
+            scMetadataDrive() === drive &&
+            (trackId > 0 || trackUri !== "" || netPath !== "") &&
+            scTranslatorNumber(scDeckTrackId) === trackId &&
+            scTranslatorString(scDeckTrackUri) === trackUri &&
+            scTranslatorString(scDeckTrackNetworkPath) === netPath
+        if (!sameTrack()) {
+            scHotCueStatus = root.scT("Hot cue comment was not saved")
+            return
+        }
+        const previous = scHotCueNames ? scHotCueNames.slice() : ["", "", "", "", "", "", "", ""]
+        const label = String(value)
+        const req = new XMLHttpRequest()
+        req.onreadystatechange = function() {
+            if (req.readyState !== 4 || !sameTrack()) return
+            if (req.status === 403) {
+                scHotCueNames = previous
+                scHotCueStatus = root.scT("Read-only media: hot cue comments cannot be saved")
+                return
+            }
+            if (req.status !== 200) {
+                scHotCueNames = previous
+                scHotCueStatus = root.scT("Hot cue comment was not saved")
+                return
+            }
+            let savedLabel = label
+            let pending = false
+            try {
+                const reply = JSON.parse(req.responseText)
+                if (reply && reply.cues && reply.cues[index]) {
+                    savedLabel = String(reply.cues[index].label || "")
+                }
+                pending = !!(reply && reply.pending)
+            } catch (e) {}
+            const stockWrite = scWriteStockHotCueName(deckIdx, index, savedLabel)
+            const updated = scHotCueNames ? scHotCueNames.slice() : previous.slice()
+            updated[index] = savedLabel
+            scHotCueNames = updated
+            scHotCueStatus = (!stockWrite && pending) ? root.scT("Queued until the drive is inserted") : ""
+        }
+        req.open("POST", "http://127.0.0.1:8080/v1/enginex/hotcues")
+        req.setRequestHeader("Content-Type", "application/json")
+        req.send(JSON.stringify({
+            drive: drive,
+            trackId: trackId,
+            trackUri: trackUri,
+            trackNetworkPath: netPath,
+            stockEdit: deckIdx > 0,
+            index: index,
+            label: label
+        }))
+    }
+
+    readonly property Component scHotCueDialog: TextInputDialog {
+        id: scHotCueDialog
+        objectName: "TrackInfo_HotCueDialog"
+        field.title: trackInfo.scHotCueDialogTitle
+        field.label: trackInfo.scHotCueDialogLabel
+        field.text: trackInfo.scHotCueDialogText
+        field.placeholder: trackInfo.scHotCueDialogText
+        field.doneButtonTitle: root.scT("Done")
+        field.cancelButtonTitle: root.scT("Cancel")
+        onDone: text => trackInfo.scCommitHotCue(trackInfo.scEditHotCueIndex, text)
+        Component.onDestruction: trackInfo.scHotCueDialogOpen = false
     }
 '''),
+        ('            if (root.foregroundHasChildren) {\n                closeOverlay()\n            }\n',
+         '            if (root.foregroundHasChildren && !trackInfo.scHotCueDialogOpen && !trackInfo.scMetadataDialogOpen) {\n                closeOverlay()\n            }\n'),
         ('        if (showTrackInfoFromDeck) {\n            trackData.currentRating = trackData.rawRating\n',
          '        if (showTrackInfoFromDeck) {\n'
          '            scGenre = String(trackData.genre || "")\n'
          '            scComment = String(trackData.comment || "")\n'
          '            scLabel = String(trackData.label || "")\n'
          '            scMetadataStatus = ""\n'
+         '            scRefreshHotCues()\n'
          '            trackData.currentRating = trackData.rawRating\n'),
         ('            Qt.callLater(() => {\n                trackData.updateRating()\n            })\n',
          '            Qt.callLater(() => {\n'
@@ -20131,6 +26695,7 @@ def edits(dev: bool):
          '                scComment = String(trackData.comment || "")\n'
          '                scLabel = String(trackData.label || "")\n'
          '                scMetadataStatus = ""\n'
+         '                scRefreshHotCues()\n'
          '                trackData.updateRating()\n'
          '            })\n'),
         ('text: trackData.streamingSource || "Local Drive"\n',
@@ -20150,6 +26715,130 @@ def edits(dev: bool):
         ('                        text: trackData.comment || " -"\n',
          '                        text: trackInfo.scComment || " -"\n'
          '                        MouseArea { objectName: "TrackInfo_EditComment"; anchors.fill: parent; enabled: trackInfo.scMetadataEditable; onClicked: trackInfo.scOpenMetadata("Comment", trackInfo.scComment) }\n',
+        ),
+        # #545: Delete Stems stands where the rating leaves room. root.scReRoute is the way of the Stems list's own swipe: it asks first, refuses a
+        # track that a deck holds, and acts on this library, this number and this file only.
+        ('                    Rectangle {\n                        id: ratingBorder\n',
+         '''                    Rectangle {
+                        objectName: "TrackInfo_DeleteStems"
+                        visible: trackInfo.scStemsTrack !== null
+                        anchors {
+                            right: parent.right
+                            rightMargin: 16
+                            verticalCenter: parent.verticalCenter
+                        }
+                        width: Math.min(scDeleteStemsText.implicitWidth + 48, parent.width - ratingBorder.width - 40)
+                        height: 56 // of the stars' own size: on an upright screen the row itself is only a few points high
+                        radius: 4
+                        color: scDeleteStemsTap.pressed ? Style.surface03Color : Style.surface02Color
+                        border.width: 1
+                        border.color: Style.systemRed01Color
+
+                        Text {
+                            id: scDeleteStemsText
+                            anchors.centerIn: parent
+                            width: Math.min(implicitWidth, parent.width - 16)
+                            horizontalAlignment: Text.AlignHCenter
+                            text: root.scT("Delete Stems")
+                            font: Style.fontH0
+                            color: Style.icon01Color
+                            elide: Text.ElideRight
+                        }
+
+                        MouseArea {
+                            id: scDeleteStemsTap
+                            anchors.fill: parent
+                            onClicked: {
+                                const track = trackInfo.scStemsTrack
+                                if (track !== null) root.scReRoute({stemState: 3, modelData: {stems: 3, trackId: track}}, false, false)
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        id: ratingBorder
+'''),
+        ('                Item {\n                    Layout.fillWidth: true\n                    Layout.preferredHeight: trackInfo.isPortrait ? 380 : 248\n                }\n',
+         '''                Item {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: trackInfo.isPortrait ? 380 : 248
+
+                    Column {
+                        visible: trackInfo.scMetadataEditable
+                        anchors {
+                            left: parent.left
+                            right: parent.right
+                            top: parent.top
+                            leftMargin: 16
+                            rightMargin: 16
+                            topMargin: 8
+                        }
+                        spacing: 8
+
+                        Text {
+                            objectName: "TrackInfo_HotCueCommentsTitle"
+                            text: trackInfo.scHotCueStatus || root.scT("Hot Cue Comments")
+                            font: Style.fontH4
+                            color: Style.icon01Color
+                            width: parent.width
+                            elide: Text.ElideRight
+                        }
+
+                        Grid {
+                            columns: trackInfo.isPortrait ? 2 : 4
+                            columnSpacing: 12
+                            rowSpacing: 8
+                            width: parent.width
+
+                            Repeater {
+                                model: 8
+                                delegate: Rectangle {
+                                    objectName: "TrackInfo_HotCue" + index
+                                    readonly property bool cueExists: !!(trackInfo.scHotCueExists && trackInfo.scHotCueExists[index])
+                                    readonly property string cueLabel: String((trackInfo.scHotCueNames && trackInfo.scHotCueNames[index]) || "")
+                                    width: Math.floor((parent.width - parent.columnSpacing * (parent.columns - 1)) / parent.columns)
+                                    height: trackInfo.isPortrait ? 64 : 46
+                                    radius: 4
+                                    color: Style.surface02Color
+                                    border.width: 1
+                                    border.color: cueExists ? Style.surface03Color : Style.surface01Color
+                                    opacity: cueExists ? 1.0 : 0.45
+
+                                    Column {
+                                        anchors.fill: parent
+                                        anchors.margins: 6
+                                        spacing: 2
+
+                                        Text {
+                                            text: root.scT("Hot Cue %1").arg(index + 1)
+                                            font: Style.fontH4
+                                            color: Style.icon01Color
+                                            elide: Text.ElideRight
+                                            width: parent.width
+                                        }
+
+                                        Text {
+                                            objectName: "TrackInfo_HotCueLabel" + index
+                                            text: cueLabel || (cueExists ? " -" : root.scT("Empty"))
+                                            font: Style.fontH0
+                                            color: Style.icon02Color
+                                            elide: Text.ElideRight
+                                            width: parent.width
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        objectName: "TrackInfo_EditHotCue" + index
+                                        anchors.fill: parent
+                                        enabled: trackInfo.scMetadataEditable
+                                        onClicked: trackInfo.scOpenHotCue(index)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+''',
         )])
     # Stock's pulsing Stems icon in the browse status bar says a render is
     # running whatever list is open. Stock shows it on units with side
@@ -20482,13 +27171,13 @@ def edits(dev: bool):
         ("model: djFxView ? djFxView.effectsNames : {}",
          "title: djFx.scMixFxOpen ? (typeof root !== \"undefined\" && root.scT ? root.scT(\"Beat FX\") : \"Beat FX\") : \"\"\n"
          "                bottomContentItem: djFx.scMixFxOpen ? scMixFxSlotBarComp : null\n"
-         "                model: djFx.scFxNames"),
+         "                model: djFx.scFxShownNames"),
         ("index: djFxView ? djFxView.selectionIndex : 0",
-         "index: djFx.scMixFxOpen ? djFx.scMixFxCurrentIndex() : (djFx.scFxIndex >= 0 ? djFx.scFxIndex : (djFxView ? djFxView.selectionIndex : 0))\n"
-         "                readonly property int scCommittedIndex: djFx.scFxSelected >= 0 ? djFx.scFxSelected : (djFxView ? djFxView.selectionIndex : 0)\n"
+         "index: djFx.scFxToShown(djFx.scMixFxOpen ? djFx.scMixFxCurrentIndex() : (djFx.scFxIndex >= 0 ? djFx.scFxIndex : (djFxView ? djFxView.selectionIndex : 0)))\n"
+         "                readonly property int scCommittedIndex: djFx.scFxToShown(djFx.scFxSelected >= 0 ? djFx.scFxSelected : (djFxView ? djFxView.selectionIndex : 0))\n"
          "                onScCommittedIndexChanged: if (!djFx.scMixFxOpen && visible) current = scCommittedIndex\n"
          "                onIndexChanged: if (djFx.scMixFxOpen && visible) current = index"),
-        ("onAccepted: result => djFxView.selectEffect(result)", "onAccepted: result => djFx.scFxAccept(result)"),
+        ("onAccepted: result => djFxView.selectEffect(result)", "onAccepted: result => djFx.scFxAccept(djFx.scFxFromShown(result))"),
         ("onRejected: djFxView.abortSelecting()", "onRejected: djFx.scFxAbort()"),
         ("                visible: (Config.device.hasSideScreens || playerViewVisible) &&\n"
          "                    djFxView &&\n"
@@ -20507,7 +27196,14 @@ def edits(dev: bool):
         ("import QtQuick 2.12", "import QtQuick 2.12\nimport Planck 1.0"),
         ("                readonly property string fxType: fxConfig.channel[modelData].fxType", """                readonly property bool scFxIsSharedSingle: !fxConfig.hasSendStyleEffects && !(typeof Config !== "undefined" && Config && Config.audio && Config.audio.fx && Config.audio.fx.hasDualFx)
                 readonly property int scUnit: fxConfig.hasSendStyleEffects ? Number(modelData) : (scFxIsSharedSingle ? 3 : 3 + Math.max(0, Number(String(modelData).replace("Channel", "")) - 1))
-                readonly property var scPxProp: Planck.getProperty("/GUI/Scripted/EngineXFx" + scUnit + "Index")
+                property var scPxProp: Planck.getProperty("/GUI/Scripted/EngineXFx" + scUnit + "Index")
+                // Held in a property: Display is Engine's own type, so no assumption that it takes child objects.
+                readonly property Timer scPxBind: Timer {
+                    interval: 500
+                    repeat: true
+                    running: !(scPxProp && scPxProp.translator)
+                    onTriggered: scPxProp = Planck.getProperty("/GUI/Scripted/EngineXFx" + scUnit + "Index")
+                }
                 readonly property int scPxIndex: scPxProp && scPxProp.translator && scPxProp.translator.value > 0 ? Math.round(scPxProp.translator.value * 32.0) - 1 : -1
                 readonly property var scAllNames: [
                     "ECHO", "ECHO OUT", "SWELL VERB", "DELAY", "FLANGER", "PHASER", "HOLD ECHO",
@@ -20520,6 +27216,93 @@ def edits(dev: bool):
                 readonly property string scCustomName: scPxIndex >= 0 && scPxIndex < scAllNames.length ? scAllNames[scPxIndex] : ""
                 readonly property string fxType: scCustomName !== "" ? scCustomName : fxConfig.channel[modelData].fxType"""),
     ]
+    # #481: DJFxActivate.qml is instantiated by the controller assignment QML
+    # engine, separate from EmbeddedMain's GUI engine. A load-time Active write
+    # therefore cannot reach its OutputAssignment by walking GUI children.
+    # Listen to the shared scripted property in each stock FX LED item and call
+    # that item's own send(), preserving the stock LED calculation and transport.
+    # Round 4: the LED of a one-button-for-several-channels board (SC LIVE 2/4,
+    # PRIME GO) follows the first channel, so the GUI now switches the whole group
+    # (scFxGroup below) and the stock binding sends the LED change by itself; the
+    # replay only resends a value the panel never received.
+    out["ControlSurfaceModules/ControlSurfaceModules/DJFxActivate.qml"] = [
+        (
+            "import QtQuick 2.12\n",
+            "import QtQuick 2.12\nimport Planck 1.0\n",
+        ),
+        (
+            "            enabled: (module.fxActivateType !== FxActivateType.Button || !globalConfig.shift) &&\n",
+            "            enabled: (module.fxActivateType !== FxActivateType.Button || !(typeof globalConfig !== \"undefined\" && globalConfig) || !globalConfig.shift) &&\n",
+        ),
+        (
+            "                    enabled: !fxConfig.hasFxDisplays && fxExtrasItem.inDJMode && globalConfig.shift\n",
+            "                    enabled: !fxConfig.hasFxDisplays && fxExtrasItem.inDJMode && typeof globalConfig !== \"undefined\" && globalConfig && globalConfig.shift\n",
+        ),
+        (
+            "                readonly property bool inDJMode: module.isGlobal || mixerChannel.inDJMode\n\n                OutputAssignment {\n                    objectName: \"FX Enable LED %1\".arg(nameSuffix).trim()\n",
+            "                readonly property bool inDJMode: module.isGlobal || mixerChannel.inDJMode\n"
+            "                property var scFxLedReplay: Planck.getProperty(\"/GUI/Scripted/EngineXFxLedReplay\")\n\n"
+            "                Timer {\n"
+            "                    id: scFxLedReplayBind\n"
+            "                    interval: 500\n"
+            "                    repeat: true\n"
+            "                    running: !(fxLEDsItem.scFxLedReplay && fxLEDsItem.scFxLedReplay.translator)\n"
+            "                    onTriggered: fxLEDsItem.scFxLedReplay = Planck.getProperty(\"/GUI/Scripted/EngineXFxLedReplay\")\n"
+            "                }\n\n"
+            "                OutputAssignment {\n                    id: fxLEDOutput\n                    objectName: \"FX Enable LED %1\".arg(nameSuffix).trim()\n",
+        ),
+        (
+            "                    function send() {\n"
+            "                        device.sendSimpleColor(fxLEDsItem.midiChannel, model.note, ledValue)\n",
+            "                    property int scSent: -1\n"
+            "                    function send() {\n"
+            "                        scSent = ledValue\n"
+            "                        device.sendSimpleColor(fxLEDsItem.midiChannel, model.note, ledValue)\n",
+        ),
+        (
+            "                    Component.onCompleted: send()\n                }\n",
+            "                    Component.onCompleted: send()\n                }\n\n"
+            "                Connections {\n"
+            "                    target: fxLEDsItem.scFxLedReplay && fxLEDsItem.scFxLedReplay.translator\n"
+            "                        ? fxLEDsItem.scFxLedReplay.translator : null\n"
+            "                    ignoreUnknownSignals: true\n"
+            "                    function onStateChanged() {\n"
+            "                        // The stock binding already sends every ledValue change; resend only a value the panel\n"
+            "                        // never got, so the panel sees exactly what a button press shows it (#481).\n"
+            "                        if (target && target.state && fxLEDOutput.scSent !== fxLEDOutput.ledValue) fxLEDOutput.send()\n"
+            "                    }\n"
+            "                }\n",
+        ),
+        # #481: SC LIVE 2/4 and PRIME GO have one FX button for several mixer channels (isGlobal): it toggles every
+        # channel in fxConfig.channelNames, and its LED shows the first. Publish those channels so the GUI's FX Off on
+        # Track Load switches them together, as the button does (bit 0-3 Channel 1-4, bit 4 Main; value = mask / 32).
+        (
+            "    readonly property bool isGlobal: fxConfig.channelNames.length !== activateControlsModel.count\n",
+            "    readonly property bool isGlobal: fxConfig.channelNames.length !== activateControlsModel.count\n"
+            "    readonly property int scFxGroup: {\n"
+            "        if (!module.isGlobal) return 0\n"
+            "        let mask = 0\n"
+            "        for (const name of fxConfig.channelNames) {\n"
+            "            const ch = /^Channel([1-4])$/.exec(name)\n"
+            "            mask |= ch ? 1 << (Number(ch[1]) - 1) : name === \"Main\" ? 16 : 0\n"
+            "        }\n"
+            "        return mask\n"
+            "    }\n"
+            "    Timer {\n"
+            "        id: scFxGroupPublish\n"
+            "        interval: 500\n"
+            "        repeat: true\n"
+            "        triggeredOnStart: true\n"
+            "        running: module.scFxGroup !== 0\n"
+            "        onTriggered: {\n"
+            "            const p = Planck.getProperty(\"/GUI/Scripted/EngineXFxGroup\")\n"
+            "            if (!p || !p.translator) return // the GUI creates it; retry until it has\n"
+            "            p.translator.value = module.scFxGroup / 32\n"
+            "            scFxGroupPublish.stop()\n"
+            "        }\n"
+            "    }\n",
+        ),
+    ]
     out["ControlSurfaceModules/ControlSurfaceModules/private/DJFxSelectKnob.qml"] = [
         ("        Item {\n", "        Item {\n" + FX_KNOB),
         ("                            fxConfig.channel[modelData].pSelectPressed.translator.state = value > 0", """                            if (value > 0) scFxPushOwned = !!scFxCanUse()
@@ -20529,6 +27312,8 @@ def edits(dev: bool):
                             } else fxConfig.channel[modelData].pSelectPressed.translator.state = value > 0"""),
         ("                    if (fxConfig.channel[modelData].selecting) {", """                    if (scFxCanUse()) { scFxAction(value > 0.5 ? "Minus" : "Plus"); return }
                     if (fxConfig.channel[modelData].selecting) {"""),
+        ("                        fxConfig.channel[modelData].pSelectionIndex.translator.unnormalized += value > 0.5 ? -1 : 1",
+         "                        scFxHideStep(fxConfig.channel[modelData].pSelectionIndex.translator, value > 0.5 ? -1 : 1) // #509: past hidden effects"),
         ("""                target: PropertyTarget {
                     prop: fxConfig.channel[modelData].pEffectIndex
                 }""", FX_JOG_TARGET.strip("\n")),
@@ -20543,7 +27328,7 @@ def edits(dev: bool):
     ]
     # Close the nested stock Row before adding the optional companion switch.
     out[dialog].append(("        }\n    }\n\n    readonly property bool show:",
-        "            }\n            CheckBox {\n                visible: loadPreferenceDialog.scCopyIncludeAvailable\n                text: root.scT(\"Include EngineX settings\")\n                checked: loadPreferenceDialog.scCopyInclude\n                onToggled: loadPreferenceDialog.scCopyInclude = checked\n            }\n        }\n    }\n\n    readonly property bool show:"))
+        "            }\n            CheckBox {\n                visible: loadPreferenceDialog.scCopyIncludeAvailable\n                text: root.scT(\"Include EngineX settings\")\n                indicator.width: 32\n                indicator.height: 32\n                checked: loadPreferenceDialog.scCopyInclude\n                contentItem: Text {\n                    text: parent.text\n                    font: parent.font\n                    color: \"#f2f4f8\"\n                    verticalAlignment: Text.AlignVCenter\n                    leftPadding: parent.indicator.width + parent.spacing\n                }\n                onToggled: loadPreferenceDialog.scCopyInclude = checked\n            }\n            Loader {\n                sourceComponent: typeof root !== \"undefined\" && root && root.scCopyExtrasBox ? root.scCopyExtrasBox : null\n            }\n        }\n    }\n\n    readonly property bool show:"))
     save = prefs + "Entries/PrefsSavePreferences.qml"
     out[save] = [
         ("    onClicked: pSavePreferences.translator.state = true\n", "    onClicked: { root.scCopySaveDrive = root.scCopyCurrentDrive(); pSavePreferences.translator.state = true }\n"),
@@ -20907,7 +27692,7 @@ def legacy_qml_fixes():
         v + "BrowseView/Components/TrackList.qml": [
             (
                 "    readonly property bool showOverView: showBrowseView && PlanckGUI.views.browseViewController.showTrackOverview\n",
-                "    readonly property bool showOverView: showBrowseView && PlanckGUI.views.browseViewController.showTrackOverview && (typeof root === \"undefined\" || root.scTracklistWaveform === undefined || root.scTracklistWaveform)\n",
+                "    readonly property bool showOverView: showBrowseView && PlanckGUI.views.browseViewController.showTrackOverview && (typeof root === \"undefined\" || root.scTracklistWaveform === undefined || root.scTracklistWaveform) && !(typeof root !== \"undefined\" && root && root.scMinimalVisuals)\n",
             ),
             (
                 "	readonly property string selectedProviderDisplayName: Planck.librarianController.streamingInterfaceController.selectedProviderDisplayName\n",
@@ -20944,6 +27729,12 @@ def legacy_qml_fixes():
                 "                        onVisibleChanged: if (!visible) scPendingSeek = -1\n"
                 "                    }\n",
             ),
+            (  # a finger on the list, or on its scroll bar, is browsing too: background work waits for it as it does for the knob
+                "            onContentYChanged: {\n                checkFetchMore()\n",
+                "            onContentYChanged: {\n"
+                "                if (typeof root !== \"undefined\" && root && root.scNotifyUIBusy) root.scNotifyUIBusy(\"scroll\")\n"
+                "                checkFetchMore()\n",
+            ),
             (
                 "                onIsCurrentRowChanged: {\n"
                 "                    if (!isCurrentRow) {\n"
@@ -20973,7 +27764,49 @@ def legacy_qml_fixes():
                 "                    if (typeof root !== \"undefined\" && root.scPrioritizeTrack && row.absolutePath) {\n"
                 "                        root.scPrioritizeTrack(row.absolutePath, \"focus\")\n"
                 "                    }\n"
+                "                    if (typeof root !== \"undefined\" && root && root.scNotifyUIBusy) {\n"
+                "                        root.scNotifyUIBusy(\"scroll\")\n"
+                "                    }\n"
                 "                }\n",
+            ),
+            (
+                "                property bool clickedOnce: false\n",
+                "                property bool clickedOnce: false\n"
+                "                // True while the finger that is down landed on a row that was not selected yet. Stock selects a row when\n"
+                "                // that finger lifts, just before onClicked, so onClicked alone cannot tell \"select this row\" from \"tap the\n"
+                "                // selected row\" (#503): with Tap waveform to preview off, the tap that selects a row only selects it.\n"
+                "                property bool scSelectedByPress: false\n"
+                "                onPressedChanged: if (pressed) scSelectedByPress = !isCurrentRow\n",
+            ),
+            (
+                "                    } else if (previewItem.visible) {\n"
+                "                        const point = mapToItem(albumArtImageItem, mouse.x, mouse.y)\n",
+                "                    } else if (scWaveformTapToPreview(mouse.x, mouse.y)) {\n"
+                "                        // Tap waveform to preview handled this tap (setting on, tap inside the drawn waveform)\n"
+                "                    } else if (previewItem.visible) {\n"
+                "                        const point = mapToItem(albumArtImageItem, mouse.x, mouse.y)\n",
+            ),
+            (
+                "                onIndexChanged: {\n"
+                "                    // Can't use a binding because payload is a plain JS object.\n",
+                "                // Tap waveform to preview (off by default). A tap inside the row's drawn waveform selects the row and starts\n"
+                "                // the preview from the tapped position, on the tap that selects an unselected row too (with the setting off that\n"
+                "                // tap only selects the row: scSelectedByPress).\n"
+                "                // Returns false, and does nothing, with the setting off, while this row is previewing (the stock row-bar seek\n"
+                "                // handles that tap), for a row that cannot preview, or for a tap outside the waveform.\n"
+                "                function scWaveformTapToPreview(px, py) {\n"
+                "                    if (typeof root === \"undefined\" || !root.scTapWaveformToPreview || previewItem.isListening) return false\n"
+                "                    if (!Config.audio.hasPreview || !albumArtImageItem.visible || !trackLoadPossible ||\n"
+                "                        trackList.isHybridModeSource || !overviewItem.visible || overviewItem.width <= 0) return false\n"
+                "                    if (!Planck.getProperty(\"/Client/Librarian/Preview/Enabled\").translator.state) return false\n"
+                "                    const tapPoint = overviewItem.mapFromItem(row, px, py)\n"
+                "                    if (!overviewItem.contains(Qt.point(tapPoint.x, tapPoint.y))) return false\n"
+                "                    previewItem.scPendingSeek = Math.max(0, Math.min(1, tapPoint.x / overviewItem.width))\n"
+                "                    previewItem.pressed()\n"
+                "                    return true\n"
+                "                }\n"
+                "                onIndexChanged: {\n"
+                "                    // Can't use a binding because payload is a plain JS object.\n",
             ),
             (
                 "                        if (point && inAlbumArt) {\n"
@@ -21000,7 +27833,8 @@ def legacy_qml_fixes():
                 "                                    const waveformPoint = overviewItem.mapFromItem(row, mouse.x, mouse.y)\n"
                 "                                    const inPreviewWaveform = overviewItem.visible &&\n"
                 "                                        overviewItem.contains(Qt.point(waveformPoint.x, waveformPoint.y))\n"
-                "                                    if (inPreviewWaveform && overviewItem.width > 0) {\n"
+                "                                    // Only a row selected before this tap; the tap that selects it is Tap waveform to preview's (#503)\n"
+                "                                    if (inPreviewWaveform && overviewItem.width > 0 && !row.scSelectedByPress) {\n"
                 "                                        const positionToSet = Math.max(0, Math.min(1, waveformPoint.x / overviewItem.width))\n"
                 "                                        previewItem.scPendingSeek = positionToSet\n"
                 "                                        previewItem.pressed()\n"
@@ -21014,7 +27848,7 @@ def legacy_qml_fixes():
             "						contentView.currentRowIndex = index\n					}\n					breadcrumbView.push()\n				}\n",
             "						contentView.currentRowIndex = index\n					}\n					breadcrumbView.push()\n"
             "					Qt.callLater(function() {\n"
-            "						if(!breadcrumbView.visible || !breadcrumbView.isCurrentFocusArea || root.dialogOpen || root.messageBoxOpen) return\n"
+            "						if(!breadcrumbView || !breadcrumbView.visible || !breadcrumbView.isCurrentFocusArea || root.dialogOpen || root.messageBoxOpen) return // the list may be gone by now\n"
             f"						const item = planckQuickView.activeFocusItem\n"
             "						if(item && item.inputMethodHints !== undefined) return\n"
             "						breadcrumbView.forceActiveFocus()\n"
@@ -21074,6 +27908,7 @@ def legacy_qml_fixes():
                 "                searchConstraints = dialog.searchConstraint\n"
                 "            })\n",
                 "            dialog.searchConstraintChanged.connect(function () {\n"
+                "                if (!search) return // the search page went away under its menu (another drive, the browser closed)\n"
                 "                if (search.scSyncingSearchFields) return\n"
                 "                searchConstraints = dialog.searchConstraint\n"
                 "                if (typeof root !== \"undefined\" && root && root.scSaveSearchFields) {\n"
@@ -21189,9 +28024,10 @@ def legacy_qml_fixes():
              "	readonly property bool scNoSkipKeys: [\"JP11\", \"JP11S\", \"NH08\", \"NH08S\", \"NH10\"].indexOf(Config.device.name) >= 0\n"
              "	readonly property QObjProperty pScPlay: Planck.getProperty(`/Engine/Deck${deckIndex}/PlayState`)\n"
              "	readonly property bool scPlaying: !!(pScPlay && pScPlay.translator && pScPlay.translator.state)\n"
+             + skip_keys_rest("	") +
              "	Row {\n"
              "		id: scSkipKeys\n"
-             "		visible: artistSong.scNoSkipKeys\n"
+             "		visible: artistSong.scSkipKeysOn\n"
              "		anchors { right: parent.right; top: parent.top; bottom: parent.bottom }\n"
              "		opacity: artistSong.scPlaying ? 0.3 : 1\n"
              "		Repeater {\n"
@@ -21214,6 +28050,26 @@ def legacy_qml_fixes():
             ("			right: parent.right\n			margins: parent.margins\n		}\n\n		spacing: -15\n",
              "			right: scSkipKeys.visible ? scSkipKeys.left : parent.right\n			margins: parent.margins\n		}\n\n		spacing: -15\n"),
         ],
+        # The stock Spinner runs its turning animation whenever `running` is set, also while the spinner is hidden. Every
+        # track-list row (FetchMore.qml), Playlists/Folder row (BreadcrumbViewListEntryDelegate.qml) and Wi-Fi row
+        # (WifiListEntry.qml) has one with `running: true` that shows only on the rare fetching or connecting row, so each
+        # row turned a hidden spinner every frame: one animation tick on the GUI thread and one changed node per row and
+        # frame, behind the deck view too once the browser exists (qt.quick.dirty in the real-Engine sandbox: 9 hidden
+        # Spinner transforms per frame on the Standard deck view). The animation now runs only while the spinner can be
+        # seen; a shown spinner turns as before (stock DeviceListEntry.qml already binds running to visible).
+        ROOT + "Items/Spinner.qml": [(
+            "        duration: 1500\n        running: spinner.running\n",
+            "        duration: 1500\n        running: spinner.running && spinner.visible\n",
+        )],
+        # Perf wave 2 (same Web Console switch as the deck waveforms, root.scPauseHiddenWaveforms): the UIKit BusyIndicator turns
+        # an infinite RotationAnimation on control.running, which Qt Quick Controls default to true, also while the indicator is
+        # hidden. One such hidden indicator kept Qt's animation driver running from boot on, so the window was redrawn on every
+        # frame on every screen (sandbox render loop: "advancing animations" each frame, no dirty node). Qt's own Basic style runs
+        # its indicator only while visible; a shown indicator turns as before.
+        "Skins/UIKit/Elements/BusyIndicator.qml": [(
+            "            running: control.running\n",
+            "            running: control.running && (control.visible || !(typeof root !== \"undefined\" && !!root && root.scPauseHiddenWaveforms))\n",
+        )],
     })
 
 
@@ -21245,8 +28101,31 @@ def encoded_dicts(rows):
             to = en if lang == "en" else t[lang]
             for spelling in (en, t["zh-Hans"], t["zh-Hant"], t["es"]):
                 d[spelling] = to
+                if "\\n" in spelling:
+                    # QML reads the literal "a\nb" as a line break, so a live lookup asks with one.
+                    d[spelling.replace("\\n", "\n")] = to.replace("\\n", "\n")
         result[lang] = json.dumps(d, ensure_ascii=False, separators=(",", ":"))
     return result
+
+
+def spelling_of(rows, en, lang):
+    return en if lang == "en" else rows[en][lang]
+
+
+def keyed_rows(rows):
+    """Per language, the English rows whose spelling in that language does not lead back to them through the dictionaries
+    (Device and Devices are both 设备; the last row wins the lookup). A live literal of such a row carries its English, and a
+    baked value of it (a ListElement) is named in the pack's scPrefer."""
+    resolved = {lang: json.loads(text) for lang, text in encoded_dicts(rows).items()}
+    for en in rows:
+        for lang in LANGUAGES:
+            if resolved[lang].get(en) != spelling_of(rows, en, lang):
+                raise SystemExit(f"i18n.tsv: the English {en!r} is another row's spelling and reads as {resolved[lang].get(en)!r} in {lang}")
+    out = {}
+    for lang in LANGUAGES:
+        out[lang] = frozenset(en for en in rows if any(
+            resolved[m].get(spelling_of(rows, en, lang)) != spelling_of(rows, en, m) for m in LANGUAGES))
+    return out
 
 
 def detect_build_tag(explicit=None, release=False):
@@ -21295,8 +28174,9 @@ def detect_build_tag(explicit=None, release=False):
     return f"{track} {sha}"
 
 
-def render_language(text, lang, dicts, build_tag=""):
+def render_language(text, lang, dicts, build_tag="", prefer=None):
     return (text.replace("@DICTS@", json.dumps(dicts, ensure_ascii=False))
+            .replace("@PREFER@", json.dumps(prefer or {}, ensure_ascii=False, sort_keys=True))
             .replace("@LANG@", lang)
             .replace("@BUILD_TAG@", json.dumps(build_tag)))
 
@@ -21316,26 +28196,43 @@ def compared_strings(qrc: Path):
     return found
 
 
-def live_literal(t):
+def live_literal(t, key=None):
     """A literal that follows scLang at run time. EmbeddedMain's ids are not visible from
     every file, but the engine's Math object is (Qt refuses new properties): EmbeddedMain hangs scI18n on it (see SERVICES_MAIN). Before
     that, or if it never happens, the baked text shows."""
-    t = json.dumps(t, ensure_ascii=False)
-    return f'(Math.scI18n ? Math.scI18n.t({t}) : {t})'
+    t = json.dumps(t.replace("\\n", "\n"), ensure_ascii=False)
+    if key is None:
+        return f'(Math.scI18n ? Math.scI18n.t({t}) : {t})'
+    return f'(Math.scI18n ? Math.scI18n.t({t}, {json.dumps(key.replace(chr(92) + "n", chr(10)), ensure_ascii=False)}) : {t})'
 
 
-def translate(text, table, skip, live=False):
+def live_template(en, baked, rows):
+    """A template literal (`Version: ${version}`) that follows scLang: each language's template, picked at run time."""
+    alts = ", ".join(f'"{lang}": `{spelling_of(rows, en, lang)}`' for lang in LANGUAGES)
+    return f'(Math.scI18n ? Math.scI18n.pick({{{alts}}}) : `{baked}`)'
+
+
+def translate(text, table, skip, live=False, keyed=frozenset(), rows=None, prefer=None):
+    """keyed: rows whose baked spelling is ambiguous (keyed_rows); rows: i18n.tsv, for live template literals; prefer: collects
+    {baked spelling: English row} of the ambiguous values that must stay baked (a ListElement) for the pack's scPrefer."""
     # ListElement values must be constants, so lines inside such a block keep static text.
     in_element = 0
     static = False
+
+    def baked(s):
+        if prefer is not None and s in keyed:
+            prefer.setdefault(table[s], s)
+        return table[s]
 
     def literal(m):
         s, q = (m.group(1), '"') if m.group(1) is not None else (m.group(2), "`")
         if s not in table or s in skip:
             return m.group(0)
         if live and not static and "${" not in s:
-            return live_literal(table[s])
-        return f"{q}{table[s]}{q}"
+            return live_literal(table[s], s if s in keyed else None)
+        if live and not static and q == "`" and rows is not None and s in rows:
+            return live_template(s, table[s], rows)
+        return f"{q}{baked(s)}{q}"
     out = []
     for line in text.split("\n"):
         static = in_element > 0 or "ListElement" in line
@@ -21347,13 +28244,187 @@ def translate(text, table, skip, live=False):
         else:
             b = BARE_LITERAL.match(line)
             if b and b.group(2) in table and b.group(2) not in skip:
-                line = f'{b.group(1)}"{table[b.group(2)]}"{b.group(3)}'
+                s = b.group(2)
+                # A branch value `;("text")` or a prompt's `message:\n  "text",` is an expression: live like a text line.
+                if live and not static:
+                    line = f'{b.group(1)}{live_literal(table[s], s if s in keyed else None)}{b.group(3)}'
+                else:
+                    line = f'{b.group(1)}"{baked(s)}"{b.group(3)}'
         out.append(line)
     return "\n".join(out)
 
 
-def copy_icons(out: Path):
-    shutil.copytree(HERE / "icons", out)
+ULTRA_MAIN = r"""
+	// Ultra Performance Mode: bare stock Engine + essential fixes (no polling timers, no shadow layers).
+	property string scPerformanceMode: "ultra"
+	property string scLang: "@LANG@"
+	readonly property bool scMinimalVisuals: true
+	readonly property bool scPerfBlocksOptional: true
+	function scT(s) { return s }
+@REQUESTS@	function scSetPerformanceMode(mode) {
+		if (!mode || mode === scPerformanceMode) return
+		const prompt = PlanckGUI.views.prompts.post({
+			type: Prompt.Warning,
+			message: @RESTART_MSG@,
+			options: [
+				{text: @CANCEL_TEXT@, role: Prompt.RejectRole},
+				{text: @OK_TEXT@, role: Prompt.AcceptRole}
+			]
+		})
+		prompt.finished.connect(function(r) {
+			if (r !== Prompt.AcceptRole) return
+			const x = new XMLHttpRequest()
+			x.onreadystatechange = function() {
+				if (x.readyState !== 4) return
+				if (x.status === 200) {
+					scPerformanceMode = mode
+					Planck.quit(QuitReasons.AnalyticsChange, false)
+				}
+			}
+			x.open("POST", "http://127.0.0.1:8080/v1/enginex/ui?performanceMode=" + encodeURIComponent(mode))
+			x.send()
+		})
+	}
+	QtObject {
+		Component.onCompleted: {
+			const x = new XMLHttpRequest()
+			x.onreadystatechange = function() {
+				if (x.readyState !== 4 || x.status !== 200) return
+				try {
+					const v = JSON.parse(x.responseText)
+					if (v && v.performanceMode && ["standard", "club", "minimal", "ultra"].indexOf(v.performanceMode) >= 0)
+						scPerformanceMode = v.performanceMode
+				} catch (e) {}
+			}
+			x.open("GET", "http://127.0.0.1:8080/v1/enginex/ui")
+			x.send()
+		}
+	}
+"""
+ULTRA_MAIN = ULTRA_MAIN.replace("@REQUESTS@", REQUESTS)
+
+
+def ultra_files(qrc: Path):
+    """Minimal 8-file QML pack for Ultra Performance mode: stock UI + boot-ready ack +
+    reversible Performance Mode picker + browse overview/art strip + essential nag guards."""
+    v = ROOT + "Views/"
+    prefs = v + "ControlCenter/Tabs/Preferences/"
+    specs = {
+        ROOT + "EmbeddedMain.qml": [
+            ('objectName: "SplashScreenLoader"', 'objectName: "SplashScreenLoader"' + BOOT_READY),
+            ("\tConnections {\n\t\ttarget: planckQuickView\n", ULTRA_MAIN + "\n\tConnections {\n\t\ttarget: planckQuickView\n"),
+        ],
+        prefs + "DeviceTabContent.qml": [
+            ('import "Entries"\n', 'import QtQuick.Layouts 1.12\nimport "Entries"\nimport "Entries/Base" as EntryBase\nimport Planck 1.0\n'),
+            ("\t\tPlayerNumber { },\n", PERFORMANCE_MODE_ENTRY + "\t\tPlayerNumber { },\n"),
+        ],
+        v + "BrowseView/Components/TrackList.qml": [
+            ("    readonly property bool showOverView: showBrowseView && PlanckGUI.views.browseViewController.showTrackOverview\n",
+             "    readonly property bool showOverView: false\n"),
+        ],
+        v + "BrowseView/Components/Components/AlbumArt.qml": [
+            ('source: row.modelData.albumArt ? row.modelData.albumArt : ""', 'source: ""'),
+        ],
+        ROOT + "Items/MessageBoxes/RekordBoxImportDialog.qml": [
+            ("\t\tfunction onRequestChanged(devicePath) {\n", REKORDBOX_IGNORE_IMPORT),
+        ],
+        ROOT + "Items/MessageBoxes/FirmwareUpdateAvailableMessageBox.qml": [
+            ("\tonUpdateAvailableChanged: {\n", "\tonUpdateAvailableChanged: {\n\t\treturn\n"),
+        ],
+        prefs + "Entries/StemsDownload.qml": [
+            ("active: manager && manager.canModifyInstall", "active: false"),
+        ],
+        ROOT + "Items/SplashScreen.qml": SPLASH_GOES,
+    }
+    out = {}
+    for rel, changes in specs.items():
+        if not (qrc / rel).is_file():
+            continue
+        text = (qrc / rel).read_text(encoding="utf-8")
+        if rel == ROOT + "EmbeddedMain.qml":
+            verify_boot_ready_loader(text)
+        for old, new in changes:
+            text = patch(text, old, new, rel)
+        out[rel] = text
+    return out
+
+
+def _stamp_prologue_version(splash_out: Path, strip_png: Path):
+    """Stamp a 220x100 transparent grey-126 version strip onto the 2D prologue PNGs
+    so prologue digits always match the release build's --version (never hardcoded)."""
+    import importlib.util
+    st_path = HERE.parent / "splash" / "splash_tool.py"
+    spec = importlib.util.spec_from_file_location("_bp_splash_tool", st_path)
+    st = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(st)
+    sw, sh, spx = st.read_png(str(strip_png))
+    if (sw, sh) != (220, 100):
+        raise SystemExit(f"--splash-prologue-version must be 220x100, got {sw}x{sh}")
+
+    def _over_bg(bg_rgb):
+        br, bg, bb = bg_rgb
+        buf = bytearray(sw * sh * 4)
+        for i in range(0, len(spx), 4):
+            a = spx[i + 3] / 255.0
+            inv = 1.0 - a
+            buf[i] = int(br * inv + spx[i] * a + 0.5)
+            buf[i + 1] = int(bg * inv + spx[i + 1] * a + 0.5)
+            buf[i + 2] = int(bb * inv + spx[i + 2] * a + 0.5)
+            buf[i + 3] = 255
+        return buf
+
+    def _stamp_logo(logo_path: Path, x0: int, y0: int, bg_rgb):
+        # Same function as splash_tool.py's enginex-logo preset, so the firmware splash, Engine's
+        # SplashScreen.png and the animation's first frame are one picture.
+        if not logo_path.is_file():
+            return
+        lw, lh, lpx = st.read_png(str(logo_path))
+        canvas = st.stamp_prologue_strip(bytearray(lpx), lw, lh, (sw, sh, spx), x0, y0, bg_rgb)
+        st.write_png(str(logo_path), lw, lh, canvas)
+
+    # Landscape (1280x800, #0a0a0a, strip at 1060, 700)
+    land = splash_out / "1280x800"
+    if land.is_dir():
+        st.write_png(str(land / "version_new.png"), sw, sh, _over_bg((10, 10, 10)))
+        _stamp_logo(land / "logo.png", 1060, 700, (10, 10, 10))
+    # Portrait SYSTEM ONE RMZ2 (800x1280, #000000, strip at 580, 1180)
+    port = splash_out / "800x1280"
+    if port.is_dir():
+        shutil.copyfile(strip_png, port / "version_grey.png")
+        _stamp_logo(port / "logo.png", 580, 1180, (0, 0, 0))
+
+
+def copy_icons(
+    out: Path,
+    splash_version: Path | None = None,
+    boot_clip_landscape: Path | None = None,
+    boot_clip_portrait: Path | None = None,
+    splash_prologue_version: Path | None = None,
+):
+    shutil.copytree(HERE / "icons", out, ignore=shutil.ignore_patterns("clips"))
+    clips_dir = HERE / "icons" / "splash" / "clips"
+    land_clip = boot_clip_landscape or (clips_dir / "gen1-960x600.mp4")
+    port_clip = boot_clip_portrait or (clips_dir / "az04-systemone.mp4")
+    if land_clip.is_file():
+        dst = out / "splash" / "1280x800" / "intro.mp4"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(land_clip, dst)
+    if port_clip.is_file():
+        dst = out / "splash" / "800x1280" / "intro.mp4"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(port_clip, dst)
+    if splash_version and splash_version.is_file():
+        dst = out / "splash" / "version.png"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(splash_version, dst)
+    if splash_prologue_version and splash_prologue_version.is_file():
+        _stamp_prologue_version(out / "splash", splash_prologue_version)
+
+
+def copy_keyboard_layouts(out: Path):
+    # Optional Russian and Hebrew layouts are delivered by keyboard Mods. The
+    # base pack stays English-only so stock Engine keeps its original path.
+    shutil.copytree(HERE / "keyboard_layouts" / "en_US", out / "en_US")
 
 
 def main():
@@ -21365,6 +28436,10 @@ def main():
     ap.add_argument("--release", action="store_true", help="omit dev/sandbox commit tag from UI")
     ap.add_argument("--print-build-tag", action="store_true", help="print computed build tag and exit")
     ap.add_argument("--splash", type=Path, help="1280x800 start-up screen PNG rendered for this version (release builds)")
+    ap.add_argument("--splash-portrait", type=Path, help="800x1280 portrait start-up screen PNG for SYSTEM ONE (release builds)")
+    ap.add_argument("--splash-version", type=Path, help="transparent bottom-right version badge PNG for animated start screen")
+    ap.add_argument("--splash-prologue-version", type=Path, help="transparent 220x100 grey-126 version strip PNG for the 2D prologue")
+    ap.add_argument("--history", type=Path, help="the screens of the released versions (page_history.py): the pack then carries a Mod made for one of them over")
     a = ap.parse_args()
     build_tag = detect_build_tag(a.build_tag, a.release)
     if a.print_build_tag:
@@ -21372,6 +28447,15 @@ def main():
         return
     if not a.qrc or not a.out:
         ap.error("--qrc and --out are required")
+    for flag, path in (
+        ("--splash", a.splash),
+        ("--splash-portrait", a.splash_portrait),
+        ("--splash-version", a.splash_version),
+        ("--splash-prologue-version", a.splash_prologue_version),
+        ("--history", a.history),
+    ):
+        if path is not None and not path.is_file():
+            raise SystemExit(f"{flag}: file not found: {path}")
     # Only the official 5.4.0 base: its skin root, and a view 5.3.0 did not have.
     if not (a.qrc / ROOT / "EmbeddedMain.qml").is_file():
         raise SystemExit(f"{a.qrc}: no {ROOT}EmbeddedMain.qml (not an Engine 5.4.0 qrc)")
@@ -21397,10 +28481,14 @@ def main():
     rel = ROOT + "Views/Common/Waveform/SlipWaveform.qml"
     if (a.qrc / rel).is_file():
         text = base.get(rel) or (a.qrc / rel).read_text(encoding="utf-8")
-        base[rel] = hint_layer(text)
+        base[rel] = record_zoom(rest_hidden_waveforms(hint_layer(text)))
         rel = ROOT + "Views/Common/Waveform/RotateableSlipWaveform.qml"
         text = base.get(rel) or (a.qrc / rel).read_text(encoding="utf-8")
         base[rel] = cue_count_host(hint_host(text))
+    for rel, page_id in LAZY_ROW_PAGES.items():
+        if rel in base and (a.qrc / rel).is_file():
+            base[rel] = lazy_engine_rows(base[rel], (a.qrc / rel).read_text(encoding="utf-8"), page_id, rel)
+    ultra_base = ultra_files(a.qrc)
     # A qrc path this base does not ship renders as a blank icon.
     for rel, text in base.items():
         for ref in re.findall(r'"qrc:/([^"$%{}+]+\.(?:png|svg|jpg|qml))"', text.replace("%20", " ")):
@@ -21409,30 +28497,75 @@ def main():
     rows = load_dict()
     skip = compared_strings(a.qrc)
     dicts = encoded_dicts(rows)
+    keyed = keyed_rows(rows)
     for lang in LANGUAGES:
         table = {en: (en if lang == "en" else t[lang]) for en, t in rows.items()}
         files = dict(base)
+        prefer = {}
+        # Every translated file follows the deck's Language row at run time (UIKit's library sidebar and search screen too):
+        # a literal baked in the pack's language would stay in it until Engine restarts.
         for f, rel in translated_qml(a.qrc):
             source = files.get(rel) or f.read_text(encoding="utf-8", errors="strict")
-            changed = translate(source, table, skip, live=rel.startswith(ROOT) or rel in TRANSLATED_FILES)
+            changed = translate(source, table, skip, live=True, keyed=keyed[lang], rows=rows, prefer=prefer)
             if changed != source:
                 files[rel] = changed
         for rel, text in files.items():
-            text = render_language(text, lang, dicts, build_tag)
+            text = share_requests(render_language(text, lang, dicts, build_tag, prefer))
             target = a.out / lang / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text, encoding="utf-8")
-        # Engine's start-up screen. Only the 1280x800 one: _16x9 is 1366x768 and would stretch.
-        splash = a.splash or HERE.parent.parent / "docs/assets/boot-splash-enginex.png"
-        if splash.is_file():
-            (a.out / lang / ROOT / "img").mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(splash, a.out / lang / ROOT / "img/SplashScreen.png")
         print(lang, len(files), "files")
-    copy_icons(a.out / "icons")
+        cancel_text = json.dumps(table.get("Cancel", "Cancel"), ensure_ascii=False)
+        ok_text = json.dumps(table.get("OK", "OK"), ensure_ascii=False)
+        restart_msg = json.dumps(table.get("Restart Engine to apply? Playback will stop.", "Restart Engine to apply? Playback will stop."), ensure_ascii=False)
+        for rel, text in ultra_base.items():
+            u_text = translate(text, table, skip, live=False)
+            u_text = u_text.replace("@LANG@", lang).replace("@RESTART_MSG@", restart_msg).replace("@CANCEL_TEXT@", cancel_text).replace("@OK_TEXT@", ok_text)
+            u_target = a.out / f"{lang}-ultra" / rel
+            u_target.parent.mkdir(parents=True, exist_ok=True)
+            u_target.write_text(share_requests(u_text), encoding="utf-8")
+        print(f"{lang}-ultra", len(ultra_base), "files")
+    # Engine's start-up screens: store ONCE in packs/shared/ (not duplicated per language) so
+    # Gen-2/AZ04 unpacked bundles and Mode-C /data images save ~9.5 MiB while engine_ui_hook.c
+    # serves them for every language pack and Ultra mode.
+    # Release builds pass the version-stamped splash explicitly. The test/default path uses
+    # committed splash assets under tools/ so pack construction does not depend on docs/.
+    splash = a.splash or HERE / "icons/splash/1280x800/stock.png"
+    splash_portrait = a.splash_portrait or HERE / "icons/splash/800x1280/stock.png"
+    shared_dir = a.out / "shared"
+    if splash.is_file() or splash_portrait.is_file():
+        (shared_dir / ROOT / "img").mkdir(parents=True, exist_ok=True)
+    if splash.is_file():
+        shutil.copyfile(splash, shared_dir / ROOT / "img/SplashScreen.png")
+    if splash_portrait.is_file():
+        shutil.copyfile(splash_portrait, shared_dir / ROOT / "img/SplashScreen_portrait.png")
+    copy_icons(a.out / "icons", a.splash_version, splash_prologue_version=a.splash_prologue_version)
+    copy_keyboard_layouts(a.out / "keyboard_layouts")
+    if a.history:
+        official = lambda page: (a.qrc / page).read_text(encoding="utf-8") if (a.qrc / page).is_file() else None
+        history = page_history.make(page_history.read_pages(a.out / "en"), page_history.read_archive(a.history), official, page_history.hub_pages(HERE.parents[1] / "docs/mods/packages"))
+        print("older versions of", len(history["pages"]), "pages:", page_history.write(a.out / page_history.NAME, history), "bytes")
     with tarfile.open(a.out.with_suffix(".tar.gz"), "w:gz") as t:
+        if a.history:
+            t.add(a.out / page_history.NAME, arcname=f"packs/{page_history.NAME}")
+        if shared_dir.is_dir():
+            t.add(shared_dir, arcname="packs/shared")
+        # English whole, every other language as its differences from it (pack_delta.py): --out keeps the whole packs.
+        english = pack_delta.tree(a.out / pack_delta.BASE)
         for lang in LANGUAGES:
-            t.add(a.out / lang, arcname=f"packs/{lang}")
+            if lang == pack_delta.BASE:
+                t.add(a.out / lang, arcname=f"packs/{lang}")
+            else:
+                slim = a.out.with_name(a.out.name + ".slim")
+                shutil.rmtree(slim, ignore_errors=True)
+                for rel, data in pack_delta.make(english, pack_delta.tree(a.out / lang)).items():
+                    (slim / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (slim / rel).write_bytes(data)
+                t.add(slim, arcname=f"packs/{lang}")
+                shutil.rmtree(slim)
+            t.add(a.out / f"{lang}-ultra", arcname=f"packs/{lang}-ultra")
         t.add(a.out / "icons", arcname="icons")
+        t.add(a.out / "keyboard_layouts", arcname="keyboard_layouts")
 
 
 if __name__ == "__main__":

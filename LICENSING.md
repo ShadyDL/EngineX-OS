@@ -16,5 +16,6 @@ The following components keep their own licences and are not relicensed by the p
 - `tools/apfs-fuse/` and its patches are GPL-2.0 from `sgan81/apfs-fuse`. They are built and run as a separate process.
 - `fsck.hfsplus` and HFS tools built by `kernel-modules/` keep Apple's APSL-2.0 terms, as documented in `kernel-modules/README.md`.
 - `third_party/installer/` keeps the licences of xz, purego, and Go-derived code. See its `LICENSE`, `GO-LICENSE`, and `README.md` files.
+- `third_party/xwax/` is GPL-3.0 from Mixxx/xwax (see `third_party/xwax/ATTRIBUTION.md`). It is compiled only into the standalone `enginex-dvsd` process (`tools/dvs/`) and is never linked into `libengine-ui-hook.so` or any `LICENSE-EXCEPTION` path.
 - Mods under `docs/mods/` keep the licence stated in each Mod's own README or package metadata.
 - Any other vendored or third-party file that carries its own `LICENSE`, `COPYING`, SPDX identifier, or equivalent notice keeps those terms.

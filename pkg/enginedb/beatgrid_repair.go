@@ -126,6 +126,9 @@ func RepairBeatgrid(ctx context.Context, root string, rep BeatgridRepair) (strin
 	if !bytes.Equal(blob, rep.Audited) {
 		return "", ErrGridChanged
 	}
+	if TraktorGridImported(root, rep.TrackID, blob) {
+		return "", ErrGridImported // the grid a Traktor import wrote (#505) is the DJ's
+	}
 	// The first repair on a drive keeps a full snapshot; later ones rely on the untouched default grid.
 	backup, err := beatgridBackup(ctx, db, dbPath)
 	if err != nil {
@@ -223,8 +226,7 @@ func ReadBeatgridRow(ctx context.Context, root string, trackID int64) (BeatgridR
 func beatgridBackup(ctx context.Context, db *sql.DB, dbPath string) (string, error) {
 	backup := dbPath + BeatgridRepairBackupSuffix
 	if _, err := os.Lstat(backup); errors.Is(err, os.ErrNotExist) {
-		if _, err := db.ExecContext(ctx, `VACUUM INTO ?`, backup); err != nil {
-			os.Remove(backup)
+		if err := vacuumInto(ctx, db, backup); err != nil {
 			return "", fmt.Errorf("beatgrid repair: backup: %w", err)
 		}
 	}

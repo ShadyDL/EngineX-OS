@@ -96,103 +96,109 @@ func TestCloudRealLibraryAndPlaybackFormats(t *testing.T) {
 	if err = os.WriteFile(filepath.Join(state, "onedrive-owner.json"), []byte(`{"ClientID":"fixture","Namespace":"abcdefghijklmnopqrst","OAuth":{"access_token":"fixture","token_type":"Bearer","expiry":"2099-01-01T00:00:00Z"}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
+	// codec is one of the three Engine 5.4.0 can name a file after (carrierCodec); the MIME type is the file's own.
 	for _, tc := range []struct {
 		ext, media, mime, codec string
 		analyzed, lossless      bool
 	}{
-		{"wav", "wav", "audio/wav", "wav", true, true}, {"flac", "flac", "audio/flac", "flac", true, true}, {"mp3", "mp3", "audio/mpeg", "mp3", true, false},
-		{"aac", "aac", "audio/aac", "mp4a.40.2", false, false}, {"m4a", "m4a", "audio/mp4", "mp4a.40.2", false, false}, {"m4a", "alac", "audio/mp4", "alac", false, true}, {"alac", "alac", "audio/mp4", "alac", false, true},
-		{"aif", "aiff", "audio/aiff", "aiff", false, true}, {"aiff", "aiff", "audio/aiff", "aiff", false, true}, {"ogg", "ogg", "audio/ogg", "vorbis", true, false},
+		{"wav", "wav", "audio/wav", "mp3", true, true}, {"flac", "flac", "audio/flac", "flac", true, true}, {"mp3", "mp3", "audio/mpeg", "mp3", true, false},
+		{"aac", "aac", "audio/aac", "mp4a.40.2", false, false}, {"m4a", "m4a", "audio/mp4", "mp4a.40.2", false, false}, {"m4a", "alac", "audio/mp4", "mp4a.40.2", false, true}, {"alac", "alac", "audio/mp4", "mp4a.40.2", false, true},
+		{"aif", "aiff", "audio/aiff", "mp3", false, true}, {"aiff", "aiff", "audio/aiff", "mp3", false, true}, {"ogg", "ogg", "audio/ogg", "mp3", true, false},
 	} {
-		t.Run(tc.ext+"-"+tc.media, func(t *testing.T) {
-			body := cloudMedia(t, tc.media)
-			streamDir := filepath.Join(root, "Stream")
-			j := NewJobs(Pipeline{Catalog: noCatalog{}, Deemix: &deemixclient.Client{DownloadDir: streamDir, AllowLossy: true}, Library: lib})
-			defer j.Close()
-			s := New(Config{UIDir: t.TempDir(), StateDir: state, AccessToken: "test", HTTP: &http.Client{Transport: cloudWebTransport(func(r *http.Request) (*http.Response, error) {
-				if !strings.HasSuffix(r.URL.Path, "/content") {
-					return nil, fmt.Errorf("unexpected fixture request %s", r.URL.Path)
+		for _, bgx := range []bool{false, true} { // Engine selected: every import is left to the player
+			t.Run(tc.ext+"-"+tc.media+"-"+analyzerName(bgx), func(t *testing.T) {
+				body := cloudMedia(t, tc.media)
+				streamDir := filepath.Join(root, "Stream")
+				j := NewJobs(Pipeline{Catalog: noCatalog{}, Deemix: &deemixclient.Client{DownloadDir: streamDir, AllowLossy: true}, Library: lib})
+				defer j.Close()
+				s := New(Config{UIDir: t.TempDir(), StateDir: state, AccessToken: "test", HTTP: &http.Client{Transport: cloudWebTransport(func(r *http.Request) (*http.Response, error) {
+					if !strings.HasSuffix(r.URL.Path, "/content") {
+						return nil, fmt.Errorf("unexpected fixture request %s", r.URL.Path)
+					}
+					return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{tc.mime}}, ContentLength: int64(len(body)), Body: io.NopCloser(bytes.NewReader(body))}, nil
+				})}}, j)
+				defer s.Close()
+				j.mu.Lock()
+				j.aiBeatgrid = func() bool { return bgx }
+				j.mu.Unlock()
+				owner, err := s.ownerSession(providers.OneDrive)
+				if err != nil {
+					t.Fatal(err)
 				}
-				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{tc.mime}}, ContentLength: int64(len(body)), Body: io.NopCloser(bytes.NewReader(body))}, nil
-			})}}, j)
-			defer s.Close()
-			owner, err := s.ownerSession(providers.OneDrive)
-			if err != nil {
-				t.Fatal(err)
-			}
-			tr := providers.Track{ID: ns + ":" + base64.RawURLEncoding.EncodeToString([]byte(tc.media+"-"+tc.ext)) + ":0123456789abcdef." + tc.ext, Provider: providers.OneDrive, Title: "Test " + tc.media}
-			v := Job{ID: "fixture", SessionID: owner.ID, Track: tr, Playlist: providers.OwnerPlaylist}
-			// The fixture exercises the production job without CPU throttling.
-			if err := j.run(t.Context(), v, nil); err != nil {
-				t.Fatal(err)
-			}
-			j.mu.Lock()
-			job := j.items[v.ID]
-			cached := j.files[trackKey(tr)]
-			j.mu.Unlock()
-			if job.TrackID <= 0 || job.State != "done" || cached.dl == nil || cached.dl.Quality.Lossless != tc.lossless {
-				t.Fatalf("job=%+v cache=%+v", job, cached.dl)
-			}
-			db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro")
-			if err != nil {
-				t.Fatal(err)
-			}
-			var analyzed, members int
-			var grid []byte
-			err = db.QueryRow("SELECT t.isAnalyzed,p.beatData,(SELECT count(*) FROM PlaylistEntity WHERE trackId=t.id) FROM Track t LEFT JOIN PerformanceData p ON p.trackId=t.id WHERE t.id=?", job.TrackID).Scan(&analyzed, &grid, &members)
-			db.Close()
-			if err != nil || (analyzed != 0) != tc.analyzed || (len(grid) > 0) != tc.analyzed || members != 1 {
-				t.Fatalf("row: analyzed=%d grid=%d membership=%d err=%v", analyzed, len(grid), members, err)
-			}
-			ref := trackRef{session: owner.ID, track: tr}
-			id := s.tidal.addTrack(ref)
-			// Request the stream before the manifest, which independently enqueues
-			// an overview. A cloud-only early return would still serve the bytes
-			// but would leave the shared stream-hook queue uninitialized.
-			streamExt := tc.ext
-			if streamExt == "alac" || streamExt == "m4a" {
-				streamExt = "mp4"
-			}
-			streamFile := fmt.Sprintf("%d.%s", id, streamExt)
-			request := httptest.NewRequest("GET", "/v1/stream/"+streamFile, nil)
-			request.SetPathValue("file", streamFile)
-			request.Header.Set("Range", "bytes=0-11")
-			reply := httptest.NewRecorder()
-			s.tidal.stream(reply, request)
-			s.streamOvMu.Lock()
-			hooksRan := s.streamOv != nil
-			s.streamOvMu.Unlock()
-			if reply.Code != 206 || !hooksRan {
-				t.Fatalf("cloud stream bypassed shared hooks: HTTP %d, hooks=%t", reply.Code, hooksRan)
-			}
-			request = httptest.NewRequest("GET", "http://deck/v1/tracks", nil)
-			request.SetPathValue("id", fmt.Sprint(id))
-			reply = httptest.NewRecorder()
-			s.tidal.playbackInfo(reply, request)
-			var response struct{ Manifest string }
-			if reply.Code != 200 || json.Unmarshal(reply.Body.Bytes(), &response) != nil {
-				t.Fatalf("manifest: %d %s", reply.Code, reply.Body.String())
-			}
-			b, err := base64.StdEncoding.DecodeString(response.Manifest)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var m struct {
-				MimeType, Codecs string
-				URLs             []string
-			}
-			if err = json.Unmarshal(b, &m); err != nil || m.MimeType != tc.mime || m.Codecs != tc.codec || len(m.URLs) != 1 {
-				t.Fatalf("manifest %s: %v", b, err)
-			}
-			request = httptest.NewRequest("GET", m.URLs[0], nil)
-			request.SetPathValue("file", filepath.Base(request.URL.Path))
-			request.Header.Set("Range", "bytes=0-11")
-			reply = httptest.NewRecorder()
-			s.tidal.stream(reply, request)
-			if reply.Code != 206 || reply.Header().Get("Content-Type") != tc.mime || !bytes.Equal(reply.Body.Bytes(), body[:12]) {
-				t.Fatalf("stream code=%d mime=%q", reply.Code, reply.Header().Get("Content-Type"))
-			}
-		})
+				tr := providers.Track{ID: ns + ":" + base64.RawURLEncoding.EncodeToString([]byte(tc.media+"-"+tc.ext)) + ":0123456789abcdef." + tc.ext, Provider: providers.OneDrive, Title: "Test " + tc.media}
+				v := Job{ID: "fixture", SessionID: owner.ID, Track: tr, Playlist: providers.OwnerPlaylist}
+				// The fixture exercises the production job without CPU throttling.
+				if err := j.run(t.Context(), v, nil); err != nil {
+					t.Fatal(err)
+				}
+				j.mu.Lock()
+				job := j.items[v.ID]
+				cached := j.files[trackKey(tr)]
+				j.mu.Unlock()
+				if job.TrackID <= 0 || job.State != "done" || cached.dl == nil || cached.dl.Quality.Lossless != tc.lossless {
+					t.Fatalf("job=%+v cache=%+v", job, cached.dl)
+				}
+				db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro")
+				if err != nil {
+					t.Fatal(err)
+				}
+				var analyzed, members, key int
+				var grid []byte
+				err = db.QueryRow("SELECT t.isAnalyzed,t.key,p.beatData,(SELECT count(*) FROM PlaylistEntity WHERE trackId=t.id) FROM Track t LEFT JOIN PerformanceData p ON p.trackId=t.id WHERE t.id=?", job.TrackID).Scan(&analyzed, &key, &grid, &members)
+				db.Close()
+				if err != nil || (analyzed != 0) != (tc.analyzed && bgx) || (len(grid) > 0) != (tc.analyzed && bgx) || (key == -1) == (tc.analyzed && bgx) || members != 1 {
+					t.Fatalf("row: analyzed=%d key=%d grid=%d membership=%d err=%v", analyzed, key, len(grid), members, err)
+				}
+				ref := trackRef{session: owner.ID, track: tr}
+				id := s.tidal.addTrack(ref)
+				// Request the stream before the manifest, which independently enqueues
+				// an overview. A cloud-only early return would still serve the bytes
+				// but would leave the shared stream-hook queue uninitialized.
+				streamExt := tc.ext
+				if streamExt == "alac" || streamExt == "m4a" {
+					streamExt = "mp4"
+				}
+				streamFile := fmt.Sprintf("%d.%s", id, streamExt)
+				request := httptest.NewRequest("GET", "/v1/stream/"+streamFile, nil)
+				request.SetPathValue("file", streamFile)
+				request.Header.Set("Range", "bytes=0-11")
+				reply := httptest.NewRecorder()
+				s.tidal.stream(reply, request)
+				s.streamOvMu.Lock()
+				hooksRan := s.streamOv != nil
+				s.streamOvMu.Unlock()
+				if reply.Code != 206 || !hooksRan {
+					t.Fatalf("cloud stream bypassed shared hooks: HTTP %d, hooks=%t", reply.Code, hooksRan)
+				}
+				request = httptest.NewRequest("GET", "http://deck/v1/tracks", nil)
+				request.SetPathValue("id", fmt.Sprint(id))
+				reply = httptest.NewRecorder()
+				s.tidal.playbackInfo(reply, request)
+				var response struct{ Manifest string }
+				if reply.Code != 200 || json.Unmarshal(reply.Body.Bytes(), &response) != nil {
+					t.Fatalf("manifest: %d %s", reply.Code, reply.Body.String())
+				}
+				b, err := base64.StdEncoding.DecodeString(response.Manifest)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var m struct {
+					MimeType, Codecs string
+					URLs             []string
+				}
+				if err = json.Unmarshal(b, &m); err != nil || m.MimeType != tc.mime || m.Codecs != tc.codec || len(m.URLs) != 1 {
+					t.Fatalf("manifest %s: %v", b, err)
+				}
+				request = httptest.NewRequest("GET", m.URLs[0], nil)
+				request.SetPathValue("file", filepath.Base(request.URL.Path))
+				request.Header.Set("Range", "bytes=0-11")
+				reply = httptest.NewRecorder()
+				s.tidal.stream(reply, request)
+				if reply.Code != 206 || reply.Header().Get("Content-Type") != tc.mime || !bytes.Equal(reply.Body.Bytes(), body[:12]) {
+					t.Fatalf("stream code=%d mime=%q", reply.Code, reply.Header().Get("Content-Type"))
+				}
+			})
+		}
 	}
 }
 

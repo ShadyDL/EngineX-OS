@@ -20,6 +20,14 @@ reviewed before anyone decides where (and whether) it goes into the deck.
 | `src_bench.c` | CPU / memory / init time of every method and rate pair, as CSV |
 | `measure.py` | runs the real converter on seeded test signals and writes `report/` |
 | `report/REPORT.md` | the generated measurements, tables and plots |
+| `song_reader_report.c` | the numbers of `tools/ui-mod/song_reader.h` beside Engine's curve and this lab's 64-tap filter |
+
+`tools/ui-mod/song_reader.h` is what came out of this lab and runs on the deck
+(Track Sound, #464): the same Kaiser sinc for a **moving** ratio. It reads the
+song at any place, at a speed that may change with every frame, both ways, so
+it interpolates between 32 phases with a cubic (-119 dB from the exact filter
+at worst) and brings its corner down with the speed. `srcl_*` below stays the
+tool for fixed rates and is still not used by anything that ships.
 
 ## Methods
 

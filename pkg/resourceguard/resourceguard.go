@@ -226,7 +226,13 @@ type Throttle struct {
 	// hold, when set, is called on every Tick after the cancellation check and blocks while the worker must give
 	// way (a library job while a deck load holds the analysis slot). Its time is not counted as work.
 	hold func(ctx context.Context) error
+	let  time.Time // when others were last let go first
 }
+
+// throttleLet is how long the work runs before others of the process go first. stream-sync has one Go processor (GOMAXPROCS 1) on the
+// background core; the runtime takes it from a computing goroutine only after 10 to 20 ms, and a beat for a CDJ, or an answer to Engine,
+// came that much late while a song was analysed.
+const throttleLet = 2 * time.Millisecond
 
 // SetHold makes every later Tick wait in fn while fn blocks. Call it on the worker before the work starts; nil
 // removes it. The receiver may be nil (nothing to set).
@@ -270,7 +276,12 @@ func (t *Throttle) Tick() error {
 			t.start = t.start.Add(d) // a pause is not work
 		}
 	}
-	if t.work <= 0 || t.sleep <= 0 || time.Since(t.start) < t.work {
+	now := time.Now()
+	if now.Sub(t.let) >= throttleLet {
+		runtime.Gosched()
+		t.let = time.Now()
+	}
+	if t.work <= 0 || t.sleep <= 0 || now.Sub(t.start) < t.work {
 		return nil
 	}
 	timer := time.NewTimer(t.sleep)

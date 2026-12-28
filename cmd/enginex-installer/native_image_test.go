@@ -4,10 +4,14 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"errors"
+	"fmt"
 	"github.com/Cd1s/EngineX-OS/internal/migration"
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -225,5 +229,167 @@ func TestRename234NativeImageAcceptsBothSuiteNames(t *testing.T) {
 				t.Fatalf("suite was not installed: %v %v", typ, err)
 			}
 		})
+	}
+}
+
+// Mode C must fit realistic deduplicated Gen-2 armhf (~64 MiB allocated) and AZ04 (~58 MiB)
+// payloads inside azDataSize with >= 8 MiB free margin, and reject an oversized bundle cleanly.
+func TestModeCImageBudgetMarginAndOverflowRefusal(t *testing.T) {
+	const minMargin = 8 << 20
+	makePayload := func(size int) []byte {
+		b := make([]byte, size)
+		for i := range b {
+			b[i] = byte(i*31 + 7)
+		}
+		return b
+	}
+	t.Run("fits realistic Gen-2 payload with margin", func(t *testing.T) {
+		bundle := buildBundle(t, "SCLIVE4", "5.4.0.4")
+		path := rewriteBundleFile(t, bundle.Path, "bin/enginex-suite", "bin/enginex-suite")
+		b, err := readBundle(ctxT(t), path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fs, err := ext4.Create(ctxT(t), filepath.Join(t.TempDir(), "modec-ok.img"), ext4.CreateOptions{Size: azDataSize, Label: "data"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fs.Close()
+		changes, err := imageChanges(ctxT(t), testOpts(t), b, fs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Simulate real Gen-2 armhf binaries + deduplicated v2.1 UI pack (~64 MiB allocated).
+		blob := makePayload(64 << 20)
+		changes.Files = append(changes.Files, ext4.Entry{
+			Path: "enginex/ui/packs/shared/sim-payload.bin", Mode: 0o644, Size: int64(len(blob)),
+			SHA256: sha256.Sum256(blob),
+			Open:   func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(blob)), nil },
+		})
+		if err := fs.Apply(ctxT(t), changes); err != nil {
+			t.Fatalf("realistic 64 MiB payload did not fit in %d MiB Mode C image: %v", azDataSize>>20, err)
+		}
+		prof := fs.Profile()
+		freeBytes := int64(prof.FreeBlocks) * int64(prof.BlockSize)
+		if freeBytes < minMargin {
+			t.Fatalf("Mode C free margin = %.2f MiB, want >= %.2f MiB", float64(freeBytes)/(1<<20), float64(minMargin)/(1<<20))
+		}
+	})
+	t.Run("rejects oversized bundle", func(t *testing.T) {
+		fs, err := ext4.Create(ctxT(t), filepath.Join(t.TempDir(), "modec-over.img"), ext4.CreateOptions{Size: azDataSize, Label: "data"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fs.Close()
+		// Exceed usable blocks of azDataSize.
+		tooBig := makePayload(int(azDataSize))
+		cs := ext4.ChangeSet{
+			Directories: []string{"enginex/ui"},
+			Files: []ext4.Entry{{
+				Path: "enginex/ui/oversized.bin", Mode: 0o644, Size: int64(len(tooBig)),
+				SHA256: sha256.Sum256(tooBig),
+				Open:   func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(tooBig)), nil },
+			}},
+		}
+		if err := fs.Apply(ctxT(t), cs); !errors.Is(err, ext4.ErrNoSpace) {
+			t.Fatalf("oversized Mode C payload err = %v, want ext4.ErrNoSpace", err)
+		}
+	})
+}
+
+// The build of a package stops when an installation in mode C would leave less than 8 MiB free. The number it goes by for a fresh
+// image (tools/az01-packer/build-data-bundle.py) is the one this image has.
+func TestTheBuildKnowsHowMuchAFreshImageHolds(t *testing.T) {
+	src, err := os.ReadFile("../../tools/az01-packer/build-data-bundle.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^MODE_C_USABLE_BYTES = (\d+) \* 4096$`).FindSubmatch(src)
+	if m == nil {
+		t.Fatal("build-data-bundle.py says it in another way")
+	}
+	fs, err := ext4.Create(ctxT(t), filepath.Join(t.TempDir(), "fresh.img"), ext4.CreateOptions{Size: azDataSize, Label: "data"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.Close()
+	if p := fs.Profile(); fmt.Sprint(p.FreeBlocks) != string(m[1]) || p.BlockSize != 4096 {
+		t.Fatalf("a fresh image has %d free blocks of %d bytes, the build goes by %s of 4096", p.FreeBlocks, p.BlockSize, m[1])
+	}
+}
+
+// ENGINEX_RELEASE_IMAGES: finished *-Update.img files of the second generation (":" between them), installed the way mode C does it.
+func TestARealPackageLeavesRoomAfterModeC(t *testing.T) {
+	images := os.Getenv("ENGINEX_RELEASE_IMAGES")
+	if images == "" {
+		t.Skip("set ENGINEX_RELEASE_IMAGES to the finished packages of a build")
+	}
+	for _, path := range filepath.SplitList(images) {
+		b, err := readBundle(ctxT(t), path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		size, err := azDataImageSize(ctxT(t), b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fs, err := ext4.Create(ctxT(t), filepath.Join(t.TempDir(), "data.img"), ext4.CreateOptions{Size: size, Label: "data"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		changes, err := imageChanges(ctxT(t), testOpts(t), b, fs)
+		if err == nil {
+			err = fs.Apply(ctxT(t), changes)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := fs.Profile()
+		free := float64(p.FreeBlocks) * float64(p.BlockSize) / (1 << 20)
+		t.Logf("%s: image %d MiB, %.2f MiB free after the installation", filepath.Base(path), size>>20, free)
+		if free < 8 {
+			t.Errorf("%s leaves %.2f MiB free, want 8", filepath.Base(path), free)
+		}
+		fs.Close()
+	}
+}
+
+func TestAZDataImageSizeHasFreshMinimumAndPayloadMargin(t *testing.T) {
+	bundle := buildBundle(t, "SYSTEMONE", "5.4.0.3")
+	b, err := readBundle(ctxT(t), bundle.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size, err := azDataImageSize(ctxT(t), b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if size < azDataSize || size%4096 != 0 {
+		t.Fatalf("fresh AZ04 image size = %d, want >= %d and 4 KiB aligned", size, azDataSize)
+	}
+}
+
+func TestLegacy64MiBModeCIsOneBlockShort(t *testing.T) {
+	const blocks = 14328
+	data := make([]byte, blocks*4096)
+	entry := ext4.Entry{Path: "enginex/ui/r5-payload.bin", Mode: 0o644, Size: int64(len(data)),
+		SHA256: sha256.Sum256(data), Open: func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(data)), nil
+		}}
+	legacy, err := ext4.Create(ctxT(t), filepath.Join(t.TempDir(), "legacy-64.img"), ext4.CreateOptions{Size: 64 << 20, Label: "data"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	if err := legacy.Apply(ctxT(t), ext4.ChangeSet{Directories: []string{"enginex", "enginex/ui"}, Files: []ext4.Entry{entry}}); !errors.Is(err, ext4.ErrNoSpace) {
+		t.Fatalf("legacy 64 MiB image error = %v, want ErrNoSpace", err)
+	}
+	fresh, err := ext4.Create(ctxT(t), filepath.Join(t.TempDir(), "fresh.img"), ext4.CreateOptions{Size: azDataSize, Label: "data"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	if err := fresh.Apply(ctxT(t), ext4.ChangeSet{Directories: []string{"enginex", "enginex/ui"}, Files: []ext4.Entry{entry}}); err != nil {
+		t.Fatalf("fresh %d MiB image: %v", azDataSize>>20, err)
 	}
 }

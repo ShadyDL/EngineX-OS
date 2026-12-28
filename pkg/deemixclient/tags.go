@@ -17,7 +17,7 @@ import (
 var tagInPlaceSeq atomic.Uint64
 
 // TagInPlace embeds title, artist, and album tags into path in place when path
-// is a FLAC or MP3 without an existing title tag. It delegates to CopyTagged
+// is a FLAC, MP3 or MP4 without an existing title tag. It delegates to CopyTagged
 // targeting a temp file in the same directory, preserves the file mode, and
 // atomically renames it over path. It returns (false, nil) without rewriting
 // when the file already has a TITLE/TIT2 tag or is an unsupported format.
@@ -50,7 +50,7 @@ func TagInPlace(path, title, artist, album string) (bool, error) {
 }
 
 // CopyTagged writes dst as a copy of the download src with title, artist and
-// album tags, when src is a FLAC or MP3 that has no title of its own. Services
+// album tags, when src is a FLAC, MP3 or MP4 that has no title of its own. Services
 // send audio without tags and the cache names files by id, so a file Engine
 // imports (streaming Stems) showed up as "<digits>.flac". The download itself
 // is not touched: the import job may be embedding its cover at the same time.
@@ -64,12 +64,23 @@ func CopyTagged(src, dst, title, artist, album string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	defer f.Close()
 	r := bufio.NewReader(f)
 	head, _ := r.Peek(4)
 	isFLAC := string(head) == "fLaC"
 	isMP3 := !isFLAC && string(head) != "OggS" && strings.EqualFold(filepath.Ext(src), ".mp3")
+	fields := [][2]string{{"TITLE", title}, {"ARTIST", artist}, {"ALBUM", album}}
+	var moov mp4Box
+	var made []byte
+	var size int64
 	has := true
 	switch {
+	case isMP4(src):
+		if st, err := f.Stat(); err == nil {
+			size = st.Size()
+			moov, made, _ = mp4WithTags(f, size, fields)
+			has = made == nil
+		}
 	case isFLAC:
 		r.Discard(4)
 		if blocks, err := readFLACBlocks(r); err == nil {
@@ -85,11 +96,23 @@ func CopyTagged(src, dst, title, artist, album string) (bool, error) {
 	case isMP3:
 		has = false
 	}
-	f.Close()
 	if has {
 		return false, nil
 	}
-	fields := [][2]string{{"TITLE", title}, {"ARTIST", artist}, {"ALBUM", album}}
+	if made != nil {
+		// moov and made hold places in the file that was just read, so its bytes are the ones copied: src opened again may
+		// be the file another tagger of the same download has renamed there meanwhile, and its sound stands elsewhere.
+		return true, rewriteFile(src, dst, func(_ io.Reader, out io.Writer) error {
+			if _, err := io.CopyN(out, io.NewSectionReader(f, 0, moov.start), moov.start); err != nil {
+				return err
+			}
+			if _, err := out.Write(made); err != nil {
+				return err
+			}
+			_, err := io.CopyN(out, io.NewSectionReader(f, moov.end, size-moov.end), size-moov.end)
+			return err
+		})
+	}
 	if isFLAC {
 		return true, rewriteFile(src, dst, func(in io.Reader, out io.Writer) error { return tagFLAC(in, out, fields) })
 	}
@@ -300,8 +323,8 @@ func appendID3(in io.Reader, out io.Writer, frames func(tag id3Tag) []byte) erro
 }
 
 // SameAudio reports whether the files a and b hold the same audio: one file, or the
-// same bytes after the tags CopyTagged and EmbedCover write (a FLAC's metadata
-// blocks, an MP3's ID3v2 tag). A Stems import file made from a download, linked or
+// same bytes beside the tags CopyTagged and EmbedCover write (a FLAC's metadata
+// blocks, an MP3's ID3v2 tag, an MP4's moov). A Stems import file made from a download, linked or
 // tagged, holds that download's audio; a new download of other audio does not match.
 func SameAudio(a, b string) (bool, error) {
 	fa, err := os.Open(a)
@@ -325,20 +348,18 @@ func SameAudio(a, b string) (bool, error) {
 	if os.SameFile(sa, sb) {
 		return true, nil
 	}
-	startA, startB := audioStart(fa), audioStart(fb)
-	if sa.Size()-startA != sb.Size()-startB {
+	tagA, tagB := tagSpan(fa, sa.Size()), tagSpan(fb, sb.Size())
+	if sa.Size()-(tagA[1]-tagA[0]) != sb.Size()-(tagB[1]-tagB[0]) {
 		return false, nil
 	}
-	if _, err := fa.Seek(startA, io.SeekStart); err != nil {
-		return false, err
+	beside := func(f *os.File, size int64, tag [2]int64) io.Reader {
+		return io.MultiReader(io.NewSectionReader(f, 0, tag[0]), io.NewSectionReader(f, tag[1], size-tag[1]))
 	}
-	if _, err := fb.Seek(startB, io.SeekStart); err != nil {
-		return false, err
-	}
+	ra, rb := beside(fa, sa.Size(), tagA), beside(fb, sb.Size(), tagB)
 	bufA, bufB := make([]byte, 64<<10), make([]byte, 64<<10)
 	for {
-		n, errA := io.ReadFull(fa, bufA)
-		m, errB := io.ReadFull(fb, bufB)
+		n, errA := io.ReadFull(ra, bufA)
+		m, errB := io.ReadFull(rb, bufB)
 		if n != m || !bytes.Equal(bufA[:n], bufB[:m]) {
 			return false, nil
 		}
@@ -354,12 +375,16 @@ func SameAudio(a, b string) (bool, error) {
 	}
 }
 
-// audioStart is where f's audio begins: after a FLAC's metadata blocks or an MP3's
-// ID3v2 tag, as CopyTagged and EmbedCover write them; 0 for anything else.
-func audioStart(f *os.File) int64 {
+// tagSpan is the part of f that CopyTagged and EmbedCover write anew: a FLAC's metadata
+// blocks and an MP3's ID3v2 tag from the start on, an MP4's moov; nothing in any other file.
+func tagSpan(f *os.File, size int64) [2]int64 {
 	r := bufio.NewReader(f)
 	head, _ := r.Peek(4)
 	switch {
+	case isMP4(f.Name()):
+		if moov, err := mp4Moov(f, size); err == nil {
+			return [2]int64{moov.start, moov.end}
+		}
 	case string(head) == "fLaC":
 		r.Discard(4)
 		if blocks, err := readFLACBlocks(r); err == nil {
@@ -367,12 +392,12 @@ func audioStart(f *os.File) int64 {
 			for _, b := range blocks {
 				n += 4 + int64(len(b.data))
 			}
-			return n
+			return [2]int64{0, n}
 		}
 	case len(head) >= 3 && string(head[:3]) == "ID3":
 		if tag, _, err := readID3(r); err == nil {
-			return 10 + int64(len(tag.frames))
+			return [2]int64{0, 10 + int64(len(tag.frames))}
 		}
 	}
-	return 0
+	return [2]int64{}
 }

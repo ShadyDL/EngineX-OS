@@ -4,7 +4,6 @@ import (
 	"errors"
 	"io"
 	"math"
-	"sort"
 	"time"
 
 	"github.com/Cd1s/EngineX-OS/pkg/analyzer"
@@ -163,6 +162,24 @@ func (sa *StreamAnalyzer) Push(chunk []float32) error {
 	return nil
 }
 
+// ReserveDuration pre-allocates streaming output and onset slices when the track's
+// approximate duration is known from the container header, avoiding repeated slice growth.
+func (sa *StreamAnalyzer) ReserveDuration(seconds float64) {
+	if sa == nil || seconds <= 0 || math.IsNaN(seconds) || math.IsInf(seconds, 0) {
+		return
+	}
+	// Cap pre-allocation to 90 minutes so corrupt headers cannot trigger OOM.
+	if seconds > maxOnsetDurationSec {
+		seconds = maxOnsetDurationSec
+	}
+	if sa.runner != nil {
+		sa.runner.ReserveOutput(int(seconds*bgxfrontend.LogMelFPS) + 64)
+	}
+	if sa.onsetStream != nil {
+		sa.onsetStream.ReserveFrames(int(seconds*sa.onsetStream.FPS()) + 64)
+	}
+}
+
 // Close releases any background worker goroutines if Finish was not called.
 // Safe to call multiple times or after Finish.
 func (sa *StreamAnalyzer) Close() {
@@ -281,18 +298,14 @@ func (sa *StreamAnalyzer) Finish() (*Result, error) {
 
 	beatProb := make([]float64, T)
 	downProb := make([]float64, T)
-	maxBeat := 0.0
 	for i := 0; i < T; i++ {
 		bp := bgxmodel.Sigmoid64(float64(mdlOut.BeatLogit[i]))
 		dp := bgxmodel.Sigmoid64(float64(mdlOut.DownLogit[i]))
 		beatProb[i] = bp
 		downProb[i] = dp
-		if bp > maxBeat {
-			maxBeat = bp
-		}
 	}
 	// Check rhythmic peak contrast so pure drones/noise without beat structure return ErrNoGrid
-	if maxBeat < 0.20 || !hasBeatContrast(beatProb) {
+	if !hasBeatContrast(beatProb) {
 		res.Grid.Mode = "none"
 		return res, ErrNoGrid
 	}
@@ -326,23 +339,29 @@ func hasBeatContrast(prob []float64) bool {
 	if len(prob) < 32 {
 		return false
 	}
-	// Stride sample up to ~1024 points to compute median vs max cheaply in O(1).
-	step := len(prob) / 1024
-	if step < 1 {
-		step = 1
-	}
-	sample := make([]float64, 0, 1024)
-	maxV := 0.0
-	for i := 0; i < len(prob); i += step {
-		v := prob[i]
-		if v > maxV {
-			maxV = v
+	// A fixed hop can always hit the same phase (e.g. 25 frames at
+	// 120 BPM), so it may miss every peak or see only peaks. Test
+	// max - upper median >= 0.08 exactly, without sorting or modifying
+	// solver input: strictly more than half must be that far below max.
+	peak := 0.0
+	for _, p := range prob {
+		if p > peak {
+			peak = p
 		}
-		sample = append(sample, v)
 	}
-	sort.Float64s(sample)
-	med := sample[len(sample)/2]
-	return maxV-med >= 0.08
+	if peak < 0.20 {
+		return false
+	}
+	quiet := 0
+	for _, p := range prob {
+		if peak-p >= 0.08 {
+			quiet++
+			if quiet > len(prob)/2 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // gridFromV13 converts a BeatGridX Solver v1.3 output into EngineX-OS's Grid structure

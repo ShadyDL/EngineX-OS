@@ -1194,6 +1194,20 @@ os.close(1)
         self.assertIn('4 of 8 frames', str(err))
         self.assertNotIn(b'returnFrames=0\n\n', out, 'no padding or final reply for a short render')
 
+    def test_native_bridge_without_sigkill(self):
+        """Windows exposes SIGTERM but not SIGKILL. Keep both real child exit paths."""
+        signals = mock.Mock(spec=['SIGTERM'], SIGTERM=15)
+        # Run the synthetic processor via Python; Windows cannot execute its shebang.
+        with mock.patch.object(worker, 'signal', signals), \
+                mock.patch.object(official, 'launch_command', lambda path, args: [sys.executable, path]):
+            out, _, err = self._run_bridge_with_child(frames=8)
+            self.assertIsNone(err)
+            self.assertTrue(out.endswith(b'returnFrames=0\n\n'))
+            out, _, err = self._run_bridge_with_child(frames=8, tail='os._exit(37)')
+            self.assertIsInstance(err, ValueError)
+            self.assertIn('status 37', str(err))
+            self.assertFalse(out.endswith(b'returnFrames=0\n\n'))
+
     def test_complete_render_still_ends_with_its_final_reply(self):
         """Control for the short-render test: 8 of 8 frames answered is a success with the final zero."""
         out, _, err = self._run_bridge_with_child(frames=8)

@@ -15,10 +15,9 @@ import (
 // injectDSPFallbackError makes the whole-track DSP fallback fail with err, for both decoder sets.
 func injectDSPFallbackError(t *testing.T, err error) {
 	t.Helper()
-	oldDSP, oldLocalDSP := analyzeFileDSP, analyzeLocalFileDSP
-	t.Cleanup(func() { analyzeFileDSP, analyzeLocalFileDSP = oldDSP, oldLocalDSP })
-	fail := func(string, analyzer.Options) (*analyzer.Audio, *analyzer.Result, error) { return nil, nil, err }
-	analyzeFileDSP, analyzeLocalFileDSP = fail, fail
+	oldLocalDSP := analyzeLocalFileDSP
+	t.Cleanup(func() { analyzeLocalFileDSP = oldLocalDSP })
+	analyzeLocalFileDSP = func(string, analyzer.Options) (*analyzer.Audio, *analyzer.Result, error) { return nil, nil, err }
 }
 
 // #11 (4): after a stream pass with no grid, any error of the DSP fallback (a read failure, a cancellation) used to
@@ -43,7 +42,6 @@ func TestBeatGridXNoGridFallbackFailureIsNotCountedAsBeatless(t *testing.T) {
 				name    string
 				analyze func(string, *resourceguard.Throttle, bool) (analyzer.StreamMeta, *analyzer.Result, error)
 			}{
-				{"import (analyzeFile)", h.jobs.analyzeFile},
 				{"folder Analyze (analyzeLocalFile)", h.jobs.analyzeLocalFile},
 				{"single track (analyzeTrackFile)", h.jobs.analyzeTrackFile},
 			} {
@@ -51,6 +49,11 @@ func TestBeatGridXNoGridFallbackFailureIsNotCountedAsBeatless(t *testing.T) {
 				if res != nil || errors.Is(err, errNoGrid) || !errors.Is(err, c.err) {
 					t.Fatalf("%s: result %v, error %v; want the DSP fallback's own error %v", a.name, res != nil, err, c.err)
 				}
+			}
+			// An import does not ask the DSP analyzer, so its failure cannot reach it; the track has no grid.
+			_, res, err := h.jobs.analyzeFile(file, nil, true)
+			if err != nil || res == nil || res.BPM != 0 || len(res.Beatgrid) != 0 || res.TotalSamples != 44100*12 {
+				t.Fatalf("import: %+v, error %v; want the measured file without a grid", res, err)
 			}
 		})
 	}

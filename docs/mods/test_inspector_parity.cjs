@@ -37,7 +37,7 @@ async function sharedCorpus() {
     for (const k of tc.omit || []) delete man[k];
     const blocks = (tc.members || corpus.members).map((name) => {
       const dir = name.endsWith('/');
-      const data = enc.encode(dir ? '' : name.endsWith('.json') ? JSON.stringify(man) : 'Item {}\n');
+      const data = enc.encode(dir ? '' : name.endsWith('.json') ? JSON.stringify(man) : tc.page || 'Item {}\n');
       const member = tar([{ name, data }]).subarray(0, 512 + Math.ceil(data.length / 512) * 512);
       return dir ? retagTar(member, '5') : member;
     });
@@ -74,8 +74,30 @@ async function sharedCorpus() {
   assert.deepEqual([...BOARD_CODES].sort(), codes.sort(), 'board allowlist differs from Go');
 }
 
+// Shared with pkg/mods.TestTileEntryParity (#534).
+async function tileCorpus() {
+  const { cases } = require('./testdata/tile-parity.json');
+  const failed = [];
+  for (const tc of cases) {
+    let text = tc.raw ?? JSON.stringify(tc.manifest);
+    const files = Object.entries(tc.files).map(([name, text]) => ({ name, data: enc.encode(name === 'Tile.qml' ? text.padEnd(tc.pad || 0) : text) }));
+    for (let i = 0; i < (tc.more?.count || 0); i++) {
+      files.push({ name: `m${i}.qml`, data: enc.encode('Item{}'.padEnd(tc.more.bytes)) });
+      text = text.replace('"qmlFiles":{', `"qmlFiles":{"m${i}.qml":"More/M${i}.qml",`);
+    }
+    const r = await inspect(await gzip(tar([{ name: 'mod.json', data: enc.encode(text) }, ...files])));
+    const why = r.errors.join('; ');
+    if (r.ok === tc.accept && (!tc.reason || why.includes(tc.reason))) continue;
+    failed.push(tc.case);
+    console.error(`FAIL: ${tc.case}: ${why || 'accepted'}`);
+  }
+  console.log(`Tile corpus: ${cases.length - failed.length}/${cases.length}`);
+  assert.deepEqual(failed, [], 'tile mismatches');
+}
+
 (async () => {
   await sharedCorpus();
+  await tileCorpus();
   let report = await checked(manifest(), [qml('Item { width: 1 }')]);
   assert.equal(report.ok, true, report.errors.join('; '));
 

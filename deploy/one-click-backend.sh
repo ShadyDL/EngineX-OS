@@ -20,9 +20,10 @@ while [ "$#" -gt 0 ]; do
         *) echo "Invalid --stems value '${2:-}'; expected hpss, demucs, auto, engine or none" >&2; exit 2 ;;
       esac ;;
     --engine-stems-bin|--official-bin) ENGINE_STEMS_BIN=${2:?missing $1 value}; shift 2 ;;
+    --high-quality) HIGH_QUALITY=1; shift ;;
     --engine-stems-sqsh|--engine-stems-package|--from-engine-img|--engine-url) ENGINE_STEMS_PKG=${2:?missing $1 value}; shift 2 ;;
     -h|--help)
-      echo "Usage: sudo bash $0 [--public https://relay.example.com] [--relay-bin /path/to/enginex-relay] [--stems hpss|demucs|auto|engine|none] [--engine-stems-bin PATH] [--engine-stems-package PATH_OR_URL] [--engine-stems-sqsh PATH]"
+      echo "Usage: sudo bash $0 [--public https://relay.example.com] [--relay-bin /path/to/enginex-relay] [--stems hpss|demucs|auto|engine|none] [--engine-stems-bin PATH] [--engine-stems-package PATH_OR_URL] [--engine-stems-sqsh PATH] [--high-quality]"
       echo "Default: --stems auto (picks htdemucs with an NVIDIA GPU or >= 8 GB RAM, falls back to hpss otherwise)."
       exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
@@ -90,6 +91,7 @@ else
   install_args=("$STEMS_MODE")
   [ -n "$ENGINE_STEMS_BIN" ] && install_args+=(--engine-stems-bin "$ENGINE_STEMS_BIN")
   [ -n "$ENGINE_STEMS_PKG" ] && install_args+=(--engine-stems-package "$ENGINE_STEMS_PKG")
+  [ "${HIGH_QUALITY:-0}" = 1 ] && install_args+=(--high-quality)
   sh "$SCRIPT_DIR/stems/install-backend.sh" "$WORK" "${install_args[@]}"
 fi
 mkdir -p /etc/systemd/system/enginex-relay.service.d

@@ -160,6 +160,35 @@ type analyzerTrackRequest struct {
 	TimeoutMS  int    `json:"timeout_ms"`
 }
 
+const analyzerWarmCacheMax = 8
+
+type analyzerCacheKey struct {
+	path    string
+	size    int64
+	modNano int64
+	useBGX  bool
+}
+
+type analyzerCacheEntry struct {
+	key analyzerCacheKey
+	out *NativeTrackAnalysis
+}
+
+// peerAnalyzerClient relays linked-player analyzer requests with a short dial
+// timeout so an unreachable peer falls back quickly instead of waiting 30 s.
+var peerAnalyzerClient = &http.Client{
+	CheckRedirect: noRedirect,
+	Transport: &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   2 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          4,
+		IdleConnTimeout:       30 * time.Second,
+		ResponseHeaderTimeout: 0,
+	},
+}
+
 type analyzerService struct {
 	mu            sync.Mutex
 	srv           *http.Server
@@ -171,6 +200,46 @@ type analyzerService struct {
 	deckStateMu   sync.Mutex
 	deckStates    [4]deckLoadEntry
 	deckStateFile string
+	cacheMu       sync.Mutex
+	cache         []analyzerCacheEntry
+}
+
+func (svc *analyzerService) lookupCache(key analyzerCacheKey) *NativeTrackAnalysis {
+	if svc == nil || key.path == "" {
+		return nil
+	}
+	svc.cacheMu.Lock()
+	defer svc.cacheMu.Unlock()
+	for i := len(svc.cache) - 1; i >= 0; i-- {
+		if svc.cache[i].key == key {
+			entry := svc.cache[i]
+			if i != len(svc.cache)-1 {
+				copy(svc.cache[i:], svc.cache[i+1:])
+				svc.cache[len(svc.cache)-1] = entry
+			}
+			return entry.out
+		}
+	}
+	return nil
+}
+
+func (svc *analyzerService) storeCache(key analyzerCacheKey, out *NativeTrackAnalysis) {
+	if svc == nil || key.path == "" || out == nil {
+		return
+	}
+	svc.cacheMu.Lock()
+	defer svc.cacheMu.Unlock()
+	for i := range svc.cache {
+		if svc.cache[i].key == key {
+			svc.cache[i].out = out
+			return
+		}
+	}
+	if len(svc.cache) >= analyzerWarmCacheMax {
+		copy(svc.cache, svc.cache[1:])
+		svc.cache = svc.cache[:analyzerWarmCacheMax-1]
+	}
+	svc.cache = append(svc.cache, analyzerCacheEntry{key: key, out: out})
 }
 
 func newAnalyzerService(srv *http.Server, ln net.Listener, sock string, backgroundGuard *resourceguard.Guard) *analyzerService {
@@ -361,9 +430,12 @@ func (s *Server) serveAnalyzerTrack(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) serveAnalyzerResolvedTrack(w http.ResponseWriter, r *http.Request, svc *analyzerService, req analyzerTrackRequest, file string, roots []string, useBGX, streamV11 bool, started time.Time) {
 	var size int64
+	var modNano int64
 	if st, err := os.Stat(file); err == nil {
 		size = st.Size()
+		modNano = st.ModTime().UnixNano()
 	}
+	cacheKey := analyzerCacheKey{path: file, size: size, modNano: modNano, useBGX: useBGX}
 	timeout := analyzerDeadline(estimateAnalyzerDuration(file, size), req.TimeoutMS)
 	ctx, cancel := context.WithDeadline(r.Context(), started.Add(timeout))
 	defer cancel()
@@ -400,6 +472,7 @@ func (s *Server) serveAnalyzerResolvedTrack(w http.ResponseWriter, r *http.Reque
 		defer s.analyzerDeckLoads.Add(-1)
 	}
 	var out *NativeTrackAnalysis
+	var fromCache bool
 	var writeStream func(byte, []byte) error
 	// Once the v1.1 stream has started, its status and its first records are on the wire: a failure can no longer
 	// be answered with a JSON error, which would land after the binary records. The connection is closed instead,
@@ -442,6 +515,11 @@ func (s *Server) serveAnalyzerResolvedTrack(w http.ResponseWriter, r *http.Reque
 	runErr := svc.interactiveG.Run(ctx, func(t *resourceguard.Throttle) error {
 		if req.Source == "engine-load" {
 			if out = s.pendingBatchAnalysis(ctx, file, useBGX); out != nil {
+				fromCache = true
+				return nil
+			}
+			if out = svc.lookupCache(cacheKey); out != nil {
+				fromCache = true
 				return nil
 			}
 		}
@@ -480,6 +558,17 @@ func (s *Server) serveAnalyzerResolvedTrack(w http.ResponseWriter, r *http.Reque
 		fail(http.StatusInternalServerError, "analysis failed")
 		return
 	}
+	// Re-check the row guard before publishing the final EXPF so a track whose grid was
+	// locked or analyzed while analysis was in flight is never overwritten (#460).
+	if code, msg = s.checkAnalyzerRow(ctx, req, file, roots); code != 0 {
+		fail(code, msg)
+		return
+	}
+	if !fromCache && size > 0 {
+		if st, err := os.Stat(file); err == nil && st.Size() == size && st.ModTime().UnixNano() == modNano {
+			svc.storeCache(cacheKey, out)
+		}
+	}
 	reply, err := out.EncodeEXPF()
 	if err != nil {
 		log.Printf("stream-sync: analyzer %s: %v", filepath.Base(file), err)
@@ -487,6 +576,12 @@ func (s *Server) serveAnalyzerResolvedTrack(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if streamV11 {
+		if fromCache && len(out.Overview) == analyzer.OverviewRawSize {
+			if err := writeStream(1, out.Overview); err != nil {
+				fail(http.StatusInternalServerError, "writing the cached overview record: "+err.Error())
+				return
+			}
+		}
 		if err := writeStream(2, reply); err != nil {
 			fail(http.StatusInternalServerError, "writing the final record: "+err.Error())
 		}
@@ -737,7 +832,7 @@ func (s *Server) relayPeerAnalyzerTrack(w http.ResponseWriter, r *http.Request, 
 		if streamV11 {
 			peerReq.Header.Set(analyzerStreamHeader, analyzerStreamValue)
 		}
-		resp, err := peerFileClient.Do(peerReq)
+		resp, err := peerAnalyzerClient.Do(peerReq)
 		if err != nil {
 			lastErr = err
 			if ctx.Err() != nil {
@@ -988,6 +1083,9 @@ func firstLoadRow(ctx context.Context, db *sql.DB, lib, asked, file string) (int
 			break
 		}
 		if err := rows.Scan(&analyzed, &rekordbox, &locked, &thirdParty, &stored); err != nil {
+			if ctx.Err() != nil { // the deadline closed the rows under this read
+				return http.StatusRequestTimeout, "analysis deadline exceeded"
+			}
 			return http.StatusInternalServerError, "library unreadable"
 		}
 	}

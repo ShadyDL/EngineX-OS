@@ -44,6 +44,7 @@ func holdBatchLibrary(t *testing.T, path string) func() {
 }
 
 func TestLiveLibraryBatch(t *testing.T) {
+	noOtherTestsDecks(t)
 	for _, playlist := range []bool{false, true} {
 		t.Run(fmt.Sprintf("playlist=%t", playlist), func(t *testing.T) {
 			file, root, db := testlibrary.Create(t)

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/Cd1s/EngineX-OS/pkg/rbstate"
 )
 
 const (
@@ -505,6 +507,26 @@ var historyBeforeVacuum func(string)
 
 // PruneHistoryDBContext is PruneHistoryDB while honoring ctx cancellation across prune statements and compaction.
 func PruneHistoryDBContext(ctx context.Context, path string, maxSessions int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	lib := filepath.Dir(dir)
+	if strings.EqualFold(filepath.Base(dir), "Database2") && strings.EqualFold(filepath.Base(lib), "Engine Library") {
+		mount := filepath.Dir(lib)
+		var release func()
+		var err error
+		if ctx, release, err = rbstate.HoldVolume(ctx, mount, healLockWait(ctx)); err != nil {
+			return fmt.Errorf("lock volume %s: %w", mount, err)
+		}
+		defer release()
+		if mountLibraryInUse(mount) {
+			return errLibraryInUse
+		}
+	}
 	_, err := pruneHistoryDBContext(ctx, path, maxSessions)
 	return err
 }

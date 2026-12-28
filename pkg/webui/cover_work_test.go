@@ -11,9 +11,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Cd1s/EngineX-OS/pkg/providers"
 )
 
 // The computer can hand back a valid cover just as the requester moves on.
@@ -166,5 +169,126 @@ func TestNetworkCoverBoundedAndCancelable(t *testing.T) {
 	}
 	if b := fetchArt(t.Context(), srv.URL+"/valid"); !bytes.Equal(testPNG, b) {
 		t.Fatal("valid art changed during passthrough")
+	}
+}
+
+// The screen loads eight pictures at a time. A page of covers from a slow server held all eight places, six seconds each, and the covers
+// and waveforms of the shadow decks waited behind them. A row is answered within artLate now; its cover is fetched on, once, and the count
+// that rows without a cover look at says when it has come.
+func TestASlowCoverDoesNotHoldItsRow(t *testing.T) {
+	var asked atomic.Int32
+	free := make(chan struct{})
+	come := sync.OnceFunc(func() { close(free) })
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if asked.Add(1); r.URL.Path == "/slow.png" {
+			<-free
+		}
+		w.Write(testPNG)
+	}))
+	defer srv.Close()
+	defer come()
+	client, late := artClient, artLate
+	artClient, artLate = srv.Client(), 100*time.Millisecond
+	defer func() { artClient, artLate = client, late }()
+	ui := New(Config{AccessToken: "c", UIDir: t.TempDir(), StateDir: t.TempDir()}, nil)
+	g := ui.tidal
+	ui.tidal.addTrack(trackRef{track: providers.Track{ID: "1", Title: "Slow", Artist: "A", Provider: "deezer", CoverURL: srv.URL + "/slow.png"}})
+	ui.tidal.addTrack(trackRef{track: providers.Track{ID: "2", Title: "Quick", Artist: "A", Provider: "deezer", CoverURL: srv.URL + "/quick.png"}})
+	deck := httptest.NewServer(ui)
+	defer deck.Close()
+	get := func(song string) (int, []byte) {
+		t.Helper()
+		resp, err := http.Get(deck.URL + "/v1/enginex/art?song=" + song + "&artist=A")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, b
+	}
+	before := g.artGen.Load()
+	began := time.Now()
+	for range 3 { // three rows of the same track
+		if code, _ := get("Slow"); code != http.StatusNotFound {
+			t.Fatalf("a cover that is not here yet: %d", code)
+		}
+	}
+	if took := time.Since(began); took > 3*time.Second {
+		t.Fatalf("three rows waited %v for a slow cover", took)
+	}
+	if n := asked.Load(); n != 1 {
+		t.Fatalf("the slow cover was asked for %d times", n)
+	}
+	if code, b := get("Quick"); code != http.StatusOK || !bytes.Equal(b, testPNG) {
+		t.Fatalf("a cover that comes at once: %d, %d bytes", code, len(b))
+	}
+	if g.artGen.Load() != before {
+		t.Fatal("the count moved with no cover come")
+	}
+	come()
+	for deadline := time.Now().Add(10 * time.Second); g.artGen.Load() == before; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the count did not move when the cover had come")
+		}
+	}
+	if code, b := get("Slow"); code != http.StatusOK || !bytes.Equal(b, testPNG) || asked.Load() != 2 {
+		t.Fatalf("the cover that has come: %d, %d bytes, asked %d times", code, len(b), asked.Load())
+	}
+}
+
+// A deck shows one track for minutes and nothing makes it ask again, as a list's rows do. So its second request waits until the cover is there,
+// however slow the server is, and does not fetch it a second time.
+func TestADeckWaitsForItsSlowCover(t *testing.T) {
+	var asked atomic.Int32
+	free := make(chan struct{})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		<-free
+		w.Write(testPNG)
+	}))
+	defer srv.Close()
+	client, late := artClient, artLate
+	artClient, artLate = srv.Client(), 50*time.Millisecond
+	defer func() { artClient, artLate = client, late }()
+	ui := New(Config{AccessToken: "c", UIDir: t.TempDir(), StateDir: t.TempDir()}, nil)
+	ui.tidal.addTrack(trackRef{track: providers.Track{ID: "1", Title: "Slow", Artist: "A", Provider: "deezer", CoverURL: srv.URL + "/slow.png"}})
+	deck := httptest.NewServer(ui)
+	defer deck.Close()
+	get := func(more string) (int, []byte) {
+		resp, err := http.Get(deck.URL + "/v1/enginex/art?song=Slow&artist=A" + more)
+		if err != nil {
+			t.Error(err)
+			return 0, nil
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, b
+	}
+	if code, _ := get(""); code != http.StatusNotFound {
+		t.Errorf("a cover that is not here yet: %d", code)
+	}
+	time.AfterFunc(400*time.Millisecond, func() { close(free) })
+	if code, b := get("&wait=1"); code != http.StatusOK || !bytes.Equal(b, testPNG) {
+		t.Errorf("the deck's second request: %d, %d bytes", code, len(b))
+	}
+	if n := asked.Load(); n != 1 {
+		t.Errorf("the cover was fetched %d times", n)
+	}
+	waitForCovers(t, ui.tidal)
+}
+
+// waitForCovers ends when no cover is being fetched any more: a fetch outlives the row that asked, and must not run into the next test.
+func waitForCovers(t *testing.T, g *tidalGateway) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * artFetchMost); ; time.Sleep(5 * time.Millisecond) {
+		g.artMu.Lock()
+		n := len(g.artUnderWay)
+		g.artMu.Unlock()
+		if n == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d covers are still being fetched", n)
+		}
 	}
 }

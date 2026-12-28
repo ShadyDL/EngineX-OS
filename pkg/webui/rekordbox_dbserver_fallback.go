@@ -49,23 +49,27 @@ func rbxHasWave(a *rekordbox.Analysis) bool {
 }
 
 // rbxFallbackWaveform asks the waveform requests of a CDJ's dbserver session: the scrolling
-// waveform (0x2904) first, as it has the finer overview, then the preview (0x2004).
-func rbxFallbackWaveform(link rbxLink, id uint32) (rekordbox.Waveform, bool) {
+// waveform (0x2904) first, as it has the finer overview, then the preview (0x2004). err is a
+// request that failed, as opposed to one rekordbox answered with nothing.
+func rbxFallbackWaveform(link rbxLink, id uint32) (rekordbox.Waveform, bool, error) {
+	var failed error
 	if l, ok := link.(interface{ WaveformDetail(uint32) ([]byte, error) }); ok {
-		if b, err := l.WaveformDetail(id); err == nil {
-			if w, ok := rbxDetailWaveform(b); ok {
-				return w, true
-			}
+		b, err := l.WaveformDetail(id)
+		if err != nil {
+			failed = err
+		} else if w, ok := rbxDetailWaveform(b); ok {
+			return w, true, nil
 		}
 	}
 	if l, ok := link.(interface{ WaveformPreview(uint32) ([]byte, error) }); ok {
-		if b, err := l.WaveformPreview(id); err == nil {
-			if w, ok := rbxPreviewWaveform(b); ok {
-				return w, true
-			}
+		b, err := l.WaveformPreview(id)
+		if err != nil {
+			failed = err
+		} else if w, ok := rbxPreviewWaveform(b); ok {
+			return w, true, nil
 		}
 	}
-	return rekordbox.Waveform{}, false
+	return rekordbox.Waveform{}, false, failed
 }
 
 // rbxWaveHeights reports whether any entry of a one-byte-per-entry waveform has a height: a

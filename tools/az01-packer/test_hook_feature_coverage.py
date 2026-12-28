@@ -1,6 +1,9 @@
 """A new untagged site must fail the same guard run by build.sh."""
 import importlib.util
+import os
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -10,6 +13,82 @@ SPEC.loader.exec_module(coverage)
 
 
 class HookFeatureCoverageTest(unittest.TestCase):
+    def test_az04_exempt_reasons_are_ratchet_checked(self):
+        source = (ROOT / 'tools/ui-mod/engine_ui_hook.c').read_text()
+        self.assertEqual(coverage.check(source), [])
+        allow = coverage.AZ04_BATCH_ALLOWLIST
+        self.assertTrue(allow)
+
+        new_batch = source.replace(
+            'AZ04_EXEMPT("hardware N/A: JP21 SC LIVE 4 AUX input only")',
+            'AZ04_EXEMPT("Batch 2: newly invented gap")', 1)
+        errs = coverage.check(new_batch)
+        self.assertTrue(any('not in the ratchet allowlist' in e for e in errs), errs)
+
+        removed = source.replace(
+            'AZ04_EXEMPT("Batch 3: streamed overview live replay awaiting AZ04 RE")', '')
+        errs = coverage.check(removed)
+        self.assertTrue(any('allowlist entry no longer exists' in e for e in errs), errs)
+
+        invalid = source.replace(
+            'AZ04_EXEMPT("hardware N/A: JP21 SC LIVE 4 AUX input only")',
+            'AZ04_EXEMPT("review note")', 1)
+        errs = coverage.check(invalid)
+        self.assertTrue(any('must start with hardware N/A' in e for e in errs), errs)
+
+    def test_release_a64_stream_replay_guard_and_mutation(self):
+        """The release hook must not call the unproven A64 replay path.
+
+        The native test build defines ENGINE_UI_HOOK_TEST and intentionally
+        exercises oa_replay_stream_ov. The shipping AArch64 build does not.
+        Preprocessing the real source gives a small, deterministic call-graph
+        check; the same helper is run on a guard-removed mutation to prove the
+        test fails when the release guard is deleted.
+        """
+        source_path = ROOT / 'tools/ui-mod/engine_ui_hook.c'
+        source = source_path.read_text()
+        guard = '#if !defined(__aarch64__) || defined(ENGINE_UI_HOOK_TEST)'
+        call = 'oa_replay_stream_ov(o, path, prefs)'
+        self.assertIn(guard, source)
+
+        ui_dir = ROOT / 'tools/ui-mod'
+        cross = os.environ.get('CROSS64', 'aarch64-linux-gnu-')
+        build = ui_dir / 'build.sh'
+        with tempfile.TemporaryDirectory(prefix='az04-release-guard-', dir=ui_dir) as td:
+            out = Path(td) / 'libengine-ui-hook.so'
+            env = os.environ.copy()
+            env.pop('ENGINE_UI_HOOK_TEST', None)
+            env['CROSS'] = cross
+            env['OUT'] = str(out)
+            subprocess.run(['sh', str(build)], cwd=ui_dir, env=env, check=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            header = subprocess.check_output([f'{cross}readelf', '-h', str(out)], text=True)
+            self.assertIn('AArch64', header)
+
+            def release_process_body(text):
+                path = Path(td) / ('mutated.c' if text is not source else 'release.c')
+                path.write_text(text)
+                pre = subprocess.check_output(
+                    [f'{cross}gcc', '-E', '-P', '-x', 'c', str(path), '-I', str(ui_dir)],
+                    cwd=ui_dir, text=True,
+                )
+                start = pre.index('static void oa_process(')
+                brace = pre.index('{', start)
+                depth = 0
+                for i in range(brace, len(pre)):
+                    if pre[i] == '{': depth += 1
+                    elif pre[i] == '}':
+                        depth -= 1
+                        if depth == 0: return pre[start:i + 1]
+                raise AssertionError('oa_process body did not close')
+
+            self.assertNotIn(call, release_process_body(source))
+            mutated = source.replace(guard, '#if 1', 1)
+            with self.assertRaises(AssertionError):
+                body = release_process_body(mutated)
+                if call in body:
+                    raise AssertionError('release oa_process reaches oa_replay_stream_ov')
+
     def test_current_hook_and_untagged_mutations(self):
         source = (ROOT / 'tools/ui-mod/engine_ui_hook.c').read_text()
         self.assertEqual(coverage.check(source), [])
@@ -35,8 +114,8 @@ class HookFeatureCoverageTest(unittest.TestCase):
 
         # New installer behind #if !defined(__aarch64__) without AZ04_EXEMPT fails.
         unexempt_def = source.replace(
-            '#endif\n\n// The sender\'s prologue',
-            '#endif\n\n#if !defined(__aarch64__)\nstatic void install_future_a32(uintptr_t base, size_t page) { (void)base; (void)page; }\n#endif\n\n// The sender\'s prologue',
+            '#include "library_analyze.h"\n\n// The sender\'s prologue',
+            '#include "library_analyze.h"\n\n#if !defined(__aarch64__)\nstatic void install_future_a32(uintptr_t base, size_t page) { (void)base; (void)page; }\n#endif\n\n// The sender\'s prologue',
             1,
         )
         self.assertNotEqual(unexempt_def, source, 'anchor missing for unexempt_def')
@@ -50,10 +129,10 @@ class HookFeatureCoverageTest(unittest.TestCase):
         )
         self.assertTrue(any('non-empty string' in e for e in coverage.check(empty_reason)))
 
-        # With a documented AZ04_EXEMPT("Batch 2: ...") on the definition, parity passes.
+        # With a documented AZ04_EXEMPT("hardware N/A: ...") on the definition, parity passes.
         documented_def = unexempt_def.replace(
             'static void install_future_a32(',
-            'AZ04_EXEMPT("Batch 2: planned AZ04 port")\nstatic void install_future_a32(',
+            'AZ04_EXEMPT("hardware N/A: made up for this test")\nstatic void install_future_a32(',
             1,
         )
         self.assertEqual(coverage.check(documented_def), [])
@@ -77,14 +156,14 @@ class HookFeatureCoverageTest(unittest.TestCase):
         self.assertTrue(any('A32-only call to install_future_a32' in e for e in coverage.check(unexempt_call)))
         exempt_call = documented_def.replace(
             '#if !defined(__aarch64__)\n    AZ04_EXEMPT',
-            '#if !defined(__aarch64__)\n    AZ04_EXEMPT("Batch 2: planned AZ04 port")\n    install_future_a32(base, page);\n    AZ04_EXEMPT',
+            '#if !defined(__aarch64__)\n    AZ04_EXEMPT("hardware N/A: made up for this test")\n    install_future_a32(base, page);\n    AZ04_EXEMPT',
             1,
         )
         self.assertEqual(coverage.check(exempt_call), [])
 
         # Removing an existing A32-only installer exemption fails.
         removed_px = source.replace(
-            'AZ04_EXEMPT("Batch 3 / hardware N/A: player PX selector; AZ04 consoles have no native PX selector")\nstatic int install_px_scope',
+            'AZ04_EXEMPT("stock AZ04: Effects::Flanger and generic DJFx are present, but Effects::EffectNames has no Pitch Echo, Slip Roll or Jet Flanger and no fxMode PX selector path")\nstatic int install_px_scope',
             'static int install_px_scope',
             1,
         )
@@ -102,7 +181,7 @@ class HookFeatureCoverageTest(unittest.TestCase):
 
         # Removing an existing AZ04 feature exemption fails.
         removed_reverb = source.replace(
-            '    HF_REVERB_TAIL, AZ04_EXEMPT("Batch 2: Reverb tail hook awaiting AZ04 RE")\n',
+            '    HF_REVERB_TAIL, AZ04_EXEMPT("stock AZ04: native Effects::Reverb setter/process at 0x11985c0/0x1198320; live JP24 tail decays to the floor in 2.731 s with no runaway and no decay control exposed; #369 Off/5-8 s/8-12 s/Follow Knob are not offered on 64-bit (no safe control point found), and the Web Console hides them.")\n',
             '',
             1,
         )
@@ -112,16 +191,16 @@ class HookFeatureCoverageTest(unittest.TestCase):
     def test_az04_exempt_strict_per_installer_binding(self):
         source = (ROOT / 'tools/ui-mod/engine_ui_hook.c').read_text()
         documented_def = source.replace(
-            '#endif\n\n// The sender\'s prologue',
-            '#endif\n\n#if !defined(__aarch64__)\nAZ04_EXEMPT("Batch 2: planned AZ04 port")\nstatic void install_future_a32(uintptr_t base, size_t page) { (void)base; (void)page; }\n#endif\n\n// The sender\'s prologue',
+            '#include "library_analyze.h"\n\n// The sender\'s prologue',
+            '#include "library_analyze.h"\n\n#if !defined(__aarch64__)\nAZ04_EXEMPT("hardware N/A: made up for this test")\nstatic void install_future_a32(uintptr_t base, size_t page) { (void)base; (void)page; }\n#endif\n\n// The sender\'s prologue',
             1,
         )
         self.assertNotEqual(documented_def, source, 'anchor missing for documented_def')
 
         # An unannotated call immediately after an inline-exempt call (engine_ui_hook.c:2854) must fail.
         line_borrow = documented_def.replace(
-            '    AZ04_EXEMPT("Batch 3: peer shadow browse deferral awaiting AZ04 RE") if (hf_on(HF_FOUR_DECK)) install_shadow_browse(base, page);\n',
-            '    AZ04_EXEMPT("Batch 3: peer shadow browse deferral awaiting AZ04 RE") if (hf_on(HF_FOUR_DECK)) install_shadow_browse(base, page);\n    install_future_a32(base, page);\n',
+            '    AZ04_EXEMPT("hardware N/A: player-only (standalone players); 32-bit consoles don\'t run peer shadow browse deferral either") if (hf_on(HF_FOUR_DECK)) install_shadow_browse(base, page);\n',
+            '    AZ04_EXEMPT("hardware N/A: player-only (standalone players); 32-bit consoles don\'t run peer shadow browse deferral either") if (hf_on(HF_FOUR_DECK)) install_shadow_browse(base, page);\n    install_future_a32(base, page);\n',
             1,
         )
         self.assertNotEqual(line_borrow, documented_def, 'anchor missing for line_borrow')
@@ -129,8 +208,8 @@ class HookFeatureCoverageTest(unittest.TestCase):
 
         # A second unannotated call on the SAME line after an inline-exempt call must fail.
         same_line_two_calls = documented_def.replace(
-            '    AZ04_EXEMPT("Batch 3: peer shadow browse deferral awaiting AZ04 RE") if (hf_on(HF_FOUR_DECK)) install_shadow_browse(base, page);\n',
-            '    AZ04_EXEMPT("Batch 3: peer shadow browse deferral awaiting AZ04 RE") if (hf_on(HF_FOUR_DECK)) install_shadow_browse(base, page); install_future_a32(base, page);\n',
+            '    AZ04_EXEMPT("hardware N/A: player-only (standalone players); 32-bit consoles don\'t run peer shadow browse deferral either") if (hf_on(HF_FOUR_DECK)) install_shadow_browse(base, page);\n',
+            '    AZ04_EXEMPT("hardware N/A: player-only (standalone players); 32-bit consoles don\'t run peer shadow browse deferral either") if (hf_on(HF_FOUR_DECK)) install_shadow_browse(base, page); install_future_a32(base, page);\n',
             1,
         )
         self.assertNotEqual(same_line_two_calls, documented_def, 'anchor missing for same_line_two_calls')
@@ -138,8 +217,8 @@ class HookFeatureCoverageTest(unittest.TestCase):
 
         # Two consecutive unannotated calls cannot share one standalone AZ04_EXEMPT line.
         standalone_shared = documented_def.replace(
-            '    AZ04_EXEMPT("Batch 2: rekordbox USB browse on-demand awaiting AZ04 RE")\n    install_rekordbox_browse(base, page);\n',
-            '    AZ04_EXEMPT("Batch 2: rekordbox USB browse on-demand awaiting AZ04 RE")\n    install_rekordbox_browse(base, page);\n    install_future_a32(base, page);\n',
+            '    AZ04_EXEMPT("hardware N/A: player-only (standalone players); 32-bit consoles don\'t run peer shadow instant analysis either")\n    install_shadow_analysis(base, page);\n',
+            '    AZ04_EXEMPT("hardware N/A: player-only (standalone players); 32-bit consoles don\'t run peer shadow instant analysis either")\n    install_shadow_analysis(base, page);\n    install_future_a32(base, page);\n',
             1,
         )
         self.assertNotEqual(standalone_shared, documented_def, 'anchor missing for standalone_shared')
@@ -147,7 +226,7 @@ class HookFeatureCoverageTest(unittest.TestCase):
 
         # Multiple HF_* entries on one line in az04_exempt_features[] cannot share a single AZ04_EXEMPT.
         shared_feature_exempt = source.replace(
-            '    HF_REVERB_TAIL, AZ04_EXEMPT("Batch 2: Reverb tail hook awaiting AZ04 RE")\n',
+            '    HF_REVERB_TAIL, AZ04_EXEMPT("stock AZ04: native Effects::Reverb setter/process at 0x11985c0/0x1198320; live JP24 tail decays to the floor in 2.731 s with no runaway and no decay control exposed; #369 Off/5-8 s/8-12 s/Follow Knob are not offered on 64-bit (no safe control point found), and the Web Console hides them.")\n',
             '    HF_REVERB_TAIL, HF_AUX_INPUT, AZ04_EXEMPT("shared")\n',
             1,
         )
@@ -156,8 +235,8 @@ class HookFeatureCoverageTest(unittest.TestCase):
 
         # An unannotated A32-only installer definition on the line after an inline-exempt definition must fail.
         def_borrow = source.replace(
-            '#endif\n\n// The sender\'s prologue',
-            '#endif\n\n#if !defined(__aarch64__)\nAZ04_EXEMPT("Batch 2: first") static void install_first_a32(uintptr_t b, size_t p) { (void)b; (void)p; }\nstatic void install_second_a32(uintptr_t b, size_t p) { (void)b; (void)p; }\n#endif\n\n// The sender\'s prologue',
+            '#include "library_analyze.h"\n\n// The sender\'s prologue',
+            '#include "library_analyze.h"\n\n#if !defined(__aarch64__)\nAZ04_EXEMPT("hardware N/A: made up for this test") static void install_first_a32(uintptr_t b, size_t p) { (void)b; (void)p; }\nstatic void install_second_a32(uintptr_t b, size_t p) { (void)b; (void)p; }\n#endif\n\n// The sender\'s prologue',
             1,
         )
         self.assertNotEqual(def_borrow, source, 'anchor missing for def_borrow')
@@ -208,8 +287,8 @@ class HookFeatureCoverageTest(unittest.TestCase):
 
         # Reviewer case: AZ04_EXEMPT alone in #if defined(__aarch64__) must not cover #else installer.
         opposite_arm = source.replace(
-            '#endif\n\n// The sender\'s prologue',
-            '#endif\n\n#if defined(__aarch64__)\nAZ04_EXEMPT("Batch 2: A64 annotation")\n#else\nstatic void install_review_opposite(void) {}\n#endif\n\n// The sender\'s prologue',
+            '#include "library_analyze.h"\n\n// The sender\'s prologue',
+            '#include "library_analyze.h"\n\n#if defined(__aarch64__)\nAZ04_EXEMPT("hardware N/A: made up for this test")\n#else\nstatic void install_review_opposite(void) {}\n#endif\n\n// The sender\'s prologue',
             1,
         )
         self.assertNotEqual(opposite_arm, source, 'anchor missing for opposite_arm')
@@ -217,8 +296,8 @@ class HookFeatureCoverageTest(unittest.TestCase):
 
         # Annotation inside a closed #if 0 ... #endif arm must not cover the installer after #endif.
         after_endif = source.replace(
-            '#endif\n\n// The sender\'s prologue',
-            '#endif\n\n#if !defined(__aarch64__)\n#if 0\nAZ04_EXEMPT("Batch 2: disabled arm")\n#endif\nstatic void install_after_endif(uintptr_t b, size_t p) { (void)b; (void)p; }\n#endif\n\n// The sender\'s prologue',
+            '#include "library_analyze.h"\n\n// The sender\'s prologue',
+            '#include "library_analyze.h"\n\n#if !defined(__aarch64__)\n#if 0\nAZ04_EXEMPT("hardware N/A: made up for this test")\n#endif\nstatic void install_after_endif(uintptr_t b, size_t p) { (void)b; (void)p; }\n#endif\n\n// The sender\'s prologue',
             1,
         )
         self.assertNotEqual(after_endif, source, 'anchor missing for after_endif')
@@ -226,8 +305,8 @@ class HookFeatureCoverageTest(unittest.TestCase):
 
         # Annotation outside #if !defined(__aarch64__) immediately above #if must not cross into the block.
         outside_guard = source.replace(
-            '#endif\n\n// The sender\'s prologue',
-            '#endif\n\nAZ04_EXEMPT("Batch 2: outside guard")\n#if !defined(__aarch64__)\nstatic void install_inside_guard(uintptr_t b, size_t p) { (void)b; (void)p; }\n#endif\n\n// The sender\'s prologue',
+            '#include "library_analyze.h"\n\n// The sender\'s prologue',
+            '#include "library_analyze.h"\n\nAZ04_EXEMPT("hardware N/A: made up for this test")\n#if !defined(__aarch64__)\nstatic void install_inside_guard(uintptr_t b, size_t p) { (void)b; (void)p; }\n#endif\n\n// The sender\'s prologue',
             1,
         )
         self.assertNotEqual(outside_guard, source, 'anchor missing for outside_guard')
@@ -235,13 +314,13 @@ class HookFeatureCoverageTest(unittest.TestCase):
 
         # Inside edit_engine(), an annotation in another #if/#else branch must not cover a following A32-only call.
         documented_def = source.replace(
-            '#endif\n\n// The sender\'s prologue',
-            '#endif\n\n#if !defined(__aarch64__)\nAZ04_EXEMPT("Batch 2: planned AZ04 port")\nstatic void install_future_a32(uintptr_t base, size_t page) { (void)base; (void)page; }\n#endif\n\n// The sender\'s prologue',
+            '#include "library_analyze.h"\n\n// The sender\'s prologue',
+            '#include "library_analyze.h"\n\n#if !defined(__aarch64__)\nAZ04_EXEMPT("hardware N/A: made up for this test")\nstatic void install_future_a32(uintptr_t base, size_t page) { (void)base; (void)page; }\n#endif\n\n// The sender\'s prologue',
             1,
         )
         call_opposite = documented_def.replace(
             '#if !defined(__aarch64__)\n    AZ04_EXEMPT',
-            '#if !defined(__aarch64__)\n#if defined(OTHER_BRANCH)\n    AZ04_EXEMPT("Batch 2: other branch")\n#else\n    install_future_a32(base, page);\n#endif\n    AZ04_EXEMPT',
+            '#if !defined(__aarch64__)\n#if defined(OTHER_BRANCH)\n    AZ04_EXEMPT("hardware N/A: made up for this test")\n#else\n    install_future_a32(base, page);\n#endif\n    AZ04_EXEMPT',
             1,
         )
         self.assertNotEqual(call_opposite, documented_def, 'anchor missing for call_opposite')
@@ -256,8 +335,8 @@ class HookFeatureCoverageTest(unittest.TestCase):
         ):
             with self.subTest(label=label):
                 mutated = source.replace(
-                    '#endif\n\n// The sender\'s prologue',
-                    f'#endif\n\n#if !defined(__aarch64__)\nAZ04_EXEMPT("Batch 2: before directive")\n{directive}\nstatic void {fn_name}(uintptr_t b, size_t p) {{ (void)b; (void)p; }}\n#endif\n\n// The sender\'s prologue',
+                    '#include "library_analyze.h"\n\n// The sender\'s prologue',
+                    f'#include "library_analyze.h"\n\n#if !defined(__aarch64__)\nAZ04_EXEMPT("hardware N/A: made up for this test")\n{directive}\nstatic void {fn_name}(uintptr_t b, size_t p) {{ (void)b; (void)p; }}\n#endif\n\n// The sender\'s prologue',
                     1,
                 )
                 self.assertNotEqual(mutated, source, f'anchor missing for {label}')
@@ -269,16 +348,16 @@ class HookFeatureCoverageTest(unittest.TestCase):
         ):
             with self.subTest(label=label):
                 mutated = source.replace(
-                    '#endif\n\n// The sender\'s prologue',
-                    f'#endif\n\n#if !defined(__aarch64__)\n{snippet}\n#endif\n\n// The sender\'s prologue',
+                    '#include "library_analyze.h"\n\n// The sender\'s prologue',
+                    f'#include "library_analyze.h"\n\n#if !defined(__aarch64__)\n{snippet}\n#endif\n\n// The sender\'s prologue',
                     1,
                 )
                 self.assertNotEqual(mutated, source, f'anchor missing for {label}')
                 self.assertTrue(any(fn_name in e for e in coverage.check(mutated)), label)
 
         for label, body_prefix in (
-            ('call macro continuation barrier', '#define REVIEW_CALL_TAG \\\n    AZ04_EXEMPT("Batch 2: inside macro body")'),
-            ('call block-comment macro barrier', '#define REVIEW_CALL_TAG /* comment \\\n*/ AZ04_EXEMPT("Batch 2: inside macro body")'),
+            ('call macro continuation barrier', '#define REVIEW_CALL_TAG \\\n    AZ04_EXEMPT("hardware N/A: made up for this test")'),
+            ('call block-comment macro barrier', '#define REVIEW_CALL_TAG /* comment \\\n*/ AZ04_EXEMPT("hardware N/A: made up for this test")'),
         ):
             with self.subTest(label=label):
                 call_barrier = documented_def.replace(
@@ -288,3 +367,7 @@ class HookFeatureCoverageTest(unittest.TestCase):
                 )
                 self.assertNotEqual(call_barrier, documented_def, f'anchor missing for {label}')
                 self.assertTrue(any('install_future_a32' in e for e in coverage.check(call_barrier)), label)
+
+
+if __name__ == '__main__':
+    unittest.main()

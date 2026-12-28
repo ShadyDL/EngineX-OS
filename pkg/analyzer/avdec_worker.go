@@ -31,6 +31,7 @@ type avdecBinaryID struct {
 	path    string
 	modTime int64
 	size    int64
+	sched   workerSchedKey
 }
 
 func isWorkerBinary(bin string) bool {
@@ -564,6 +565,7 @@ func openAVDecWorker(bin string, requireEXA3 bool, path string, targetSR int, ti
 		path:    bin,
 		modTime: st.ModTime().UnixNano(),
 		size:    st.Size(),
+		sched:   currentWorkerSchedKey(),
 	}
 	if len(path) == 0 || len(path) > 4096 || strings.IndexByte(path, 0) >= 0 {
 		return nil, nil, StreamMeta{}, fmt.Errorf("analyzer: avdec invalid path len=%d", len(path))

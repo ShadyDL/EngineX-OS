@@ -379,7 +379,7 @@ func (n *nextBuild) mirror(live, next, liveUUID, uuid string, commit int64) erro
 		discardNext(n.dir, uuid)
 		discardNext(n.dir, liveUUID)
 		m = enginedb.Mirror{}
-		if err := nextRoom(n.dir, liveUUID); err != nil {
+		if _, err := nextRoom(n.dir, liveUUID, n.onDemand); err != nil {
 			return err
 		}
 	}
@@ -439,22 +439,27 @@ var stickFree = func(dir string) (int64, bool) {
 	return int64(fs.Bavail) * int64(fs.Bsize), true
 }
 
-// nextRoom is errNoNext when the stick lacks the room for a next library beside its library: a
-// second copy, what the stage of the library holds as files, and 64 MiB.
-func nextRoom(dir, uuid string) error {
-	need := int64(64 << 20)
-	root, _ := rbstate.StageRoot()
-	entries, _ := os.ReadDir(filepath.Join(root, uuid))
-	for _, e := range entries {
-		if info, err := e.Info(); err == nil && info.Mode().IsRegular() {
-			need += info.Size()
+// nextRoom budgets a second m.db. A full import also copies staged performance
+// data; on-demand loads it directly, so even a large leftover stage costs the
+// stick nothing. In that mode, distinguish not enough room for a second m.db
+// from not even having the working margin for a window (#418).
+func nextRoom(dir, uuid string, onDemand bool) (windowOnly bool, err error) {
+	need := int64(8 << 20)
+	if !onDemand {
+		need = 64 << 20
+		root, _ := rbstate.StageRoot()
+		entries, _ := os.ReadDir(filepath.Join(root, uuid))
+		for _, e := range entries {
+			if info, err := e.Info(); err == nil && info.Mode().IsRegular() {
+				need += info.Size()
+			}
 		}
 	}
 	st, err := os.Stat(filepath.Join(dir, "m.db"))
-	if free, ok := stickFree(dir); err == nil && ok && free < st.Size()+need {
-		return fmt.Errorf("%w: the stick has %d MiB free, the library is %d MiB", errNoNext, free>>20, st.Size()>>20)
+	if free, ok := stickFree(dir); err == nil && ok && free-need < st.Size() {
+		return onDemand && free >= need, fmt.Errorf("%w: the stick has %d MiB free, the library is %d MiB", errNoNext, free>>20, st.Size()>>20)
 	}
-	return nil
+	return false, nil
 }
 
 // liveIdentityRO reads m.db's commit ID and UUID read-only (safe even while Engine holds m.db open).
@@ -824,8 +829,34 @@ func carryOverChecked(ctx context.Context, dir string, h *rbstate.Header, st *st
 	var m enginedb.Mirror
 	if readGob(filepath.Join(sdir, "mirror"), &m) != nil || m.Tracks == nil {
 		// Made from the exports alone, or on another deck: nothing of m.db may be lost with it.
-		_, content, err := liveLibrary(ctx, live)
-		return err == nil && !content, false, err
+		if pace != nil {
+			if err := pace(0); err != nil {
+				return false, ctx.Err() != nil, err
+			}
+		}
+		// Engine may have created an empty skeleton after the first build.
+		// Never rebase over user rows, a reused UUID, or a changing file.
+		state := enginedb.LibraryState(live)
+		uuid, content, err := liveLibrary(ctx, live)
+		if err != nil {
+			return false, ctx.Err() != nil, err
+		}
+		if state == "" || uuid == "" || content || (h.Base != "" && uuid != h.LibraryUUID) || enginedb.LibraryState(live) != state {
+			return false, false, nil
+		}
+		if pace != nil {
+			// The helper leaves the checked version for the remount window.
+			s, err := rbstate.LoadFile(swap)
+			if err != nil {
+				return false, false, err
+			}
+			s.Base = state
+			if err = s.SaveAsCtx(ctx, swap); err != nil {
+				return false, ctx.Err() != nil, err
+			}
+		}
+		h.Base = state
+		return true, false, nil
 	}
 	// Every row of every table is read again to find the few Engine wrote (KDATA scattered:
 	// >= 0.33 ms/row; 20,000+ tracks exceed a window). Reserve post-mirror load/save/swap cost
@@ -851,6 +882,18 @@ func carryOverChecked(ctx context.Context, dir string, h *rbstate.Header, st *st
 	if pace == nil {
 		st.done("carry", "%d rows the deck wrote taken into the next library (%d read, lists %v)", len(ch.Tracks), ch.Rows, ch.Lists)
 		if len(ch.Tracks) == 0 && !ch.Lists {
+			// Keep fingerprints in step with the copy. A late write can
+			// abort the swap and undo a change (e.g. to Prepare) before a
+			// retry, restoring the old hash but not the old pending rows.
+			if err := writeGob(filepath.Join(sdir, "mirror"), &m); err != nil {
+				return false, false, err
+			}
+			if ctx.Err() != nil || !st.fits(work{commits: 1}) {
+				return false, true, ctx.Err()
+			}
+			// The exclusive hold must validate the version read before
+			// mirroring, not a fresh stamp that might include later writes.
+			h.Base = m.State
 			return true, false, nil
 		}
 	}

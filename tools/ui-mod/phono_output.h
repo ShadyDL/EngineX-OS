@@ -1,9 +1,15 @@
-/* Native inverse-RIAA PHONO output stage for Gen-1 standalone players (#phono-out).
+/* Native Line output-level & inverse-RIAA PHONO stage for Gen-1 standalone players (#phono-out, #476).
  *
  * Header-only C11, #237 RT-safe: zero heap allocations, zero locks, zero
  * syscalls, zero libm calls. Designed for SC5000/SC5000M/SC6000/SC6000M
  * (4-channel 96 kHz S32_LE interleaved ALSA output; ch 0/1 = Layer A,
  * ch 2/3 = Layer B).
+ *
+ * Modes:
+ *   - SC_PHONO_LINE   (2.0 Vrms, 0.00 dB)     — bit-exact passthrough
+ *   - SC_PHONO_1228MV (1.228 Vrms, -4.24 dB)  — flat digital gain, no RIAA (+4 dBu)
+ *   - SC_PHONO_316MV  (0.316 Vrms, -16.02 dB) — flat digital gain, no RIAA (-10 dBV)
+ *   - SC_PHONO_2MV..20MV                      — Umminger 2002 inverse-RIAA + gain
  *
  * Digital inverse-RIAA filter coefficients follow Frederick Umminger's 2002
  * MusicDSP 2-zero/2-pole minimum-phase topology at 96/88.2 kHz (and add a
@@ -20,12 +26,14 @@
 #include <string.h>
 
 enum {
-    SC_PHONO_LINE = 0,
-    SC_PHONO_2MV  = 1,
-    SC_PHONO_5MV  = 2,
-    SC_PHONO_10MV = 3,
-    SC_PHONO_20MV = 4,
-    SC_PHONO_MODE_COUNT = 5
+    SC_PHONO_LINE   = 0,
+    SC_PHONO_2MV    = 1,
+    SC_PHONO_5MV    = 2,
+    SC_PHONO_10MV   = 3,
+    SC_PHONO_20MV   = 4,
+    SC_PHONO_316MV  = 5,
+    SC_PHONO_1228MV = 6,
+    SC_PHONO_MODE_COUNT = 7
 };
 
 enum {
@@ -34,7 +42,8 @@ enum {
     SC_PHONO_ST_PHONO              = 2,
     SC_PHONO_ST_LINE_TO_PHONO      = 3,
     SC_PHONO_ST_PHONO_TO_LINE_MUTE = 4,
-    SC_PHONO_ST_PHONO_TO_LINE_RAMP = 5
+    SC_PHONO_ST_PHONO_TO_LINE_RAMP = 5,
+    SC_PHONO_ST_FLAT               = 6
 };
 
 /* ALSA snd_pcm_format_t numeric values on Linux/ARM & x86_64. */
@@ -77,15 +86,22 @@ struct sc_phono_state {
     struct sc_phono_layer layer[2];
 };
 
+static inline int sc_phono_mode_is_riaa(int mode)
+{
+    return mode >= SC_PHONO_2MV && mode <= SC_PHONO_20MV;
+}
+
 static inline double sc_phono_mode_gain(int mode)
 {
-    /* Calibrated 1 kHz gain relative to 2.0 Vrms full-scale LINE output. */
+    /* Calibrated 1 kHz (or broadband flat) gain relative to 2.0 Vrms full-scale LINE output. */
     static const double gains[SC_PHONO_MODE_COUNT] = {
-        [SC_PHONO_LINE] = 1.0,
-        [SC_PHONO_2MV]  = 0.001000, /* -60.00 dB */
-        [SC_PHONO_5MV]  = 0.002500, /* -52.04 dB (safe default) */
-        [SC_PHONO_10MV] = 0.005000, /* -46.02 dB */
-        [SC_PHONO_20MV] = 0.010000  /* -40.00 dB */
+        [SC_PHONO_LINE]   = 1.0,
+        [SC_PHONO_2MV]    = 0.001000,            /* -60.00 dB + inverse-RIAA */
+        [SC_PHONO_5MV]    = 0.002500,            /* -52.04 dB + inverse-RIAA (safe default) */
+        [SC_PHONO_10MV]   = 0.005000,            /* -46.02 dB + inverse-RIAA */
+        [SC_PHONO_20MV]   = 0.010000,            /* -40.00 dB + inverse-RIAA */
+        [SC_PHONO_316MV]  = 0.15811388300841897, /* -16.02 dB flat, 0.316 Vrms (-10 dBV), no RIAA */
+        [SC_PHONO_1228MV] = 0.61400000000000000  /* -4.24 dB flat, 1.228 Vrms (+4 dBu), no RIAA */
     };
     if (mode < 0 || mode >= SC_PHONO_MODE_COUNT)
         return 1.0;
@@ -109,6 +125,12 @@ static inline int sc_phono_parse_mode(const char *s)
         return SC_PHONO_10MV;
     if (len == 4 && s[0] == '2' && s[1] == '0' && (s[2] == 'm' || s[2] == 'M') && (s[3] == 'v' || s[3] == 'V'))
         return SC_PHONO_20MV;
+    if (len == 6 && s[0] == '0' && s[1] == '.' && s[2] == '3' && s[3] == '1' && s[4] == '6' &&
+        (s[5] == 'v' || s[5] == 'V'))
+        return SC_PHONO_316MV;
+    if (len == 6 && s[0] == '1' && s[1] == '.' && s[2] == '2' && s[3] == '2' && s[4] == '8' &&
+        (s[5] == 'v' || s[5] == 'V'))
+        return SC_PHONO_1228MV;
     return SC_PHONO_LINE;
 }
 
@@ -225,11 +247,16 @@ static inline void sc_phono_arm_startup(struct sc_phono_state *st, unsigned laye
         return;
     struct sc_phono_layer *l = &st->layer[layer];
     sc_phono_clear_layer_filter(l);
-    if (mode > SC_PHONO_LINE && mode < SC_PHONO_MODE_COUNT) {
+    if (sc_phono_mode_is_riaa(mode)) {
         l->cur_gain = 0.0;
         l->line_gain = 0.0;
         l->mute_rem = 0;
         l->phase = SC_PHONO_ST_PHONO_ARMING;
+    } else if (mode == SC_PHONO_316MV || mode == SC_PHONO_1228MV) {
+        l->cur_gain = 0.0;
+        l->line_gain = 0.0;
+        l->mute_rem = 0;
+        l->phase = SC_PHONO_ST_FLAT;
     } else {
         l->cur_gain = 0.0;
         l->line_gain = 1.0;
@@ -411,14 +438,21 @@ static inline int sc_phono_process_interleaved(
             continue;
         }
 
-        double target_gain = (target == SC_PHONO_LINE) ? 0.0 : sc_phono_mode_gain(target);
+        int target_riaa = sc_phono_mode_is_riaa(target);
+        double target_gain = target_riaa ? sc_phono_mode_gain(target) : 0.0;
+        double target_flat = target_riaa ? 0.0 : sc_phono_mode_gain(target);
 
         /* Handle mode transitions into the state machine before sample loop. */
-        if (target != SC_PHONO_LINE) {
+        if (target_riaa) {
             if (l->phase == SC_PHONO_ST_LINE) {
                 sc_phono_clear_layer_filter(l);
                 l->cur_gain = 0.0;
                 l->line_gain = 1.0;
+                l->mute_rem = 0;
+                l->phase = SC_PHONO_ST_LINE_TO_PHONO;
+            } else if (l->phase == SC_PHONO_ST_FLAT) {
+                sc_phono_clear_layer_filter(l);
+                l->cur_gain = 0.0;
                 l->mute_rem = 0;
                 l->phase = SC_PHONO_ST_LINE_TO_PHONO;
             } else if (l->phase == SC_PHONO_ST_PHONO_TO_LINE_MUTE) {
@@ -435,9 +469,17 @@ static inline int sc_phono_process_interleaved(
         } else {
             if (l->phase == SC_PHONO_ST_PHONO || l->phase == SC_PHONO_ST_PHONO_ARMING ||
                 l->phase == SC_PHONO_ST_LINE_TO_PHONO) {
+                /* Leaving inverse-RIAA Phono to ANY Line level (2 V / 1.228 V / 0.316 V)
+                 * keeps the 5 ms ramp-down + 100 ms exact silence mute safety guard. */
                 l->line_gain = 0.0;
                 l->mute_rem = mute100;
                 l->phase = SC_PHONO_ST_PHONO_TO_LINE_MUTE;
+            } else if (l->phase == SC_PHONO_ST_LINE) {
+                /* Flat Line (2 V) -> attenuated Line (1.228 V / 0.316 V): smooth ramp, no RIAA. */
+                l->cur_gain = 0.0;
+                l->line_gain = 1.0;
+                l->mute_rem = 0;
+                l->phase = SC_PHONO_ST_FLAT;
             }
         }
 
@@ -449,13 +491,13 @@ static inline int sc_phono_process_interleaved(
             size_t off = i * stride + (size_t)lay * 2u * fbytes;
             double xl = sc_phono_read_sample(sbase + off, format);
             double xr = sc_phono_read_sample(sbase + off + fbytes, format);
-            double yl = sc_phono_filter_sample(&l->ch[0], k, xl);
-            double yr = sc_phono_filter_sample(&l->ch[1], k, xr);
             double out_l = 0.0, out_r = 0.0;
             int exact_mute = 0;
 
             switch (l->phase) {
-            case SC_PHONO_ST_PHONO_ARMING:
+            case SC_PHONO_ST_PHONO_ARMING: {
+                double yl = sc_phono_filter_sample(&l->ch[0], k, xl);
+                double yr = sc_phono_filter_sample(&l->ch[1], k, xr);
                 if (l->cur_gain <= 0.0)
                     exact_mute = 1;
                 out_l = yl * l->cur_gain;
@@ -466,8 +508,11 @@ static inline int sc_phono_process_interleaved(
                     l->phase = SC_PHONO_ST_PHONO;
                 }
                 break;
+            }
 
-            case SC_PHONO_ST_PHONO:
+            case SC_PHONO_ST_PHONO: {
+                double yl = sc_phono_filter_sample(&l->ch[0], k, xl);
+                double yr = sc_phono_filter_sample(&l->ch[1], k, xr);
                 if (l->cur_gain < target_gain) {
                     l->cur_gain += ph_step;
                     if (l->cur_gain > target_gain)
@@ -480,8 +525,11 @@ static inline int sc_phono_process_interleaved(
                 out_l = yl * l->cur_gain;
                 out_r = yr * l->cur_gain;
                 break;
+            }
 
-            case SC_PHONO_ST_LINE_TO_PHONO:
+            case SC_PHONO_ST_LINE_TO_PHONO: {
+                double yl = sc_phono_filter_sample(&l->ch[0], k, xl);
+                double yr = sc_phono_filter_sample(&l->ch[1], k, xr);
                 l->line_gain -= step_phono;
                 if (l->line_gain < 0.0)
                     l->line_gain = 0.0;
@@ -495,8 +543,11 @@ static inline int sc_phono_process_interleaved(
                     l->phase = SC_PHONO_ST_PHONO;
                 }
                 break;
+            }
 
-            case SC_PHONO_ST_PHONO_TO_LINE_MUTE:
+            case SC_PHONO_ST_PHONO_TO_LINE_MUTE: {
+                double yl = sc_phono_filter_sample(&l->ch[0], k, xl);
+                double yr = sc_phono_filter_sample(&l->ch[1], k, xr);
                 if (l->cur_gain > 0.0) {
                     l->cur_gain -= step_down;
                     if (l->cur_gain <= 0.0) {
@@ -517,17 +568,39 @@ static inline int sc_phono_process_interleaved(
                     l->phase = SC_PHONO_ST_PHONO_TO_LINE_RAMP;
                 }
                 break;
+            }
 
             case SC_PHONO_ST_PHONO_TO_LINE_RAMP:
                 l->line_gain += step_phono;
-                if (l->line_gain >= 1.0) {
-                    l->line_gain = 1.0;
+                if (l->line_gain >= target_flat) {
+                    l->line_gain = target_flat;
                     l->cur_gain = 0.0;
                     sc_phono_clear_layer_filter(l);
-                    l->phase = SC_PHONO_ST_LINE;
+                    l->phase = (target == SC_PHONO_LINE) ? SC_PHONO_ST_LINE : SC_PHONO_ST_FLAT;
                 }
                 out_l = sc_phono_sanitize(xl) * l->line_gain;
                 out_r = sc_phono_sanitize(xr) * l->line_gain;
+                break;
+
+            case SC_PHONO_ST_FLAT:
+                if (l->line_gain <= 0.0)
+                    exact_mute = 1;
+                out_l = sc_phono_sanitize(xl) * l->line_gain;
+                out_r = sc_phono_sanitize(xr) * l->line_gain;
+                if (l->line_gain < target_flat) {
+                    l->line_gain += step_phono;
+                    if (l->line_gain > target_flat)
+                        l->line_gain = target_flat;
+                } else if (l->line_gain > target_flat) {
+                    l->line_gain -= step_phono;
+                    if (l->line_gain < target_flat)
+                        l->line_gain = target_flat;
+                }
+                if (target == SC_PHONO_LINE && l->line_gain >= 1.0) {
+                    l->line_gain = 1.0;
+                    l->cur_gain = 0.0;
+                    l->phase = SC_PHONO_ST_LINE;
+                }
                 break;
 
             default: /* SC_PHONO_ST_LINE */

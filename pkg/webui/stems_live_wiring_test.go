@@ -539,20 +539,39 @@ func TestLiveStemsUISettingToggle(t *testing.T) {
 }
 
 func TestLiveStemsDecksPerBoard(t *testing.T) {
-	if got := liveStemsDecks(""); got != 4 {
-		t.Errorf("an unknown board = %d decks, want 4", got)
+	for _, unknown := range []string{"", "FUTURE4DECK", "UNKNOWN"} {
+		if got := liveStemsDecks(unknown); got != 4 {
+			t.Errorf("unknown board %q = %d decks, want 4", unknown, got)
+		}
+		if slots := stems.LiveSlotsForDecks(liveStemsDecks(unknown)); slots != 4 {
+			t.Errorf("unknown board %q = %d slots/deck, want 4", unknown, slots)
+		}
+	}
+	wantDecks := map[string]int{
+		// Standalone dual-layer players (4-deck shadow mode) and native 4-deck all-in-ones (incl. AZ04 JP24).
+		"SC5000": 4, "SC5000M": 4, "SC6000": 4, "SC6000M": 4,
+		"PRIME4": 4, "PRIME4PLUS": 4, "SCLIVE4": 4, "PRIME4G2": 4,
+		// 2-deck all-in-ones (incl. AZ04 RMZ2).
+		"PRIME2": 2, "PRIMEGO": 2, "PRIMEGOPLUS": 2, "SCLIVE2": 2,
+		"MIXSTREAMPRO": 2, "MIXSTREAMPROPLUS": 2, "MIXSTREAMPROGO": 2, "SYSTEMONE": 2,
+	}
+	if len(wantDecks) != len(imagePrefixes) {
+		t.Fatalf("expected map has %d boards, imagePrefixes has %d", len(wantDecks), len(imagePrefixes))
 	}
 	for _, board := range imagePrefixes {
-		want := 2
-		if fourDeckBoards[board] {
-			want = 4
+		want, ok := wantDecks[board]
+		if !ok {
+			t.Fatalf("board %s missing from explicit deck-count expectations", board)
 		}
 		if got := liveStemsDecks(board); got != want {
 			t.Errorf("%s = %d decks, want %d", board, got, want)
 		}
-	}
-	// What the scheduler gets from it: all decks of the board fit the shared budget.
-	if four, two := stems.LiveSlotsForDecks(liveStemsDecks("SCLIVE4")), stems.LiveSlotsForDecks(liveStemsDecks("SCLIVE2")); four != 4 || two != 8 {
-		t.Errorf("slots per deck: SCLIVE4 %d, SCLIVE2 %d, want 4 and 8", four, two)
+		wantSlots := 8
+		if want == 4 {
+			wantSlots = 4
+		}
+		if slots := stems.LiveSlotsForDecks(liveStemsDecks(board)); slots != wantSlots {
+			t.Errorf("%s = %d slots/deck, want %d", board, slots, wantSlots)
+		}
 	}
 }

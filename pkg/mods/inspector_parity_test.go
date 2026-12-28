@@ -3,6 +3,7 @@ package mods
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"encoding/json"
 	"os"
@@ -23,6 +24,7 @@ func TestInspectorArchiveParity(t *testing.T) {
 			Members []string
 			Fields  map[string]json.RawMessage
 			Omit    []string
+			Page    string // what the QML members hold instead of an empty Item
 		}
 	}
 	data, err := os.ReadFile("../../docs/mods/testdata/inspector-parity.json")
@@ -59,7 +61,7 @@ func TestInspectorArchiveParity(t *testing.T) {
 			gz := gzip.NewWriter(&archive)
 			tw := tar.NewWriter(gz)
 			for _, name := range members {
-				contents := []byte("Item {}\n")
+				contents := []byte(cmp.Or(tc.Page, "Item {}\n"))
 				h := tar.Header{Name: name, Mode: 0644, Typeflag: tar.TypeReg}
 				if strings.HasSuffix(name, "/") {
 					h.Typeflag = tar.TypeDir

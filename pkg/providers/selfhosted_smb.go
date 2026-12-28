@@ -68,7 +68,7 @@ type smbWalkCache struct {
 	at    time.Time
 }
 
-// smbSkipped hides NAS housekeeping: Synology's @eaDir thumbnails and #recycle, Windows' recycle
+// smbSkipped hides, over SMB and WebDAV, NAS housekeeping: Synology's @eaDir thumbnails and #recycle, Windows' recycle
 // bin, and the ._ AppleDouble files macOS leaves next to every song it copies to a share.
 func smbSkipped(name string, dir bool) bool {
 	if strings.HasPrefix(name, ".") {
@@ -233,7 +233,7 @@ func (p *SelfHostedProvider) smbDownloadTrack(ctx context.Context, id, destDir s
 	}
 	u, _ := smbclient.Parse(p.cfg.URL)
 	// A truncated remote file must not be published as a complete download.
-	return saveStreamToFileLimited(destDir, nasCacheFilename(u, u.Path+"\x00"+rel, path.Ext(rel)), &smbDownload{f, info.Size()}, maxBytes)
+	return saveStreamComing(ctx, info.Size(), destDir, nasCacheFilename(u, u.Path+"\x00"+rel, path.Ext(rel)), &smbDownload{f, info.Size()}, maxBytes)
 }
 
 type smbDownload struct {

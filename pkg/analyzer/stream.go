@@ -157,6 +157,7 @@ type wavStream struct {
 	remaining  uint64
 	unbounded  bool
 	rawBuf     []byte
+	tap        *stereoTap
 }
 
 // OpenWAVStream opens a WAV file for unlimited-duration O(1)-RAM streaming mono float32 decoding.
@@ -295,8 +296,9 @@ func newWAVStream(br *bufio.Reader, closer io.Closer, ticker Ticker) (*wavStream
 	}, nil
 }
 
-func (w *wavStream) Meta() StreamMeta { return w.meta }
-func (w *wavStream) SampleRate() int  { return w.meta.SampleRate }
+func (w *wavStream) Meta() StreamMeta    { return w.meta }
+func (w *wavStream) SampleRate() int     { return w.meta.SampleRate }
+func (w *wavStream) setTap(t *stereoTap) { w.tap = t }
 
 func (w *wavStream) Close() error {
 	if w.closer != nil {
@@ -320,8 +322,7 @@ func (w *wavStream) ReadMono(dst []float32) (int, error) {
 	if !w.unbounded {
 		avail := w.remaining / uint64(w.blockAlign)
 		if avail == 0 {
-			w.remaining = 0
-			return 0, io.EOF
+			return 0, errors.New("analyzer: truncated WAV frame")
 		}
 		if uint64(maxFrames) > avail {
 			maxFrames = int(avail)
@@ -336,6 +337,10 @@ func (w *wavStream) ReadMono(dst []float32) (int, error) {
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		return 0, err
 	}
+	// Even open-ended WAVs must end on a whole PCM frame.
+	if err != nil && nRead%w.blockAlign != 0 {
+		return 0, errors.New("analyzer: truncated WAV frame")
+	}
 	frames := nRead / w.blockAlign
 	if !w.unbounded {
 		if uint64(nRead) >= w.remaining {
@@ -344,22 +349,28 @@ func (w *wavStream) ReadMono(dst []float32) (int, error) {
 			w.remaining -= uint64(nRead)
 		}
 	}
+	// A short copy can end on an exact ReadMono boundary. In that
+	// case ReadFull returns zero bytes and EOF while data is still owed.
 	if frames == 0 {
+		if !w.unbounded && err != nil {
+			return 0, errors.New("analyzer: truncated WAV data")
+		}
 		return 0, io.EOF
 	}
 	ch := w.meta.Channels
 	bits := w.meta.BitsPerSample
 	bps := bits / 8
-	if w.audioFmt == wavFormatPCM && bits == 16 && ch == 2 && w.blockAlign == 4 {
+	// With a stereo tap the generic loop runs: it is the one that sees each channel on its own.
+	if w.tap == nil && w.audioFmt == wavFormatPCM && bits == 16 && ch == 2 && w.blockAlign == 4 {
 		decodeStereo16Fast(raw[:frames*4], dst[:frames], frames)
-	} else if w.audioFmt == wavFormatPCM && bits == 16 && ch == 1 && w.blockAlign == 2 {
+	} else if w.tap == nil && w.audioFmt == wavFormatPCM && bits == 16 && ch == 1 && w.blockAlign == 2 {
 		const inv16 = float32(1.0 / 32768.0)
 		for i := 0; i < frames; i++ {
 			off := i * 2
 			s := int16(uint16(raw[off]) | uint16(raw[off+1])<<8)
 			dst[i] = float32(s) * inv16
 		}
-	} else if w.audioFmt == wavFormatPCM && bits == 24 && ch == 2 && w.blockAlign == 6 {
+	} else if w.tap == nil && w.audioFmt == wavFormatPCM && bits == 24 && ch == 2 && w.blockAlign == 6 {
 		const scale24Stereo = float32(0.5 / 8388608.0)
 		_ = raw[frames*6-1]
 		_ = dst[frames-1]
@@ -411,6 +422,9 @@ func (w *wavStream) ReadMono(dst []float32) (int, error) {
 				if math.IsNaN(v) || math.IsInf(v, 0) {
 					return 0, errors.New("analyzer: wav: non-finite sample")
 				}
+				if w.tap != nil {
+					w.tap.put(i, c, ch, v)
+				}
 				sum += v * invCh
 			}
 			dst[i] = float32(sum)
@@ -431,14 +445,18 @@ func (w *wavStream) ReadMono(dst []float32) (int, error) {
 // --- Native Streaming FLAC (O(1) RAM, unlimited duration) ---
 
 type flacStream struct {
-	meta   StreamMeta
-	stream *flac.Stream
-	closer io.Closer
-	ticker Ticker
-	scale  float64
-	pend   []float32
-	pOff   int
-	eof    bool
+	meta    StreamMeta
+	stream  *flac.Stream
+	closer  io.Closer
+	ticker  Ticker
+	scale   float64
+	pend    []float32
+	pOff    int
+	eof     bool
+	decoded uint64
+	tap     *stereoTap
+	pendL   []float32 // the channels of pend, filled only with a stereo tap
+	pendR   []float32
 }
 
 func newFLACStream(br *bufio.Reader, closer io.Closer, ticker Ticker) (*flacStream, error) {
@@ -469,8 +487,9 @@ func newFLACStream(br *bufio.Reader, closer io.Closer, ticker Ticker) (*flacStre
 	}, nil
 }
 
-func (f *flacStream) Meta() StreamMeta { return f.meta }
-func (f *flacStream) SampleRate() int  { return f.meta.SampleRate }
+func (f *flacStream) Meta() StreamMeta    { return f.meta }
+func (f *flacStream) SampleRate() int     { return f.meta.SampleRate }
+func (f *flacStream) setTap(t *stereoTap) { f.tap = t }
 func (f *flacStream) Close() error {
 	if f.closer != nil {
 		err := f.closer.Close()
@@ -489,6 +508,10 @@ func (f *flacStream) ReadMono(dst []float32) (written int, err error) {
 	for written < len(dst) {
 		if f.pOff < len(f.pend) {
 			n := copy(dst[written:], f.pend[f.pOff:])
+			if f.tap != nil {
+				copy(f.tap.l[written:written+n], f.pendL[f.pOff:])
+				copy(f.tap.r[written:written+n], f.pendR[f.pOff:])
+			}
 			written += n
 			f.pOff += n
 			continue
@@ -506,6 +529,11 @@ func (f *flacStream) ReadMono(dst []float32) (written int, err error) {
 		}
 		fr, rerr := f.stream.Next()
 		if rerr == io.EOF {
+			// Whole FLAC frames remain valid after a copy is interrupted.
+			// Match DecodeFLAC: zero STREAMINFO samples means unknown.
+			if n := f.stream.Info.NSamples; n != 0 && f.decoded != n {
+				return written, errors.New("analyzer: truncated FLAC samples")
+			}
 			f.eof = true
 			if written == 0 {
 				return 0, io.EOF
@@ -529,6 +557,7 @@ func (f *flacStream) ReadMono(dst []float32) (written int, err error) {
 			return written, fmt.Errorf("analyzer: flac: %w", perr)
 		}
 		ns := fr.Subframes[0].NSamples
+		f.decoded += uint64(ns)
 		if cap(f.pend) < ns {
 			f.pend = make([]float32, ns)
 		}
@@ -539,6 +568,18 @@ func (f *flacStream) ReadMono(dst []float32) (written int, err error) {
 				sum += int64(sf.Samples[i])
 			}
 			f.pend[i] = float32(float64(sum) * f.scale)
+		}
+		if f.tap != nil {
+			if cap(f.pendL) < ns {
+				f.pendL, f.pendR = make([]float32, ns), make([]float32, ns)
+			}
+			f.pendL, f.pendR = f.pendL[:ns], f.pendR[:ns]
+			one := 1 / float64(int64(1)<<(info.BitsPerSample-1)) // the mono scale without the division by the channel count
+			right := fr.Subframes[len(fr.Subframes)-1]           // a mono file feeds both sides
+			for i := 0; i < ns; i++ {
+				f.pendL[i] = float32(float64(fr.Subframes[0].Samples[i]) * one)
+				f.pendR[i] = float32(float64(right.Samples[i]) * one)
+			}
 		}
 		f.pOff = 0
 	}
@@ -553,6 +594,7 @@ type oggStream struct {
 	closer io.Closer
 	ticker Ticker
 	rawBuf []float32
+	tap    *stereoTap
 }
 
 func newOGGStream(br *bufio.Reader, closer io.Closer, ticker Ticker) (*oggStream, error) {
@@ -579,8 +621,9 @@ func newOGGStream(br *bufio.Reader, closer io.Closer, ticker Ticker) (*oggStream
 	}, nil
 }
 
-func (o *oggStream) Meta() StreamMeta { return o.meta }
-func (o *oggStream) SampleRate() int  { return o.meta.SampleRate }
+func (o *oggStream) setTap(t *stereoTap) { o.tap = t }
+func (o *oggStream) Meta() StreamMeta    { return o.meta }
+func (o *oggStream) SampleRate() int     { return o.meta.SampleRate }
 func (o *oggStream) Close() error {
 	if o.closer != nil {
 		err := o.closer.Close()
@@ -619,6 +662,9 @@ func (o *oggStream) ReadMono(dst []float32) (frames int, err error) {
 				return 0, errors.New("analyzer: ogg: non-finite sample")
 			}
 			sum += v
+			if o.tap != nil {
+				o.tap.put(i, c, ch, v)
+			}
 		}
 		m := float32(sum * inv)
 		if m < -1 {
@@ -647,6 +693,7 @@ type mp3Stream struct {
 	startTrim int
 	trimmed   int
 	rawBuf    []byte
+	tap       *stereoTap
 }
 
 func newMP3Stream(br *bufio.Reader, closer io.Closer, ticker Ticker) (*mp3Stream, error) {
@@ -675,8 +722,9 @@ func newMP3Stream(br *bufio.Reader, closer io.Closer, ticker Ticker) (*mp3Stream
 	}, nil
 }
 
-func (m *mp3Stream) Meta() StreamMeta { return m.meta }
-func (m *mp3Stream) SampleRate() int  { return m.meta.SampleRate }
+func (m *mp3Stream) setTap(t *stereoTap) { m.tap = t }
+func (m *mp3Stream) Meta() StreamMeta    { return m.meta }
+func (m *mp3Stream) SampleRate() int     { return m.meta.SampleRate }
 func (m *mp3Stream) Close() error {
 	if m.closer != nil {
 		err := m.closer.Close()
@@ -730,6 +778,14 @@ func (m *mp3Stream) ReadMono(dst []float32) (written int, err error) {
 		}
 		if avail > 0 {
 			decodeStereo16Fast(raw[start*4:(start+avail)*4], dst[written:written+avail], avail)
+			if m.tap != nil {
+				const inv16 = float32(1.0 / 32768.0)
+				for i := 0; i < avail; i++ {
+					off := (start + i) * 4
+					m.tap.l[written+i] = float32(int16(uint16(raw[off])|uint16(raw[off+1])<<8)) * inv16
+					m.tap.r[written+i] = float32(int16(uint16(raw[off+2])|uint16(raw[off+3])<<8)) * inv16
+				}
+			}
 			written += avail
 		}
 		if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {

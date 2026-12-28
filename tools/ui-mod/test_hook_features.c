@@ -141,6 +141,34 @@ static void test_reverb_tail_switch(void) {
     puts("the longer Reverb tail (#207) has its own switch on every build: PASS");
 }
 
+// #360: the start order of Engine Link's clock stream belongs to link-tcp, one site on every build.
+static void test_link_clock_switch(void) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    const struct engine_build *saved = build;
+    for (unsigned b = 0; b < sizeof engine_builds / sizeof *engine_builds; b++) {
+        const struct engine_edit *site = NULL;
+        for (unsigned i = 0; i < engine_builds[b].edit_count; i++)
+            if (engine_builds[b].edits[i].feature == HF_LINK_TCP) { assert(!site); site = &engine_builds[b].edits[i]; }
+        assert(site && site->group == EDIT_ONE && site->size == 40);
+        struct engine_edit one = *site;
+        one.offset = 0x40;
+        const struct engine_build only = {.name = "test", .edits = &one, .edit_count = 1};
+        build = &only;
+        for (int off = 0; off < 2; off++) {
+            use_conf(off ? "link-tcp" : NULL);
+            uchar *m = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            assert(m != MAP_FAILED);
+            memcpy(m + one.offset, one.expected, one.size);
+            apply_engine_edits((uintptr_t)m, page);
+            assert(!memcmp(m + one.offset, off ? one.expected : one.replacement, one.size));
+            munmap(m, page);
+        }
+    }
+    build = saved;
+    use_conf(NULL);
+    puts("the Engine Link clock stream order (#360) follows link-tcp on every build: PASS");
+}
+
 static void test_instant_double_switch(void) {
     unsigned sites = 0;
     for (unsigned b = 0; b < sizeof engine_builds / sizeof *engine_builds; b++)
@@ -252,13 +280,15 @@ static void test_config_lines(void) {
     assert(code[8] != nop);                         // disableHfsPlus = 0
     assert(code[15] == nop && code[16] == nop);     // zoom30 off in this build
     assert(code[17] == 0xe5d0212e);                 // #166 sweep-fx
+    assert(code[26] == 0xe5d0212e && code[29] == 0x15c0212d); // NH Touch FX board limit clear
     use_conf("stems bluetooth filesystems stems-eq sweep-fx");
     code = config_code(page);
     for (unsigned i = 1; i <= 8; i++) if (i != 7) assert(code[i] == nop);
     assert(code[7] == 0xe3a02000);                  // mov r2,#0 stays, nothing stores it
     for (unsigned i = 9; i <= 23; i++) assert(code[i] == nop);
     assert(code[24] == nop && code[25] == nop);    // no Bluetooth output site on this build
-    assert(code[26] == 0xe59f2004 && code[28] == 0xe59ff004); // the displaced loads and return remain
+    for (unsigned i = 26; i <= 29; i++) assert(code[i] == nop); // Touch FX remains stock when sweep-fx is off
+    assert(code[30] == 0xe59f2004 && code[32] == 0xe59ff004); // displaced loads and return remain
     use_conf(NULL);
     build = saved;
     puts("getConfig keeps Engine's values for switched-off features, the return path stays: PASS");
@@ -343,6 +373,60 @@ static void test_ui_poll_without_dsp(void) {
     puts("UI LED brightness still follows settings with DSP guards off: PASS");
 }
 
+static void test_perf_modes(void) {
+    char pset[sizeof dir + 32], leg[sizeof dir + 32];
+    snprintf(pset, sizeof pset, "%s/perf-settings.conf", dir);
+    snprintf(leg, sizeof leg, "%s/paused.json", dir);
+    hf_perf_settings_path = pset;
+    hf_legacy_club_path = leg;
+
+    // Default (no files): Standard
+    unlink(pset); unlink(leg);
+    use_conf(NULL);
+    assert(hf_perf_mode_get() == HF_PERF_STANDARD);
+    assert(hf_on(HF_GATEWAY) && hf_on(HF_FOUR_DECK) && hf_on(HF_BLUETOOTH));
+
+    // Legacy paused.json migrates to Club when settings.conf lacks performance_mode=
+    write_file(leg, "{\"active\":true,\"phase\":\"active\"}\n");
+    write_file(pset, "lang=en\n");
+    use_conf(NULL);
+    assert(hf_perf_mode_get() == HF_PERF_CLUB);
+    assert(!hf_on(HF_GATEWAY) && !hf_on(HF_STEMS) && !hf_on(HF_DEEMIXD));
+    assert(hf_on(HF_FOUR_DECK) && hf_on(HF_BLUETOOTH) && hf_on(HF_DRIVE_PROTECT));
+
+    // Explicit performance_mode=standard overrides legacy paused.json
+    write_file(pset, "lang=en\nperformance_mode=standard\n");
+    use_conf(NULL);
+    assert(hf_perf_mode_get() == HF_PERF_STANDARD);
+    assert(hf_on(HF_GATEWAY) && hf_on(HF_STEMS));
+
+    // Minimal disables visual/extra hook features, keeps essential fixes
+    write_file(pset, "performance_mode=minimal\n");
+    use_conf(NULL);
+    assert(hf_perf_mode_get() == HF_PERF_MINIMAL);
+    assert(!hf_on(HF_GATEWAY) && !hf_on(HF_FOUR_DECK) && !hf_on(HF_TRACK_GAIN) && !hf_on(HF_STEMS_EQ));
+    assert(hf_on(HF_BLUETOOTH) && hf_on(HF_UI_PACKS) && hf_on(HF_DRIVE_PROTECT) && hf_on(HF_DSP_GUARDS));
+    assert(minimal_skip_qml("/Skins/Embedded/Views/Common/Waveform/Waveform.qml"));
+    assert(minimal_skip_qml("/Skins/Embedded/Views/ControlCenter/Tabs/ControlCenterTab.qml"));
+    assert(!minimal_skip_qml("/Skins/Embedded/EmbeddedMain.qml"));
+    assert(!minimal_skip_qml("/Skins/Embedded/Views/ControlCenter/Tabs/Preferences/DeviceTabContent.qml"));
+
+    // Ultra disables non-essential features while preserving essential EngineX fixes
+    write_file(pset, "performance_mode=ultra\n");
+    use_conf(NULL);
+    assert(hf_perf_mode_get() == HF_PERF_ULTRA);
+    assert(!hf_on(HF_GATEWAY) && !hf_on(HF_FOUR_DECK) && !hf_on(HF_BLUETOOTH) && !hf_on(HF_SWEEP_FX) && !hf_on(HF_PHONO_OUT));
+    assert(hf_on(HF_UI_PACKS) && hf_on(HF_DRIVE_PROTECT) && hf_on(HF_FILESYSTEMS) && hf_on(HF_DSP_GUARDS) &&
+           hf_on(HF_ALSA_TIMESTAMP) && hf_on(HF_SQLITE_TUNING) && hf_on(HF_THREAD_TUNING) &&
+           hf_on(HF_TELEMETRY_BLOCK) && hf_on(HF_VENDOR_UPDATE_BLOCK) && hf_on(HF_LINK_TCP) && hf_on(HF_RB_BRIDGE));
+
+    unlink(pset); unlink(leg);
+    hf_perf_settings_path = HOOK_PERF_SETTINGS_PATH;
+    hf_legacy_club_path = HOOK_LEGACY_CLUB_PATH;
+    use_conf(NULL);
+    puts("performance mode hook gating (Standard/Club/Minimal/Ultra + legacy migration): PASS");
+}
+
 int main(void) {
     assert(mkdtemp(dir));
     snprintf(conf, sizeof conf, "%s/hook-disable.conf", dir);
@@ -352,10 +436,12 @@ int main(void) {
     product_code_path = board;
     test_parse();
     test_masks();
+    test_perf_modes();
     test_edits_skip();
     test_config_lines();
     test_reverb_tail_switch();
     test_instant_double_switch();
+    test_link_clock_switch();
     test_legacy_hifi_setting_ignored();
     test_phono_out_switch();
     test_runtime_hooks();

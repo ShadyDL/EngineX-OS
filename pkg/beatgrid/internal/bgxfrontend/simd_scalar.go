@@ -224,4 +224,3 @@ func resamplePolyBatchScalar(buf, filtFlat, dst []float32, nOut, taps, up, qStep
 		}
 	}
 }
-

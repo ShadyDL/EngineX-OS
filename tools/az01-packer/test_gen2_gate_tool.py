@@ -10,6 +10,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+import legacy_names as legacy
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -209,9 +210,9 @@ class IdentityFixtureTests(unittest.TestCase):
 
     def test_sites_match_the_real_engine_when_one_is_given(self):
         """GATE_ENGINE_BINARIES=<5.3.0-sclive4 Engine>:<5.4.0 armhf Engine> (either may be empty) checks the live bytes."""
-        spec = os.environ.get('GATE_ENGINE_BINARIES')
+        spec = os.environ.get('GATE_ENGINE_BINARIES') or str(legacy.lab_engine('sclive4') or '')
         if not spec:
-            self.skipTest('GATE_ENGINE_BINARIES not set')
+            self.skipTest('no lab Engine on this host and GATE_ENGINE_BINARIES not set')
         checked = 0
         for path in filter(None, spec.split(':')):
             data = Path(path).read_bytes()

@@ -31,6 +31,9 @@
     {"case":"embedded backslash in member","accept":false,"members":["mod.json","main.qml","assets/test\\file.txt"],"reason":"unsafe"},
     {"case":"missing publication fields","accept":true,"omit":["name","version"],"publication":["name","version"]},
     {"case":"blank publication fields","accept":true,"fields":{"name":"","version":" "},"publication":["name","version"]},
+    {"case":"braces in patterns are letters","accept":true,"page":"Item {\n  property var a: /}/\n  property var b: [/[/{(]/g, /\"/, 4 / 2]\n  function f(s) { return /[)}]/.test(s) || (s.length / 2) / 3 > 1 }\n}\n"},
+    {"case":"a division is not a pattern","accept":false,"page":"Item {\n  a: (b) / 2 }\n  c: d / 3\n}\n","reason":"invalid syntax"},
+    {"case":"a pattern without an end","accept":false,"page":"Item {\n  a: /b\n}\n","reason":"invalid syntax"},
     {"case":"duplicate QML destination","accept":true,"fields":{"qmlFiles":{"main.qml":"Deck/Main.qml","alt.qml":"Deck/Main.qml"}},"members":["mod.json","main.qml","alt.qml"],"publication":["duplicate"]},
     {"case":"wrong name type","accept":false,"fields":{"name":123},"reason":"name"}
   ]

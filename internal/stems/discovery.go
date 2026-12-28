@@ -42,6 +42,10 @@ type Beacon struct {
 	Hostname         string `json:"hostname"`
 	Realtime         bool   `json:"realtime,omitempty"`
 	RealtimeProtocol int    `json:"realtime_protocol,omitempty"`
+	// #548: this computer makes whole songs (the version of SongPath), so many at once, and these are its Stems qualities.
+	Songs       int      `json:"songs,omitempty"`
+	SongsAtOnce int      `json:"songs_at_once,omitempty"`
+	Qualities   []string `json:"quality,omitempty"`
 }
 
 // LANState is what the deck console shows about the home renderer.
@@ -52,8 +56,10 @@ type LANState struct {
 	AAC2             bool      `json:"aac2,omitempty"`
 	Realtime         bool      `json:"realtime,omitempty"`
 	RealtimeProtocol int       `json:"realtime_protocol,omitempty"`
+	Qualities        []string  `json:"quality,omitempty"` // #507: Stems qualities offered (absent: Standard only)
 	Online           bool      `json:"online"`
 	Relay            bool      `json:"relay,omitempty"`
+	Direct           bool      `json:"direct,omitempty"` // with Relay: the address is a computer's own, not a relay, and has no pages for signing in
 	Checked          time.Time `json:"checked"`
 }
 
@@ -595,18 +601,20 @@ func lanHealth(ctx context.Context, endpoint string, timeout time.Duration) (LAN
 	}
 	defer resp.Body.Close()
 	var h struct {
-		OK               bool   `json:"ok"`
-		Protocol         string `json:"protocol"`
-		Backend          string `json:"backend"`
-		Device           string `json:"device"`
-		Busy             bool   `json:"busy"`
-		AAC2             bool   `json:"aac2"`
-		Realtime         bool   `json:"realtime,omitempty"`
-		RealtimeProtocol int    `json:"realtime_protocol,omitempty"`
+		OK               bool     `json:"ok"`
+		Protocol         string   `json:"protocol"`
+		Backend          string   `json:"backend"`
+		Device           string   `json:"device"`
+		Busy             bool     `json:"busy"`
+		AAC2             bool     `json:"aac2"`
+		Realtime         bool     `json:"realtime,omitempty"`
+		RealtimeProtocol int      `json:"realtime_protocol,omitempty"`
+		Quality          []string `json:"quality,omitempty"`
+		QualityProtocol  int      `json:"quality_protocol,omitempty"`
 	}
 	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&h) != nil || !h.OK || h.Protocol != Protocol || h.Busy {
 		return LANState{}, false
 	}
 	return LANState{Endpoint: endpoint, Hostname: h.Device, Backend: h.Backend, AAC2: h.AAC2, Online: true, Checked: time.Now().UTC(),
-		Realtime: h.Realtime, RealtimeProtocol: h.RealtimeProtocol}, true
+		Realtime: h.Realtime, RealtimeProtocol: h.RealtimeProtocol, Qualities: offeredQualities(h.Quality, h.QualityProtocol)}, true
 }

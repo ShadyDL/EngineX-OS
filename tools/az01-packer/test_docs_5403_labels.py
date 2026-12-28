@@ -36,6 +36,21 @@ def manual_section2():
     return text[start : text.index("\n## 3.", start)]
 
 
+def fix_records():
+    """docs/ISSUE-FIXES-5.4.0.3.md and the record of every later release (5.4.0.4, ...), oldest first."""
+    def version(path):
+        return tuple(int(x) for x in path.name[len("ISSUE-FIXES-"):-len(".md")].split("."))
+    found = []
+    for path in (REPO_ROOT / "docs").glob("ISSUE-FIXES-5.4.0.*.md"):
+        try:
+            v = version(path)
+        except ValueError:
+            continue
+        if v >= (5, 4, 0, 3):
+            found.append((v, path))
+    return [path for _, path in sorted(found)]
+
+
 def menu_leaves(text):
     for m in re.finditer(r"`([^`\n]*? → [^`\n]*)`", text):
         yield m.group(1), m.group(1).split("→")[-1].strip()
@@ -141,7 +156,12 @@ class Docs5403LabelsTest(unittest.TestCase):
             "audio_missing": "audio file is missing",
             "shared_origin": "two tracks of one library",
         }
-        self.assertEqual(codes, set(phrases), "a new blocked-row code needs its phrase here and in the release notes")
+        # Why a Stems file without a song is kept (#538) came after 5.4.0.3: the notes of the version that ships it explain
+        # these, not 5.4.0.3's.
+        later = {"leftover_name", "leftover_claimed", "leftover_unreadable", "leftover_preparing", "leftover_empty",
+                 "leftover_in_use", "leftover_failed"}
+        self.assertLessEqual(later, codes, "a code listed as later is not in the catalog")
+        self.assertEqual(codes - later, set(phrases), "a new blocked-row code needs its phrase here and in the release notes")
         notes = (REPO_ROOT / "docs/release-notes-5.4.0.3.md").read_text(encoding="utf-8")
         bullet = next(line for line in notes.splitlines() if line.startswith("- **Stems Manager in the Web Console**"))
         for code, phrase in sorted(phrases.items()):
@@ -154,15 +174,18 @@ class Docs5403LabelsTest(unittest.TestCase):
         rows = sorted(int(n) for n in re.findall(r"(?m)^\| *(\d+) *\|", checklist))
         new_rows = [n for n in rows if n >= 600]
         self.assertTrue(new_rows)
-        record = (REPO_ROOT / "docs/ISSUE-FIXES-5.4.0.3.md").read_text(encoding="utf-8")
-        section = record[record.index("## 1. ") : record.index("## 1b.")]
+        # Rows added after 5.4.0.3 shipped are cited by the record of the release that ships them
+        # (docs/ISSUE-FIXES-5.4.0.4.md and later), with the same section 1 layout.
         cited = set()
-        for line in section.splitlines():
-            cells = [c.strip() for c in line.split("|")]
-            if len(cells) < 4 or not cells[1].startswith("**"):
-                continue
-            for a, b in re.findall(r"(\d{3})(?:\s*[–-]\s*(\d{3}))?", cells[3]):
-                cited.update(range(int(a), int(b or a) + 1))
+        for record_path in fix_records():
+            record = record_path.read_text(encoding="utf-8")
+            section = record[record.index("## 1. ") : record.index("## 1b.")]
+            for line in section.splitlines():
+                cells = [c.strip() for c in line.split("|")]
+                if len(cells) < 4 or not cells[1].startswith("**"):
+                    continue
+                for a, b in re.findall(r"(\d{3,})(?:\s*[–-]\s*(\d{3,}))?", cells[3]):
+                    cited.update(range(int(a), int(b or a) + 1))
         self.assertEqual([n for n in new_rows if n not in cited], [], "checklist rows no change in section 1 cites")
 
 if __name__ == "__main__":

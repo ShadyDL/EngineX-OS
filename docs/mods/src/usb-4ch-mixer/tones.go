@@ -74,7 +74,7 @@ func (g *ToneGen) Fill8(mode string, dst []float32, frames int) string {
 	case "cycle":
 		ch := int((g.cycleFrame / (SampleRate * 2)) % 4) // 2.0 s per stereo pair
 		mask[ch] = true
-		activeLabel = []string{"ch1", "ch2", "ch3", "ch4"}[ch]
+		activeLabel = cycleLabels[ch]
 		g.cycleFrame += uint64(frames)
 	default:
 		return "off"
@@ -319,3 +319,5 @@ func Interleave8(left4, right4, out8 []float32, frames int) {
 		}
 	}
 }
+
+var cycleLabels = [4]string{"ch1", "ch2", "ch3", "ch4"}

@@ -87,7 +87,11 @@ static void prepare(unsigned channels, unsigned capacity, unsigned max_frames)
         .active = 1, .total_frames = 5000000
     };
     assert(!memcmp(region, "EXLS", 4));
+    static float scratch[LS_MAX_BLOCK][2]; /* the hook takes it for the deck's first region */
     memset(&rt, 0, sizeof rt);
+    assert(ls_rt_bind(&rt, region, bytes) && !ls_mix_block(region, &rt, 0, 1, left, right, out_l, out_r, vocal)); /* without it: the mix */
+    memset(&rt, 0, sizeof rt);
+    rt.scratch = scratch;
     assert(ls_rt_bind(&rt, region, bytes));
     for (unsigned i = 0; i < N; i++) {
         left[i] = .75f;
@@ -346,6 +350,254 @@ static void stress(void)
            hits, published);
 }
 
+/* ---- a deck without key lock: one output frame at a time, between two frames of the track ---- */
+static struct ls_single one;
+static int16_t part_value(unsigned k, unsigned c, int64_t t) /* noise; every part and side its own */
+{
+    uint32_t v = ((uint32_t)t * 2654435761u) ^ ((k * 2 + c + 1) * 40503u * 65537u);
+    v = (v ^ (v >> 15)) * 2246822519u;
+    return (int16_t)((int32_t)(v ^ (v >> 13)) >> 18); /* a quarter of full level at most */
+}
+static float part_at(unsigned k, unsigned c, int64_t t)
+{
+    return t < 0 || t >= region->header.total_frames ? 0.f : part_value(k, c, t) / 32768.f;
+}
+static void put_slot(unsigned index, int64_t start, unsigned frames, unsigned planes)
+{
+    struct ls_shm_slot *s = slot(index);
+    const unsigned channels = region->header.channels;
+    s->seq = 2;
+    s->generation = region->header.generation;
+    s->start_frame = start;
+    s->frame_count = frames;
+    s->packed_stems = planes;
+    s->sample_rate = 44100;
+    s->channels_flags = channels | 1u << 16;
+    for (unsigned k = 0; k < planes; k++)
+        for (unsigned i = 0; i < frames; i++)
+            for (unsigned c = 0; c < channels; c++)
+                ((int16_t *)s->pcm)[(k * frames + i) * channels + c] = part_value(k, c, start + i);
+}
+/* Engine's own frame of one part or, k = 4, of the mix (which is not quite the sum of the parts): its curve, written down once more. */
+static double engine_frame(unsigned k, unsigned c, double at)
+{
+    const int64_t n = (int64_t)floor(at);
+    const double t = at - (double)n;
+    double v[4];
+    for (int i = 0; i < 4; i++) {
+        v[i] = 0;
+        for (unsigned p = 0; p < 4; p++)
+            if (k == p || k == 4)
+                v[i] += part_at(p, region->header.channels == 1 ? 0 : c, n - 1 + i);
+        if (k == 4)
+            v[i] += 1e-3 * ((n + i) % 5);
+    }
+    const double x = (v[1] + v[3]) / 2 - v[2], y = (v[0] + v[2]) / 2 - v[1];
+    if (t == 0)
+        return v[1];
+    return t * (v[1] + t * t * x + t * ((v[2] - v[1]) - x)) + (1 - t) * (v[0] + y * (t + 1) * (t + 1) + ((v[1] - v[0]) - y) * (t + 1));
+}
+static void single_at(double at, const float gains[4], float out[2])
+{
+    out[0] = (float)engine_frame(4, 0, at);
+    out[1] = (float)engine_frame(4, 1, at);
+    ls_single_frame(&one, region, bytes, at, gains, out);
+}
+static void single_track(unsigned channels, unsigned planes, int64_t total)
+{
+    enum { CHUNK = 700 };
+    prepare(channels, planes, CHUNK);
+    region->header.total_frames = total;
+    for (unsigned i = 0; (int64_t)i * CHUNK < total && i < 16; i++)
+        put_slot((i * 7 + 3) % 16, (int64_t)i * CHUNK, total - i * CHUNK < CHUNK ? (unsigned)(total - i * CHUNK) : CHUNK, planes);
+    memset(&one, 0, sizeof one);
+}
+static double want_frame(const float gains[4], unsigned planes, unsigned c, double at)
+{
+    double y = 0, sum = 0;
+    for (unsigned k = 0; k < planes; k++) {
+        const double v = engine_frame(k, c, at);
+        y += gains[k] * v;
+        sum += v;
+    }
+    return planes == 4 ? y : y + gains[3] * (engine_frame(4, c, at) - sum);
+}
+
+static void single_frames(void)
+{
+    static const float sets[][4] = {{0, 1, 1, 1}, {1, 1, 1, 0}, {1, 0, 0, 0}, {0, 0, 0, 1}, {.5f, 1, 1.5f, 0}, {0, 0, 0, 0}};
+    static const double speeds[] = {1.0, 1.0884353741, 0.5, 1.7, -1.0, -0.73, 0.013, 24.0};
+    float out[2];
+    for (unsigned ch = 1; ch <= 2; ch++)
+        for (unsigned p = 3; p <= 4; p++)
+            for (unsigned v = 0; v < sizeof speeds / sizeof *speeds; v++) {
+                single_track(ch, p, 11000);
+                double at = speeds[v] < 0 ? 10990.3 : 20.25;
+                /* every part on: Engine's frame, bit for bit */
+                for (unsigned i = 0; i < 100; i++, at += speeds[v]) {
+                    single_at(at, unity, out);
+                    assert(out[0] == (float)engine_frame(4, 0, at) && out[1] == (float)engine_frame(4, 1, at));
+                }
+                for (unsigned g = 0; g < sizeof sets / sizeof *sets; g++) {
+                    for (unsigned i = 0; i < 200 + 120; i++, at += speeds[v]) {
+                        if (at < 1 || at > 10998)
+                            at = speeds[v] < 0 ? 10990.3 : 20.25;
+                        single_at(at, sets[g], out);
+                        if (i < 200) /* the ramps: 128 frames for a whole part */
+                            continue;
+                        for (unsigned c = 0; c < 2; c++)
+                            assert(fabs(out[c] - want_frame(sets[g], p, c, at)) < 3e-6);
+                    }
+                }
+                /* and back: within the ramp it is Engine's again, and stays so */
+                for (unsigned i = 0; i < 400; i++, at += speeds[v]) {
+                    if (at < 1 || at > 10998)
+                        at = speeds[v] < 0 ? 10990.3 : 20.25;
+                    single_at(at, unity, out);
+                    if (i >= 2 * LS_RAMP)
+                        assert(out[0] == (float)engine_frame(4, 0, at) && out[1] == (float)engine_frame(4, 1, at));
+                }
+            }
+}
+
+/* What the pads do, and what goes wrong on the way, must not click. The parts are steady here, so that every step is one we made. */
+static void single_steady(unsigned planes, const int16_t v[4], int64_t frames)
+{
+    prepare(2, planes, 1024);
+    region->header.total_frames = 1024 * 200;
+    for (unsigned i = 0; (int64_t)i * 1024 < frames; i++)
+        publish(i, (int64_t)i * 1024, 1024, planes, v);
+    memset(&one, 0, sizeof one);
+}
+static float steady_to(double *at, double speed, unsigned n, const struct ls_shm_region *shm, const float gains[4], float *last)
+{
+    float worst = 0;
+    for (unsigned i = 0; i < n; i++, *at += speed) {
+        float out[2] = {.75f, -.75f};
+        ls_single_frame(&one, shm, bytes, *at, gains, out);
+        assert(out[0] == -out[1]);
+        worst = fmaxf(worst, fabsf(out[0] - *last));
+        *last = out[0];
+    }
+    return worst;
+}
+static int near(float x, float want) { return fabsf(x - want) < 1e-6f; }
+static void single_transitions(void)
+{
+    const int16_t v[4] = {8192, 4096, 4096, 8192}; /* .25 .125 .125 .25 = the mix */
+    const float no_vocal[4] = {0, 1, 1, 1}, only_bass[4] = {0, 1, 0, 0};
+    const float soft = 2.f * .75f / LS_RAMP; /* two ramps at once at most */
+    for (unsigned planes = 3; planes <= 4; planes++) {
+        double at = 5;
+        float last = .75f;
+        single_steady(planes, v, 1024 * 8);
+        assert(steady_to(&at, 1.1, 50, region, unity, &last) == 0 && last == .75f);
+        assert(steady_to(&at, 1.1, 300, region, no_vocal, &last) <= soft && near(last, .5f));
+        assert(steady_to(&at, 1.1, 30, region, only_bass, &last) <= soft);     /* another pad, and back before it is there */
+        assert(steady_to(&at, 1.1, 30, region, no_vocal, &last) <= soft);
+        assert(steady_to(&at, 1.1, 300, region, unity, &last) <= soft && last == .75f && one.wet == 0);
+        assert(steady_to(&at, 1.1, 300, region, no_vocal, &last) <= soft && near(last, .5f));
+        at = 7000.5;                                                           /* a jump */
+        assert(steady_to(&at, 1.1, 300, region, no_vocal, &last) <= soft && near(last, .5f));
+        at = 1024 * 8 - 200;                                                   /* on into what is not there yet: the mix, softly */
+        assert(steady_to(&at, 1.1, 600, region, no_vocal, &last) <= soft && last == .75f && one.wet == 0);
+        for (unsigned i = 8; i < 12; i++) publish(i, i * 1024, 1024, planes, v);
+        assert(steady_to(&at, 1.1, 300, region, no_vocal, &last) <= soft && near(last, .5f)); /* it came: the part goes out by itself */
+        PUT(&region->header.generation, 8);                                    /* another track in the same memory */
+        assert(steady_to(&at, 1.1, 300, region, no_vocal, &last) <= soft && last == .75f);
+        PUT(&region->header.generation, 7);
+        assert(steady_to(&at, 1.1, 300, region, no_vocal, &last) <= soft && near(last, .5f));
+        assert(steady_to(&at, 1.1, 300, NULL, no_vocal, &last) <= soft && last == .75f); /* the deck has none any more */
+        assert(steady_to(&at, 1.1, 300, region, no_vocal, &last) <= soft && near(last, .5f));
+        PUT(&region->header.active, 0);
+        assert(steady_to(&at, 1.1, 300, region, no_vocal, &last) <= soft && last == .75f);
+        PUT(&region->header.active, 1);
+        steady_to(&at, 1.1, 300, region, no_vocal, &last);
+        assert(steady_to(&at, 1.1, 300, region, (float[]){0, NAN, 1, 1}, &last) <= soft && last == .75f);
+        steady_to(&at, 0, 300, region, no_vocal, &last); /* a deck that stands, and is given another track */
+        assert(near(last, .5f));
+        PUT(&region->header.generation, 8);
+        assert(steady_to(&at, 0, 300, region, no_vocal, &last) <= soft && last == .75f);
+        PUT(&region->header.generation, 7);
+        steady_to(&at, 0, 300, region, no_vocal, &last);
+        assert(near(last, .5f));
+        /* key lock is switched on and off with the part out: it stays out */
+        float l[256], r[256], ol[256], or[256];
+        for (unsigned i = 0; i < 256; i++) { l[i] = .75f; r[i] = -.75f; }
+        assert(ls_rt_bind(&rt, region, bytes));
+        rt.fade_frames = 0;
+        ls_to_blocks(&one, &rt);
+        assert(ls_mix_block(region, &rt, 3000, 256, l, r, ol, or, no_vocal));
+        for (unsigned i = 0; i < 256; i++) assert(fabsf(ol[i] - .5f) < 1e-6f);
+        ls_to_blocks(&one, &rt); /* the next blocks are nothing special */
+        assert(ls_mix_block(region, &rt, 3256, 256, l, r, ol, or, no_vocal) && ol[0] == .5f);
+        ls_to_single(&one, &rt, no_vocal);
+        at = 3300;
+        assert(steady_to(&at, 1.1, 300, region, no_vocal, &last) <= 1e-6f && near(last, .5f) && !rt.mode);
+        /* and with every part on nothing is taken over */
+        assert(steady_to(&at, 1.1, 300, region, unity, &last) <= soft && one.wet == 0);
+        ls_to_blocks(&one, &rt);
+        assert(!rt.mode);
+    }
+    /* before the first and after the last frame of the track, and where a frame's neighbours are outside of it */
+    single_track(2, 4, 11000);
+    float out[2];
+    const float bass[4] = {0, 1, 0, 0};
+    for (double at = -40; at < 200; at += .37) single_at(at, bass, out);
+    for (double at = -3.6; at < 3; at += .3) { single_at(at, bass, out); assert(fabs(out[0] - want_frame(bass, 4, 0, at)) < 3e-6); }
+    for (double at = 10997.3; at < 11004; at += .3) { single_at(at, bass, out); assert(fabs(out[1] - want_frame(bass, 4, 1, at)) < 3e-6); }
+    single_at(-1e11, bass, out);
+    single_at(1e11, bass, out);
+    assert(ls_finite(out[0]) && ls_finite(out[1]));
+}
+static void single_costs(void) /* the memory is asked once for many frames, also where it is empty */
+{
+    single_steady(4, (const int16_t[4]){8192, 4096, 4096, 8192}, 4096);
+    for (int way = 1; way >= -1; way -= 2) {
+        float out[2];
+        unsigned windows = 0;
+        for (double at = way > 0 ? 100 : 3000; at > 99 && at < 3001; at += way) {
+            const int64_t from = one.from;
+            out[0] = out[1] = .5f;
+            ls_single_frame(&one, region, bytes, at, vocal, out);
+            windows += one.from != from;
+        }
+        assert(windows >= 2900 / LS_WINDOW && windows <= 2900 / (LS_WINDOW - 4) + 2);
+    }
+}
+
+static void *swapper(void *unused) /* chunks come and go; a frame is one version of a chunk or Engine's, never half of each */
+{
+    (void)unused;
+    unsigned n = 0;
+    while (!__atomic_load_n(&stop_writer, __ATOMIC_RELAXED)) {
+        const int16_t v = (int16_t)(1000 + n % 15000);
+        publish(n & 1u, (n & 1u) * N, N, 4, (const int16_t[4]){v, (int16_t)-v, 0, 0});
+        PUT(&published, ++n);
+    }
+    return NULL;
+}
+static void single_stress(void)
+{
+    prepare(2, 4, N);
+    memset(&one, 0, sizeof one);
+    stop_writer = 0;
+    published = 0;
+    pthread_t thread;
+    assert(!pthread_create(&thread, NULL, swapper, NULL));
+    while (__atomic_load_n(&published, __ATOMIC_ACQUIRE) < 2)
+        sched_yield();
+    double at = 3;
+    for (unsigned i = 0; i < 1500000; i++) {
+        float out[2] = {0, 0};
+        ls_single_frame(&one, region, bytes, at, (const float[4]){1, 1, 0, 0}, out);
+        assert(out[0] == 0 && out[1] == 0);
+        at = at > 2 * N - 5 ? 3 : at + 1.37;
+    }
+    PUT(&stop_writer, 1);
+    assert(!pthread_join(thread, NULL));
+}
+
 static void index_reader(void)
 {
     struct ls_deck_index_entry entries[LS_INDEX_DECKS];
@@ -394,6 +646,12 @@ int main(void)
     puts("PASS linear fades: mix, stems, seek, split slots, reversal, missing coverage, clamp");
     stress();
     puts("PASS concurrent writer / rapid seek");
+    single_frames();
+    puts("PASS without key lock: Engine's frame untouched with every part on; parts out at any speed and backwards, on Engine's own curve");
+    single_transitions();
+    single_costs();
+    single_stress();
+    puts("PASS without key lock: soft in and out, jumps, missing and replaced memory, key lock switched, ends of the track");
     index_reader();
     puts("PASS EXLS deck index seqlock validation");
     free(region);

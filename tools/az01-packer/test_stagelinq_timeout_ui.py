@@ -1,4 +1,4 @@
-"""StageLinQ Timeout on the deck: Settings -> Services, SC LIVE 4 (JP21) only.
+"""StageLinQ Timeout on the deck: Settings -> Services, SC LIVE 4 (JP21) and SC LIVE 2 (JP20) only.
 
 The UI hook reads settings.conf stagelinq_timeout=<s> when Engine starts
 (prepare_stagelinq_timeout in engine_ui_hook.c), so the row saves through
@@ -33,9 +33,9 @@ class StagelinqTimeoutDeckRowTest(unittest.TestCase):
         self.assertIn('root.scRestartCall("stagelinqTimeout=" + ids[index])', row)
         self.assertIn("if (ids[index] !== root.scStagelinqTimeout)", row)
 
-    def test_row_only_on_the_sc_live_4_with_the_feature_on(self):
+    def test_row_only_on_the_sc_live_2_and_4_with_the_feature_on(self):
         row = entry("StageLinQ Timeout")
-        self.assertIn('visible: root.scBoard === "JP21" && !root.scOff("stagelinq-timeout")', row)
+        self.assertIn('visible: ["JP20", "JP21"].indexOf(root.scBoard) >= 0 && !root.scOff("stagelinq-timeout")', row)
 
     def test_deck_reads_the_time_from_the_api_and_settings_conf(self):
         main = bp.SERVICES_MAIN

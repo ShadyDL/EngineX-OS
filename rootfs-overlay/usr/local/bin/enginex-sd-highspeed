@@ -15,6 +15,8 @@ SYS=${ENGINEX_SYS_ROOT:-/sys}
 DBG=${ENGINEX_DEBUGFS_ROOT:-/sys/kernel/debug}
 DEV=${ENGINEX_DEV_ROOT:-/dev}
 RUN=${ENGINEX_RUN_ROOT:-/run/enginex}
+# Match engine-ui-guard: /run holds the newer markers if /data is full.
+guard_run=${ENGINEX_GUARD_RUN_DIR:-/run/enginex/guard}
 primary_ui=${ENGINEX_PRIMARY_UI_DIR:-/data/enginex/ui}
 legacy_ui=${ENGINEX_LEGACY_UI_DIR:-$legacy_ui}
 UI=${ENGINEX_UI_DIR:-$primary_ui}
@@ -70,7 +72,7 @@ flock -x 9
 
 if [ -z "$want" ]; then
     want=0
-    if [ ! -e "$UI/safe-mode" ] && [ -r "$UI/settings.conf" ]; then
+    if [ ! -e "$UI/safe-mode" ] && [ ! -e "$guard_run/safe-mode" ] && [ -r "$UI/settings.conf" ]; then
         while IFS= read -r _line || [ -n "$_line" ]; do
             [ "$_line" != sd_high_speed=1 ] || { want=1; break; }
         done < "$UI/settings.conf"
@@ -279,13 +281,9 @@ if [ "$mode" = boot ] && [ "$want" = 1 ] && [ "$has_hs" -ne 0 ] && [ -f "$RUN/sd
 fi
 
 # Playing guard when toggling live or retrying via udev after UI is ready: apply caps bit only.
-check_playing=0
-if [ "$mode" = apply ]; then
-    check_playing=1
-elif [ -f "$UI/boot-stage" ] && grep -qx ui-ready "$UI/boot-stage" 2>/dev/null; then
-    check_playing=1
-fi
-if [ "$check_playing" = 1 ]; then
+stage_file=$UI/boot-stage
+[ ! -f "$guard_run/boot-stage" ] || stage_file=$guard_run/boot-stage
+if [ "$mode" = apply ] || { [ -f "$stage_file" ] && grep -qx ui-ready "$stage_file" 2>/dev/null; }; then
     playing=0
     if [ "${ENGINEX_DECK_PLAYING:-0}" = 1 ]; then
         playing=1

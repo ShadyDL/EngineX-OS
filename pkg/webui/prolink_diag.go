@@ -77,6 +77,7 @@ type prolinkDiag struct {
 	Ports       []diagPort           `json:"ports"`
 	Peers       []diagPeer           `json:"peers"`
 	ShadowDecks int                  `json:"shadowDecks"`
+	UnknownForm time.Time            `json:"unknownForm,omitzero"`
 	Checks      []diagCheck          `json:"checks"`
 }
 
@@ -108,6 +109,7 @@ func (s *Server) prolinkDiag(ctx context.Context, now time.Time) prolinkDiag {
 	if s.prolinkExport != nil {
 		d.Export = s.prolinkExport.Status()
 	}
+	d.UnknownForm = prolink.UnknownFormAt()
 	if role := d.Settings.FourDeckRoleActive; role != "" {
 		s.shadow.mu.Lock()
 		lines := slices.Clone(s.shadow.lines)
@@ -154,23 +156,50 @@ func (s *Server) prolinkDiag(ctx context.Context, now time.Time) prolinkDiag {
 	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 	var wg sync.WaitGroup
-	probe := func(out *string, ip net.IP, pm int) {
+	probe := func(out *string, ip net.IP, pm int, listExports bool) {
 		defer wg.Done()
-		if port, err := (&prolink.NFSClient{IP: ip, Portmap: pm, Timeout: 500 * time.Millisecond}).NFSPort(ctx); err != nil {
+		c := &prolink.NFSClient{IP: ip, Portmap: pm, Timeout: 500 * time.Millisecond}
+		port, err := c.NFSPort(ctx)
+		if err != nil {
 			*out = "error: " + err.Error()
-		} else {
-			*out = "port " + strconv.Itoa(port)
+			return
 		}
+		res := "port " + strconv.Itoa(port)
+		if listExports {
+			if exports, eerr := c.Exports(ctx); eerr == nil {
+				names := make([]string, 0, len(exports))
+				for _, ex := range exports {
+					enc := "utf16"
+					if ex.UTF8 {
+						enc = "utf8"
+					}
+					names = append(names, ex.Dir+"["+enc+"]")
+				}
+				if len(names) == 0 {
+					res += " (exports: none)"
+				} else {
+					res += " (exports: " + strings.Join(names, ", ") + ")"
+				}
+			}
+		}
+		*out = res
 	}
 	for i, p := range d.Peers {
-		if ip := net.ParseIP(p.Address).To4(); ip != nil && pioneerPlayer(p.Name) {
+		ip := net.ParseIP(p.Address).To4()
+		if ip == nil {
+			continue
+		}
+		if pioneerPlayer(p.Name) {
 			wg.Add(1)
-			go probe(&d.Peers[i].NFS, ip, 0)
+			go probe(&d.Peers[i].NFS, ip, 0, false)
+		} else if strings.Contains(strings.ToLower(p.Name), "rekordbox") {
+			wg.Add(1)
+			go probe(&d.Peers[i].NFS, ip, rbxDiagPortmap, true)
 		}
 	}
 	if host, _, err := net.SplitHostPort(d.Export.DBAddress); d.Export.Enabled && err == nil {
 		wg.Add(1)
-		go probe(&d.ExportNFS, net.ParseIP(host), d.Export.PortmapPort)
+		go probe(&d.ExportNFS, net.ParseIP(host), d.Export.PortmapPort, false)
 	}
 	wg.Wait()
 
@@ -188,6 +217,9 @@ func (s *Server) prolinkDiag(ctx context.Context, now time.Time) prolinkDiag {
 	d.Checks = d.checks()
 	return d
 }
+
+// rbxDiagPortmap is the portmapper port probed for rekordbox peers (overridden in tests).
+var rbxDiagPortmap = rbxPortmap
 
 func pioneerPlayer(name string) bool {
 	n := strings.ToUpper(name)
@@ -241,6 +273,20 @@ func (d prolinkDiag) checks() []diagCheck {
 		} else {
 			add("FAIL", "Export running", "switched on but not running: insert a USB/SD with a Rekordbox export or an Engine library, or another program holds UDP 111 / TCP 12523")
 		}
+		if d.Export.Enabled {
+			switch d.Export.SecurityMode {
+			case prolink.ProlinkSecurityLegacy:
+				if peer := d.Export.SecurePeer; peer != "" {
+					add("WARN", "Pro DJ Link security", peer+" has AlphaTheta's encrypted Pro DJ Link and asks about an \"Unencrypted connection\" on its own screen: confirm it there when model and number are this unit's. EngineX speaks only the unencrypted link (legacy-unencrypted); how far a player with that firmware goes along after that is unverified")
+				} else {
+					add("PASS", "Pro DJ Link security", "unencrypted (legacy-unencrypted), as with every player before CDJ-3000 firmware 3.64 and CDJ-3000X 1.83")
+				}
+			case prolink.ProlinkSecuritySecure:
+				add("FAIL", "Pro DJ Link security", "secure mode is not supported by this build")
+			default:
+				add("FAIL", "Pro DJ Link security", "unknown mode; refusing encrypted or unspecified traffic")
+			}
+		}
 	}
 	if d.Settings.FourDeckWaveform && d.Settings.FourDeckRoleActive == "" {
 		add("WARN", "4-deck role", "4-deck waveform is on but Engine has not applied a role yet: restart Engine")
@@ -269,6 +315,10 @@ func (d prolinkDiag) checks() []diagCheck {
 		}
 	}
 
+	if d.Settings.ProlinkShare && !d.UnknownForm.IsZero() {
+		add("WARN", "Unknown form of Pro DJ Link", "another player spoke a form of Pro DJ Link that EngineX does not know, last at "+d.UnknownForm.UTC().Format("15:04:05")+
+			" UTC. A player with AlphaTheta's encrypted Pro DJ Link (CDJ-3000 firmware 3.64, CDJ-3000X 1.83 and later) asks about an \"Unencrypted connection\" on its own screen: confirm it there when model and number are this unit's. EngineX speaks only the unencrypted link; the log has the first bytes")
+	}
 	if d.Settings.ProlinkShare && len(d.Peers) == 0 {
 		add("WARN", "Discovery", "no other Pro DJ Link device seen: same switch/cable, CDJ powered on, LINK enabled")
 	}
@@ -310,7 +360,7 @@ func (d prolinkDiag) markdown() string {
 	p("### EngineX OS Pro DJ Link diagnostic\n\n")
 	p("| | |\n|---|---|\n| Version | %s |\n| Model / board | %s / %s |\n| Time (UTC) | %s |\n", d.Version, d.Model, d.Board, d.Time.Format(time.RFC3339))
 	p("| prolinkShare | %s |\n| fourDeckWaveform | %s |\n| fourDeckRoleActive | %s |\n", yes(d.Settings.ProlinkShare), yes(d.Settings.FourDeckWaveform), d.Settings.FourDeckRoleActive)
-	p("| Export | running=%s player=%d NFS=%s |\n| Shadow decks | %d |\n\n", yes(d.Export.Enabled), d.Export.Number, d.ExportNFS, d.ShadowDecks)
+	p("| Export | running=%s player=%d security=%s NFS=%s |\n| Shadow decks | %d |\n\n", yes(d.Export.Enabled), d.Export.Number, d.Export.SecurityMode, d.ExportNFS, d.ShadowDecks)
 	p("#### Checks\n\n| Result | Item | Detail |\n|---|---|---|\n")
 	for _, c := range d.Checks {
 		p("| %s | %s | %s |\n", c.Level, c.Item, c.Detail)

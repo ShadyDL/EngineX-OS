@@ -19,11 +19,27 @@ static int cfx_audio_copy_over;
 static void *cfx_audio_copy_ra;
 static int cfx_bound_enabled;
 #include "engine_ui_hook.c"
+#ifndef BASE_API
+#include "test_fx_memory.h"
+#endif
 #include <assert.h>
 #include <math.h>
 #include <sys/stat.h>
 
+/* A base-tree fail-before run carries this test file without the shared hook fix.  Keep the old
+ * worker value as the fallback so the regression fails at runtime instead of only at compile time. */
+#ifndef CFXN_POLL_ACTIVE_MS
+#define CFXN_POLL_ACTIVE_MS 80u
+#endif
+
 enum { N = 225, MAXB = 4096 };
+/* Fail-before runs against an older hook: -DCFXN_OLD_HOOK drops the check that PREP_BLOCKS follows the hook's own bound, and
+ * -DCFXN_NO_POLL_TIMEOUT leaves out test_poll_cadence for a hook without lim_poll_timeout() (bacd15828, 1e4926e27).
+ * CFXN_ONLY=<name> runs one test alone (see main), so each fail-before shows its own assertion. */
+enum { PREP_BLOCKS = 21 }; /* CFXN_PREPARE_MAX_MS (100 ms) of 225-frame blocks at 48 kHz: 21 whole blocks, the 22nd is over */
+#ifndef CFXN_OLD_HOOK
+_Static_assert(CFXN_PREPARE_MAX_MS * 48 / N == PREP_BLOCKS, "PREP_BLOCKS follows CFXN_PREPARE_MAX_MS");
+#endif
 static float stock_gain = 0.25f;
 static unsigned stock_calls;
 static float stored_knob;
@@ -150,7 +166,7 @@ static void cycle_in(int k, int frames, int inplace) {
 }
 static int auto_poll = 1;
 static unsigned poll_cnt;
-static void tick_worker(void) { if (auto_poll && ++poll_cnt % 17 == 0) cfx_poll(); } /* the poll thread: every 80 ms of 225-frame blocks */
+static void tick_worker(void) { if (auto_poll && ++poll_cnt % 17 == 0) cfx_poll(); } /* stand-in worker cadence: every 17 x 225-frame blocks */
 /* `blocks` cycles of generated music-like input on channel k. */
 static float amp_in = 0.3f;
 static void run(int k, unsigned blocks, struct meter *m) {
@@ -198,8 +214,9 @@ __attribute__((unused)) static int dry_blocks(int k, unsigned blocks) {
 static const char *ready_file = "/tmp/cfxn-test.ready";
 static void world_reset(void) {
 #ifndef BASE_API
-    memset(cfxn, 0, sizeof cfxn);
-    cfx_engine_new = 0; cfx_classic_armed = 0; cfxn_failed_any = 0;
+    fresh_cfxn();
+    cfx_engine_new = 0; cfx_classic_armed = 0; cfxn_failed_any = 0; cfx_classic_off = 0;
+    for (unsigned i = 0; i < CFX_CHANNELS; ++i) fresh_instance(&cfx_channels[i].dsp);
 #endif
     memset(cfx_channels, 0, sizeof cfx_channels);
     for (unsigned i = 0; i < CFX_CHANNELS; ++i) { cfx_knobs[i] = 0x3f000000u; cfx_types[i] = 0; }
@@ -236,6 +253,11 @@ static const struct { int style; const char *name; int effect; int post; } STY[C
     {SC_PFX_FLANGER, "jet", CFX_JET, 0}, {SC_PFX_GATE_COMP, "gate_comp", CFX_GATE_COMP, 0}, {SC_PFX_AUTO_TUNE, "auto_tune", CFX_AUTO_TUNE, 0},
     {SC_PFX_LOW_CUT_ECHO, "low_cut_echo", CFX_LOW_CUT_ECHO, 1}, {SC_PFX_MOBIUS_SAW, "mobius_saw", CFX_MOBIUS_SAW, 0},
 };
+static uint64_t cfx_test_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
 #endif
 #ifdef CFXN_PRINT
 #define PR(...) printf(__VA_ARGS__)
@@ -318,6 +340,49 @@ static int until_handed_back(int k, unsigned limit, struct meter *m) {
     for (unsigned b = 0; b < limit; ++b) { if (!live(k)) return (int)b; run(k, 1, m); }
     return -1;
 }
+static void test_prepare_costs(void) {
+    /* Time exactly the worker operation requested by the round-2 brief: cfx_create
+     * followed by cfx_prepare on a fresh DIRTY bank.  No audio callback runs here. */
+    for (unsigned i = 0; i < sizeof STY / sizeof *STY; ++i) {
+        world_reset();
+        claim(0);
+        uint64_t t0 = cfx_test_ns();
+        cfxn_service_channel(0, STY[i].effect, 48000u);
+        double us = (double)(cfx_test_ns() - t0) / 1000.0;
+        assert(bstate(0, 0) == SC_PFX_READY || bstate(0, 1) == SC_PFX_READY);
+        printf("CFXN PREPARE|style=%s|create_prepare_us=%.3f|ready=1|rate=48000|\n", STY[i].name, us);
+    }
+    /* The configured style is prepared before it is published, so the first knob
+     * move sees READY.  A style change follows the same worker-before-publish path. */
+    world_reset();
+    claim(0);
+    publish(1, SC_PFX_FILTER, CFX_SLOT_ALL, 0);
+    assert(bstate(0, 0) == SC_PFX_READY || bstate(0, 1) == SC_PFX_READY);
+    printf("CFXN READY|case=first_use_after_boot|before_knob=1|state=%u|\n", bstate(0, 0) == SC_PFX_READY ? bstate(0, 0) : bstate(0, 1));
+    knob(0, 0.85f);
+    assert(until_live(0, 100, NULL) >= 0);
+    knob(0, 0.5f);
+    assert(until_handed_back(0, 100, NULL) >= 0);
+    publish(1, SC_PFX_REVERB, CFX_SLOT_ALL, 0);
+    assert(bstate(0, 0) == SC_PFX_READY || bstate(0, 1) == SC_PFX_READY);
+    printf("CFXN READY|case=after_style_change|before_knob=1|style=reverb|state=%u|\n", bstate(0, 0) == SC_PFX_READY ? bstate(0, 0) : bstate(0, 1));
+    /* Reverb's intentional tail is seconds long; use a short Filter bank for
+     * the DIRTY-after-fade check so this evidence isolates bank ownership. */
+    world_reset();
+    claim(0);
+    publish(1, SC_PFX_FILTER, CFX_SLOT_ALL, 0);
+    knob(0, 0.85f);
+    assert(until_live(0, 100, NULL) >= 0);
+    cfxn_service_channel(0, CFX_FILTER, 48000u);
+    int standby_ready = bstate(0, 0) == SC_PFX_READY || bstate(0, 1) == SC_PFX_READY;
+    assert(standby_ready);
+    knob(0, 0.5f);
+    assert(until_handed_back(0, 100, NULL) >= 0);
+    int dirty = bstate(0, 0) == SC_PFX_DIRTY || bstate(0, 1) == SC_PFX_DIRTY;
+    int ready_after_fade = bstate(0, 0) == SC_PFX_READY || bstate(0, 1) == SC_PFX_READY;
+    assert(dirty && ready_after_fade);
+    printf("CFXN READY|case=quick_reengage_after_fade|after_fade_dirty=%d|standby_ready=%d|\n", dirty, ready_after_fade);
+}
 /* The largest step of the dry input itself (a transition to or from a bright signal can step that much on its own). */
 static float dry_step(void) {
     static float v = -1.0f;
@@ -339,15 +404,15 @@ static void bound_steps(const char *what, const struct meter *trans, float stead
 }
 
 static void test_sizes_and_map(void) {
-    assert(sizeof cfxn_mem[0][0] == sizeof(union cfx_any));
+    assert(sizeof((struct cfxn_memory *)0)->bank[0] == sizeof(union cfx_any));
     for (int e = 0; e < CFX_EFFECT_COUNT; ++e) assert(cfx_effect_size(e) <= sizeof(union cfx_any) && cfx_effect_size(e) > 0);
     int seen = 0;
     for (unsigned i = 0; i < CFX_EFFECT_COUNT; ++i) { assert(cfxn_effect_of(STY[i].style) == STY[i].effect); seen |= 1 << STY[i].effect; assert(cfxn_is_post(STY[i].effect) == STY[i].post); }
     assert(seen == (1 << CFX_EFFECT_COUNT) - 1);
     assert(cfxn_effect_of(SC_PFX_OFF) < 0 && cfxn_effect_of(SC_PFX_SPIRAL) < 0 && cfxn_effect_of(SC_PFX_PITCH_ECHO) < 0 && cfxn_effect_of(SC_PFX_SLIP_ROLL) < 0 && cfxn_effect_of(18) < 0);
     assert(SC_PFX_AUTO_TUNE == 15 && SC_PFX_LOW_CUT_ECHO == 16 && SC_PFX_MOBIUS_SAW == 17);
-    printf("sizes: union cfx_any %zu bytes, new-engine .bss %zu bytes (%u channels x 2 banks + scratch), classic sc_pfx_instance %zu bytes x %u\n",
-           sizeof(union cfx_any), sizeof cfxn_mem + sizeof cfxn, CFX_CHANNELS, sizeof(struct sc_pfx_instance), CFX_CHANNELS);
+    printf("sizes: union cfx_any %zu bytes, new-engine memory %zu bytes a channel in use (2 banks + scratch), .bss %zu bytes for %u channels, classic banks %zu bytes a channel in use\n",
+           sizeof(union cfx_any), sizeof(struct cfxn_memory), sizeof cfxn, CFX_CHANNELS, 2 * sizeof(struct sc_pioneer_fx));
 }
 
 /* ---- 3. knob centre = stock, bit for bit; classic engine plays no new-only style ---- */
@@ -552,21 +617,161 @@ static void test_pending_and_retain(void) {
     cfx_new_service(1, SC_PFX_REVERB, CFX_SLOT_ALL, 0); /* the worker catches up */
     run(0, 60, &m);
     assert(live(0) && cfxn[0].bank[live(0) - 1].effect == CFX_REVERB && cfxn[0].post);
-    /* nothing live and no bank yet: stock plays on (nothing changed), and after a bank dropped for a rate change the dry input
-     * (no step in or out of stock's own effect: checked by test_rate_changes) */
+    /* nothing live and no bank yet, the knob just left the centre band: the dry input for at most CFXN_PREPARE_MAX_MS of audio
+     * (5404: it was stock's own effect, the Sweep FX that Color FX replaces), then stock if the worker never comes */
     world_reset();
     claim(0);
     auto_poll = 0;
     __atomic_store_n(&cfx_engine_new, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&cfx_style, SC_PFX_CRUSH, __ATOMIC_RELEASE);
     knob(0, 0.9f);
-    assert(stock_blocks(0, 40) && !live(0));
+    assert(dry_blocks(0, PREP_BLOCKS) && !live(0));
+    assert(stock_blocks(0, 20) && !live(0));
     cfx_new_service(1, SC_PFX_CRUSH, CFX_SLOT_ALL, 0);
     run(0, 10, NULL);
     assert(live(0));
     knob(0, 0.5f);
     assert(until_handed_back(0, 8000, NULL) >= 0 && stock_blocks(0, 10));
 }
+
+/* 5404, the conflict: the knob leaves the centre band on a style whose bank the worker has not made yet. Color FX owns the
+ * knob at once: the dry input, never stock's own effect, and the processor then fades in from the dry input without a step. */
+static void test_unprepared_knob_is_dry(void) {
+    const float steady = steady_step(SC_PFX_FILTER, 0.9f);
+    world_reset();
+    auto_poll = 0;
+    publish(1, SC_PFX_FILTER, CFX_SLOT_ALL, 0); /* the channel is not claimed yet: the worker made no bank for it */
+    knob(0, 0.5f);
+    run(0, 8, NULL);
+    knob(0, 0.9f);
+    unsigned before = stock_calls;
+    assert(dry_blocks(0, 3) && !live(0) && cfxn[0].base_dry);
+    assert(stock_calls == before); /* stock's Sweep FX never ran on the way */
+    cfx_new_service(1, SC_PFX_FILTER, CFX_SLOT_ALL, 0); /* the worker's next wake */
+    struct meter t = {{out_l[N - 1], out_r[N - 1]}, 1, 0, 0, 0, 0, 0}; /* from the last dry sample */
+    run(0, 2, &t);
+    assert(live(0) && !cfxn[0].from_stock);
+    run(0, 20, &t);
+    assert(cfxn[0].g == 1.0f && stock_calls == before);
+    bound_steps("dry to Color FX after a late bank", &t, steady, 0.004f);
+}
+
+/* Review P2 (the dry cut): stock's Sweep FX is already audible (style Off, knob off centre) when a style is chosen before its
+ * bank is ready. Stock goes on, bit for bit, until the bank starts and fades in from it: no cut to the dry input. */
+static void test_held_stock_not_cut(void) {
+    const float steady = steady_step(SC_PFX_FILTER, 0.9f);
+    world_reset();
+    auto_poll = 0;
+    publish(1, SC_PFX_OFF, CFX_SLOT_ALL, 0);
+    knob(0, 0.9f);
+    assert(stock_blocks(0, 12));
+    struct meter t = {{0, 0}, 0, 0, 0, 0, 0, 0};
+    run(0, 1, &t);
+    t.maxstep = 0.0f;
+    __atomic_store_n(&cfx_style, SC_PFX_FILTER, __ATOMIC_RELEASE); /* published, the worker one wake behind */
+    assert(stock_blocks(0, 8) && !live(0) && !cfxn[0].base_dry);
+    t.last[0] = out_l[N - 1]; t.last[1] = out_r[N - 1];
+    cfx_new_service(1, SC_PFX_FILTER, CFX_SLOT_ALL, 0);
+    run(0, 2, &t);
+    assert(live(0) && cfxn[0].from_stock); /* the fade starts from stock's own output */
+    run(0, 20, &t);
+    assert(cfxn[0].g == 1.0f);
+    bound_steps("held stock Sweep FX to Color FX", &t, steady, 0.004f);
+}
+
+/* Review P2 (no way back): a worker that never makes the bank. The dry input lasts CFXN_PREPARE_MAX_MS of audio, counted once
+ * per block (both nodes of the channel run every block), then stock has the knob again and keeps it until a bank is READY. */
+static void test_stalled_worker_returns_stock(void) {
+    world_reset();
+    auto_poll = 0;
+    __atomic_store_n(&cfx_engine_new, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&cfx_style, SC_PFX_FILTER, __ATOMIC_RELEASE);
+    knob(0, 0.5f);
+    knob(0, 0.9f);
+    assert(dry_blocks(0, PREP_BLOCKS) && !live(0));
+    unsigned before = stock_calls;
+    run(0, 1, NULL);
+    assert(stock_calls > before && !cfxn[0].base_dry && !live(0)); /* the bound is over: stock again */
+    assert(stock_blocks(0, 400) && !live(0)); /* about 2 s: stock stays, no dry flicker */
+    cfx_new_service(1, SC_PFX_FILTER, CFX_SLOT_ALL, 0);
+    run(0, 2, NULL);
+    assert(live(0) && cfxn[0].from_stock);
+}
+
+/* A classic bank rings down over the dry input before the new engine starts (defer). If stock's Sweep FX had played off
+ * centre before the classic bank, the start after the ring-down still waits on the dry input, not on stock's effect. */
+static void test_classic_defer_stays_dry(void) {
+    world_reset();
+    auto_poll = 0;
+    claim(0);
+    publish(1, SC_PFX_OFF, CFX_SLOT_ALL, 0);
+    knob(0, 0.9f);
+    assert(stock_blocks(0, 8)); /* stock's own effect, off centre */
+    cfx_render_rate = 11025; /* the new engine cannot run at this rate: Filter's classic twin plays */
+    publish(1, SC_PFX_FILTER, CFX_SLOT_ALL, 0);
+    run(0, 80, NULL);
+    assert(!live(0) && cfx_channels[0].dsp.current);
+    cfx_render_rate = 48000; /* the new engine can run again; the worker has not made its bank yet */
+    for (unsigned b = 0; b < 400 && cfx_channels[0].dsp.current; ++b) run(0, 1, NULL);
+    assert(!cfx_channels[0].dsp.current && !live(0));
+    assert(dry_blocks(0, 4) && !live(0)); /* not a step to stock's effect */
+    cfx_new_service(1, SC_PFX_FILTER, CFX_SLOT_ALL, 0);
+    run(0, 2, NULL);
+    assert(live(0) && !cfxn[0].from_stock);
+}
+
+/* The worker wake budget is part of the user-visible start path: one or two 225-frame
+ * blocks at 48 kHz is 4.7--9.4 ms.  Keep the bound in the same test binary as the
+ * pending-knob conflict check so a regression cannot silently restore the old 80 ms poll. */
+static void test_start_wake_budget(void) {
+    assert(CFXN_POLL_ACTIVE_MS <= 10u);
+    assert(CFXN_POLL_ACTIVE_MS >= 1u);
+    PR("Color FX active worker wake budget: %u ms\n", (unsigned)CFXN_POLL_ACTIVE_MS);
+}
+#ifndef CFXN_NO_POLL_TIMEOUT
+/* The worker's wake: CFXN_POLL_ACTIVE_MS only while Color FX has work (a knob engaged on a style the new engine plays, or a
+ * channel without a READY bank); 80 ms for a configured style at rest and for PX FX units, as before 5404; 900 ms otherwise. */
+static void test_poll_cadence(void) {
+    world_reset();
+    assert(lim_poll_timeout(1) == 900); /* installed, nothing configured */
+    assert(lim_poll_timeout(0) == 250); /* no inotify */
+    claim(0);
+    publish(1, SC_PFX_FILTER, CFX_SLOT_ALL, 0);
+    assert(bstate(0, 0) == SC_PFX_READY || bstate(0, 1) == SC_PFX_READY);
+    assert(lim_poll_timeout(1) == 80); /* configured, centred, bank READY: the wake before 5404 */
+    knob(0, 0.9f);
+    assert(lim_poll_timeout(1) == CFXN_POLL_ACTIVE_MS); /* engaged */
+    assert(until_live(0, 4, NULL) >= 0);
+    assert(lim_poll_timeout(1) == CFXN_POLL_ACTIVE_MS);
+    knob(0, 0.5f);
+    assert(until_handed_back(0, 8000, NULL) >= 0);
+    cfx_poll(); /* the worker makes the next bank */
+    assert(lim_poll_timeout(1) == 80);
+    /* per Sweep FX button: Filter plays Filter (its bank READY), Noise plays Crush (no bank yet) */
+    publish(1, SC_PFX_OFF, CFX_SLOT_PER_SWEEP, cfx_override_set(cfx_override_set(0u, CFX_TYPE_FILTER, SC_PFX_FILTER), CFX_TYPE_NOISE, SC_PFX_CRUSH));
+    assert(lim_poll_timeout(1) == 80);
+    set_type(0, "Noise");
+    knob(0, 0.5f); /* the button change reaches the hook through setValue, centred */
+    assert(lim_poll_timeout(1) == CFXN_POLL_ACTIVE_MS); /* Crush has no READY bank */
+    cfx_poll();
+    assert(lim_poll_timeout(1) == 80);
+    /* a knob off centre with nothing for Color FX to play is not Color FX work */
+    publish(1, SC_PFX_OFF, CFX_SLOT_ALL, 0);
+    knob(0, 0.9f);
+    assert(lim_poll_timeout(1) == 900);
+    knob(0, 0.5f);
+#if !defined(__aarch64__)
+    /* PX FX units keep the 80 ms wake they had before 5404 */
+    fx_selector_supported = 1;
+    __atomic_store_n(&sc_pfx_routes[0].route, 1u, __ATOMIC_RELEASE);
+    assert(lim_poll_timeout(1) == 80);
+    __atomic_store_n(&sc_pfx_routes[0].route, 0u, __ATOMIC_RELEASE);
+    memset(px_unit_ever_armed, 0, sizeof px_unit_ever_armed);
+    fx_selector_supported = 0;
+#endif
+    PR("poll cadence: idle=900 ms, configured=80 ms, engaged or no READY bank=%u ms\n", (unsigned)CFXN_POLL_ACTIVE_MS);
+}
+#endif
 
 /* ---- 7. render rate changes ---- */
 static void test_rate_changes(void) {
@@ -1167,6 +1372,24 @@ int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     cfx_value_original = (void *)stock_value;
     cfx_process_original = (void *)stock_process;
+#ifndef BASE_API
+    const char *only = getenv("CFXN_ONLY");
+    if (only) {
+        cfx_bound_enabled = 1;
+        static const struct { const char *name; void (*fn)(void); } one[] = {
+            {"pending_and_retain", test_pending_and_retain}, {"unprepared_knob_is_dry", test_unprepared_knob_is_dry},
+            {"held_stock_not_cut", test_held_stock_not_cut}, {"stalled_worker_returns_stock", test_stalled_worker_returns_stock},
+            {"classic_defer_stays_dry", test_classic_defer_stays_dry},
+#ifndef CFXN_NO_POLL_TIMEOUT
+            {"poll_cadence", test_poll_cadence},
+#endif
+        };
+        for (unsigned i = 0; i < sizeof one / sizeof *one; ++i)
+            if (!strcmp(only, one[i].name)) { one[i].fn(); printf("test_color_fx_new %s PASS\n", only); return 0; }
+        fprintf(stderr, "unknown CFXN_ONLY=%s\n", only);
+        return 2;
+    }
+#endif
     test_classic_unchanged();
 #ifndef BASE_API
     cfx_bound_enabled = 1;
@@ -1177,6 +1400,15 @@ int main(void) {
     test_crossfade_length();
     test_hold_is_not_handed_back();
     test_pending_and_retain();
+    test_unprepared_knob_is_dry();
+    test_held_stock_not_cut();
+    test_stalled_worker_returns_stock();
+    test_classic_defer_stays_dry();
+#ifndef CFXN_NO_POLL_TIMEOUT
+    test_poll_cadence();
+#endif
+    test_start_wake_budget();
+    test_prepare_costs();
     test_rate_changes();
     test_handback_latency();
     test_bright_handovers();

@@ -197,6 +197,129 @@ static int lc6000_rewrite_link(const char *board_code, const char *root,
     return 1;
 }
 
+#if defined(__aarch64__) || defined(LC6000_USB_HUB_TEST)
+/* PRIME 4 G2 (JP24, 5.4.0-az04) matches KnownDevices.xml USBDevicePath regexes:
+ *   Deck 3: (fc8c0000\.usb|fc880000\.usb|fcd00000\.usb).*   (rear USB 3)
+ *   Deck 4: fc000000\.usb.*                                  (USB-C / OTG)
+ * Engine derives USBDevicePath from realpath("/sys/class/sound/cardN/device")
+ * after stripping "/sys/devices/platform/". On JP24 USB 1/2 live on fc800000.usb
+ * / fc840000.usb (or fc400000.usb on az04) and fc000000.usb defaults to peripheral
+ * role, so rewrite LC6000 realpaths to Deck 3 (fc880000.usb) and Deck 4 (fc000000.usb). */
+static int lc6000_jp24_deck3_ctrl(const char *ctrl, size_t len) {
+    return len == 12u && (!memcmp(ctrl, "fc8c0000.usb", 12u) ||
+                          !memcmp(ctrl, "fc880000.usb", 12u) ||
+                          !memcmp(ctrl, "fcd00000.usb", 12u));
+}
+
+static int lc6000_jp24_deck4_ctrl(const char *ctrl, size_t len) {
+    return len == 12u && !memcmp(ctrl, "fc000000.usb", 12u);
+}
+
+static int lc6000_rewrite_realpath(const char *board_code, const char *root,
+                                   const char *real_path, char *out, size_t cap) {
+    if (!board_code || strcasecmp(board_code, "JP24") || !root || !real_path || !out || !cap) return 0;
+    const char *std_pfx = "/sys/devices/platform/";
+    size_t pfx_len = 0;
+    if (!strncmp(real_path, std_pfx, 22u)) {
+        pfx_len = 22u;
+    } else if (strcmp(root, "/sys")) {
+        char test_pfx[PATH_MAX];
+        int pn = snprintf(test_pfx, sizeof test_pfx, "%s/devices/platform/", root);
+        if (pn > 0 && (size_t)pn < sizeof test_pfx && !strncmp(real_path, test_pfx, (size_t)pn))
+            pfx_len = (size_t)pn;
+    }
+    if (!pfx_len) return 0;
+    const char *ctrl = real_path + pfx_len;
+    const char *rest = strchr(ctrl, '/');
+    if (!rest || rest == ctrl) return 0;
+    size_t ctrl_len = (size_t)(rest - ctrl);
+
+    size_t rlen = strlen(rest);
+    while (rlen > 1u && rest[rlen - 1u] == '/') rlen--;
+    const char *last = rest + rlen;
+    while (last > rest && last[-1] != '/') last--;
+    size_t last_len = (size_t)((rest + rlen) - last);
+    const char *colon = (const char *)memchr(last, ':', last_len);
+    size_t tok_len = colon ? (size_t)(colon - last) : last_len;
+    char token[LC6000_USB_PATH_MAX], parent[LC6000_USB_PATH_MAX], leaf;
+    if (!tok_len || tok_len >= sizeof token) return 0;
+    memcpy(token, last, tok_len);
+    token[tok_len] = 0;
+
+    char path[PATH_MAX], vendor[32], pid[32], model[128];
+    int pn = snprintf(path, sizeof path, "%s/bus/usb/devices/%s/idVendor", root, token);
+    if (pn < 0 || (size_t)pn >= sizeof path || !lc6000_read_text(path, vendor, sizeof vendor)) return 0;
+    pn = snprintf(path, sizeof path, "%s/bus/usb/devices/%s/idProduct", root, token);
+    if (pn < 0 || (size_t)pn >= sizeof path || !lc6000_read_text(path, pid, sizeof pid)) return 0;
+    pn = snprintf(path, sizeof path, "%s/bus/usb/devices/%s/product", root, token);
+    if (pn < 0 || (size_t)pn >= sizeof path || !lc6000_read_text(path, model, sizeof model) ||
+        !lc6000_identity_is_target(vendor, pid, model)) {
+        return 0;
+    }
+
+    if (!lc6000_parent_leaf(token, parent, sizeof parent, &leaf)) {
+        memcpy(parent, token, tok_len + 1u);
+    }
+
+    pthread_mutex_lock(&lc6000_hub_mu);
+    lc6000_prune(root);
+    unsigned deck = 0;
+    int found = 0;
+    for (unsigned i = 0; i < LC6000_USB_HUB_MAX; ++i) {
+        if (lc6000_hub_slots[i].active && !strcmp(lc6000_hub_slots[i].parent, parent)) {
+            deck = lc6000_hub_slots[i].deck;
+            found = 1;
+            break;
+        }
+    }
+    if (!found) {
+        int used3 = 0, used4 = 0;
+        for (unsigned i = 0; i < LC6000_USB_HUB_MAX; ++i) {
+            if (lc6000_hub_slots[i].active) {
+                used3 |= (lc6000_hub_slots[i].deck == 3u);
+                used4 |= (lc6000_hub_slots[i].deck == 4u);
+            }
+        }
+        if (lc6000_jp24_deck3_ctrl(ctrl, ctrl_len) && !used3) deck = 3u;
+        else if (lc6000_jp24_deck4_ctrl(ctrl, ctrl_len) && !used4) deck = 4u;
+        else deck = !used3 ? 3u : !used4 ? 4u : 0u;
+    }
+    if (!found && deck) {
+        size_t plen = strlen(parent);
+        for (unsigned i = 0; i < LC6000_USB_HUB_MAX; ++i) {
+            if (!lc6000_hub_slots[i].active) {
+                lc6000_hub_slots[i].active = 1;
+                lc6000_hub_slots[i].deck = deck;
+                if (plen < sizeof lc6000_hub_slots[i].parent) {
+                    memcpy(lc6000_hub_slots[i].parent, parent, plen + 1u);
+                } else {
+                    lc6000_hub_slots[i].parent[0] = 0;
+                }
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&lc6000_hub_mu);
+    if (!deck) return 0;
+
+    if ((deck == 3u && lc6000_jp24_deck3_ctrl(ctrl, ctrl_len)) ||
+        (deck == 4u && lc6000_jp24_deck4_ctrl(ctrl, ctrl_len))) {
+        size_t flen = strlen(real_path);
+        if (flen + 1u > cap) return 0;
+        memcpy(out, real_path, flen + 1u);
+        return 1;
+    }
+    const char *target_ctrl = deck == 3u ? "fc880000.usb" : "fc000000.usb";
+    size_t tclen = 12u;
+    size_t rest_full = strlen(rest);
+    if (pfx_len + tclen + rest_full + 1u > cap) return 0;
+    memcpy(out, real_path, pfx_len);
+    memcpy(out + pfx_len, target_ctrl, tclen);
+    memcpy(out + pfx_len + tclen, rest, rest_full + 1u);
+    return 1;
+}
+#endif
+
 #ifdef LC6000_USB_HUB_TEST
 static void lc6000_hub_test_reset(void) {
     pthread_mutex_lock(&lc6000_hub_mu);
@@ -205,6 +328,9 @@ static void lc6000_hub_test_reset(void) {
 }
 static int lc6000_hub_test_rewrite(const char *b, const char *r, const char *l, char *o, size_t c) {
     return lc6000_rewrite_link(b, r, l, o, c);
+}
+static int lc6000_hub_test_rewrite_realpath(const char *b, const char *r, const char *p, char *o, size_t c) {
+    return lc6000_rewrite_realpath(b, r, p, o, c);
 }
 static int lc6000_hub_test_identity(const char *v, const char *p, const char *m) {
     return lc6000_identity_is_target(v, p, m);

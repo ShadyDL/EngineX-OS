@@ -24,8 +24,10 @@ def elements(text):
         yield text[start:].strip()
 
 
-def check(source):
+def check(source, batch_allowlist=None):
     errors = []
+    if batch_allowlist is None:
+        batch_allowlist = AZ04_BATCH_ALLOWLIST
     def fail(pos, message):
         errors.append(f'{source.count(chr(10), 0, pos) + 1}: {message}')
     # Positional records must spell the last field, including intentional ALWAYS.
@@ -93,7 +95,7 @@ def check(source):
             fail(fn.start(), f'{fn[1]} must use a tagged patch primitive')
         if fn[1] == 'oa_install' and re.search(r'mprotect\((?!stub,)', body):
             fail(fn.start(), 'OfflineAnalyzer text writes must use a tagged patch primitive')
-    errors.extend(check_az04_parity(source, clean, functions))
+    errors.extend(check_az04_parity(source, clean, functions, batch_allowlist))
     return errors
 
 
@@ -269,6 +271,12 @@ def _line_pp_branches(nocomment_lines):
 
 _EXEMPT_STR_RE = re.compile(r'\bAZ04_EXEMPT\s*\(\s*"((?:\\.|[^"\\])*)"\s*\)')
 
+# Temporary Batch 3 gaps are ratcheted here (Batch 2, rekordbox, is closed). The set may only shrink as lanes close entries.
+AZ04_BATCH_ALLOWLIST = frozenset({
+    'Batch 3 / hardware N/A: AZ04 consoles have no battery',
+    'Batch 3: streamed overview live replay awaiting AZ04 RE',
+})
+
 
 def _valid_exempt_matches(line):
     return [m for m in _EXEMPT_STR_RE.finditer(line) if m[1].strip()]
@@ -428,7 +436,7 @@ def _top_level_functions(nocomment_lines, clean_lines, archs, branches):
     return functions
 
 
-def check_az04_parity(source, _clean, _functions):
+def check_az04_parity(source, _clean, _functions, batch_allowlist=AZ04_BATCH_ALLOWLIST):
     errors = []
     nocomment, nocomment_lines, clean_lines, phys_lines = _logical_preprocessing_lines(source)
     offsets = _line_offsets(nocomment)
@@ -446,6 +454,16 @@ def check_az04_parity(source, _clean, _functions):
             ok, bad = _valid_az04_exempt_on_line(line)
             if bad or not ok:
                 fail_line(idx, 'AZ04_EXEMPT requires a non-empty string literal reason')
+
+    reasons = {m[1] for m in _EXEMPT_STR_RE.finditer(nocomment)}
+    batch_reasons = {r for r in reasons if r.startswith(('Batch 2', 'Batch 3'))}
+    for reason in sorted(batch_reasons - set(batch_allowlist)):
+        fail_line(0, f'AZ04_EXEMPT batch reason is not in the ratchet allowlist: {reason}')
+    for reason in sorted(set(batch_allowlist) - batch_reasons):
+        fail_line(0, f'AZ04_EXEMPT batch allowlist entry no longer exists in source: {reason}')
+    for reason in sorted(reasons - batch_reasons):
+        if not reason.startswith(('hardware N/A', 'stock AZ04')):
+            fail_line(0, f'AZ04_EXEMPT reason must start with hardware N/A, stock AZ04, or an allowlisted Batch 2/3 reason: {reason}')
 
     # Classify top-level function spans and check A32-only installer definitions + calls.
     fn_info = _top_level_functions(nocomment_lines, clean_lines, archs, branches)

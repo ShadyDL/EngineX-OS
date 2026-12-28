@@ -89,8 +89,12 @@ func (w *liveIndexWriter) openLocked() error {
 	if err := os.MkdirAll(filepath.Dir(w.path), 0o755); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_RDWR, 0o644)
+	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
+		return err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
 		return err
 	}
 	totalSize := int64(liveDeckCount * liveDeckIndexSize)

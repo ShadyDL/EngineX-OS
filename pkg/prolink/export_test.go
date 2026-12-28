@@ -85,6 +85,60 @@ func TestExportDefaultOffIsInert(t *testing.T) {
 	}
 	e.Close()
 }
+
+func TestExportReportsLegacySecurityMode(t *testing.T) {
+	root := t.TempDir()
+	testfixture.Export(t, root)
+	e := NewExporter(testExportConfig(root))
+	defer e.Close()
+	if err := e.SetEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.Status().SecurityMode; got != ProlinkSecurityLegacy {
+		t.Fatalf("security mode %q, want %q", got, ProlinkSecurityLegacy)
+	}
+}
+
+// The diagnosis warns of the encrypted link only where a player has it.
+func TestExportNamesAPlayerThatEncrypts(t *testing.T) {
+	status := func(firmware string) []byte {
+		b := make([]byte, 0xa0)
+		b[10] = 0x0a
+		copy(b[0x7c:], firmware)
+		return b
+	}
+	for _, c := range []struct{ name, firmware, want string }{
+		{"CDJ-3000", "3.20", ""}, {"CDJ-3000", "3.63", ""}, {"CDJ-3000", "3.64", "CDJ-3000 3.64"}, {"CDJ-3000", "4.00", "CDJ-3000 4.00"},
+		{"CDJ-3000X", "1.82", ""}, {"CDJ-3000X", "1.83", "CDJ-3000X 1.83"}, {"XDJ-AZ", "3.64", ""}, {"CDJ-2000NXS2", "3.64", ""}, {"CDJ-3000", "x.64", ""},
+	} {
+		ip := net.IPv4(127, 63, 0, 2)
+		r := &exportRun{peers: map[string]exportPeer{"a": {number: 2, name: c.name, ip: ip}, "b": {number: 1, name: "rekordbox", ip: net.IPv4(127, 63, 0, 3)}}}
+		if got := r.securePeerLocked(); got != "" {
+			t.Fatalf("%s before its first status: %q", c.name, got)
+		}
+		r.heardLocked(ip, status(c.firmware))
+		if got := r.securePeerLocked(); got != c.want {
+			t.Errorf("%s %s: %q, want %q", c.name, c.firmware, got, c.want)
+		}
+	}
+}
+
+func TestExportRejectsUnsupportedSecurityMode(t *testing.T) {
+	root := t.TempDir()
+	testfixture.Export(t, root)
+	for _, mode := range []string{ProlinkSecuritySecure, "unknown-encrypted"} {
+		cfg := testExportConfig(root)
+		cfg.SecurityMode = mode
+		e := NewExporter(cfg)
+		if err := e.SetEnabled(true); err == nil || !strings.Contains(err.Error(), "refusing to send") {
+			t.Fatalf("mode %q: error = %v", mode, err)
+		}
+		if got := e.Status(); got != (ExportStatus{}) {
+			t.Fatalf("mode %q started export: %+v", mode, got)
+		}
+	}
+}
+
 func TestExportToggleAndCollision(t *testing.T) {
 	root := t.TempDir()
 	testfixture.Export(t, root)
@@ -244,6 +298,10 @@ func dbResponse(t *testing.T, c net.Conn) dbMessage {
 	}
 	m := dbMessage{tx: binary.BigEndian.Uint32(h[6:]), kind: binary.BigEndian.Uint16(h[11:])}
 	for i := 0; i < count; i++ {
+		if tags[i] == 3 && i > 0 && m.args[i-1].n == 0 { // a player leaves an empty blob off the wire
+			m.args = append(m.args, dbField{tag: 0x14})
+			continue
+		}
 		f := make([]byte, 5)
 		if _, err := io.ReadFull(c, f); err != nil {
 			t.Fatal(err)
@@ -357,8 +415,8 @@ func TestExportDBServerAndNFS(t *testing.T) {
 	tx := uint32(0)
 	query := func(kind uint16, args ...uint32) []dbMessage { t.Helper(); return dbMenu(t, c, &tx, kind, args...) }
 	items := query(0x1000, 0, 0x00ffffff)
-	if len(items) != 2 || items[0].args[6].n != 0x84 || items[1].args[6].n != 0x83 {
-		t.Fatal("root menu must offer playlists and tracks")
+	if got := words(items); got != "PLAYLIST TRACK ARTIST KEY BPM SEARCH" {
+		t.Fatalf("root menu: %s", got)
 	}
 	items = query(0x1105, 0, 0, 1)
 	if len(items) != 2 || items[0].args[1].n != 10 || items[1].args[1].n != 13 {
@@ -379,12 +437,19 @@ func TestExportDBServerAndNFS(t *testing.T) {
 	if items = query(0x1004, 0); len(items) != 5 {
 		t.Fatal("track list")
 	}
-	if len(items[0].args) != 16 || items[0].args[7].n != 0x01000000 || items[0].args[15].n == 0 {
-		t.Fatalf("CDJ-3000 track row: %+v", items[0].args)
+	// Twelve fields in the dialect of the CDJ-2000 series (S05); a CDJ-3000 gets sixteen (cdj3000_session_test.go).
+	if len(items[0].args) != 12 || items[0].args[7].n != 0x01000000 {
+		t.Fatalf("track row: %+v", items[0].args)
 	}
 	items = query(0x2102, 1)
-	if len(items) != 1 || fieldText(items[0].args[3]) != "/Music/"+testfixture.UnicodeName || fieldText(items[0].args[5]) != "" {
-		t.Fatal("track path reply must contain only the audio path")
+	// Six rows, as two CDJ-2000nexus answer each other (S06, S13): title, length, tempo, comment, the audio file, 0x2f.
+	if len(items) != 6 || fieldText(items[4].args[3]) != "/Music/"+testfixture.UnicodeName || fieldText(items[4].args[5]) != "" {
+		t.Fatal("track path reply must hold the audio path as its fifth row")
+	}
+	for i, kind := range []uint32{4, 0xb, 0xd, 0x23, 0, 0x2f} {
+		if items[i].args[6].n != kind {
+			t.Fatalf("track info row %d is kind %#x, a player's is %#x", i, items[i].args[6].n, kind)
+		}
 	}
 	_, _ = c.Write(dbRequest(103, 0x2204, 0x01080301, 1))
 	if m := dbResponse(t, c); m.kind != 0x4602 || len(m.args) < 4 || m.args[3].tag != 0x14 || len(m.args[3].data) == 0 {
@@ -408,7 +473,7 @@ func TestExportDBServerAndNFS(t *testing.T) {
 	if analysis != "/PIONEER/USBANLZ/P001/ANLZ0000.DAT" {
 		t.Fatal("ANLZ path from export.pdb")
 	}
-	for i, path := range []string{fieldText(items[0].args[3]), analysis} {
+	for i, path := range []string{fieldText(items[4].args[3]), analysis} {
 		got, _, err := nfs.Fetch(t.Context(), "/C/", path, 1<<26)
 		file := filepath.Join(root, filepath.FromSlash(path[1:]))
 		if i == 0 {
@@ -859,6 +924,59 @@ func TestExportIdentityFollowsPeers(t *testing.T) {
 	}
 }
 
+// #577: an SC LIVE 2 has Wi-Fi inside and its cable in a USB adapter, which the kernel lists after Wi-Fi. The unit
+// announced itself on Wi-Fi alone, and rekordbox on the cable waited for a player that never came.
+func TestTheCableGoesBeforeWiFi(t *testing.T) {
+	iface := func(index int, name string, flags net.Flags, cidr string) linkInterface {
+		ip, n, err := net.ParseCIDR(cidr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.IP = ip
+		return linkInterface{net.Interface{Index: index, Name: name, HardwareAddr: net.HardwareAddr{2, 0, 0, 0, 0, byte(index)}, Flags: flags}, []net.Addr{n}}
+	}
+	const up, live = net.FlagUp | net.FlagBroadcast, net.FlagUp | net.FlagBroadcast | net.FlagRunning
+	lo := iface(1, "lo", net.FlagUp|net.FlagLoopback|net.FlagRunning, "127.0.0.1/8")
+	wifi := iface(3, "wlan0", live, "192.168.77.187/24")
+	direct := iface(5, "enu1u2", live, "169.254.31.7/16")
+	router := iface(5, "enu1u2", live, "192.168.77.238/24")
+	old := linkInterfaces
+	defer func() { linkInterfaces = old }()
+	for _, c := range []struct {
+		name string
+		has  []linkInterface
+		seen []string
+		want string
+	}{
+		{"an adapter to a computer, nobody seen yet", []linkInterface{lo, wifi, direct}, nil, "169.254.31.7"},
+		{"the computer is seen", []linkInterface{lo, wifi, direct}, []string{"169.254.9.9"}, "169.254.31.7"},
+		{"the players are on Wi-Fi", []linkInterface{lo, wifi, direct}, []string{"192.168.77.50"}, "192.168.77.187"},
+		{"cable and Wi-Fi on one router", []linkInterface{lo, wifi, router}, []string{"192.168.77.50"}, "192.168.77.238"},
+		{"the same, nobody seen yet", []linkInterface{lo, wifi, router}, nil, "192.168.77.238"},
+		{"an adapter without a cable", []linkInterface{lo, wifi, iface(5, "enu1u2", up, "169.254.31.7/16")}, nil, "192.168.77.187"},
+		{"the unit's network to a computer on its USB port", []linkInterface{lo, iface(2, "usb0", live, "192.168.155.1/28"), wifi}, nil, "192.168.77.187"},
+		{"nothing but Wi-Fi", []linkInterface{lo, wifi}, nil, "192.168.77.187"},
+		{"a player with its own socket, as before", []linkInterface{lo, iface(2, "eth0", live, "169.254.10.1/16"), wifi}, nil, "169.254.10.1"},
+		{"and its players on Wi-Fi", []linkInterface{lo, iface(2, "eth0", live, "169.254.10.1/16"), wifi}, []string{"192.168.77.50"}, "192.168.77.187"},
+	} {
+		linkInterfaces = func() ([]linkInterface, error) { return slices.Clone(c.has), nil }
+		var peers func() []net.IP
+		if c.seen != nil {
+			peers = func() []net.IP {
+				var ips []net.IP
+				for _, ip := range c.seen {
+					ips = append(ips, net.ParseIP(ip))
+				}
+				return ips
+			}
+		}
+		got, mac, broadcast, network, err := exportIdentity(ExportConfig{Peers: peers})
+		if err != nil || got.String() != c.want || !network.Contains(broadcast) || mac == nil {
+			t.Errorf("%s: %v (%v, %v, %v), want %s", c.name, got, mac, broadcast, err, c.want)
+		}
+	}
+}
+
 // #49: the status packets carry the decks this player plays, and master is
 // handed over the Pro DJ Link way (0x26 request, 0x27 answer on the beat port).
 func TestExportDeckMasterAndHandoff(t *testing.T) {
@@ -1034,7 +1152,7 @@ func TestExportStreamingWithoutUSB(t *testing.T) {
 	if all := query(0x1105, 0, ids["All Streaming"], 0); len(all) != 2 {
 		t.Fatalf("all streaming: %d tracks", len(all))
 	}
-	path := fieldText(query(0x2102, cloudID)[0].args[3])
+	path := fieldText(query(0x2102, cloudID)[4].args[3])
 	if path != "/EngineX_Stream/Artist A - Cloud Song.wav" {
 		t.Fatalf("track path %q", path)
 	}
@@ -1126,7 +1244,7 @@ func TestExportFirmwareNotOlderThanPlayers(t *testing.T) {
 	r := &exportRun{player: 3}
 	ip := net.IPv4(127, 63, 0, 2)
 	for _, c := range []struct{ heard, want string }{
-		{"", "3.30"}, {"1.44", "3.30"}, {"3.41", "3.41"}, {"3.3\x00", "3.41"}, {"x.99", "3.41"}, {"9999", "3.41"}, {"3.30", "3.41"}, {"4.02", "4.02"}, {"1.85", "4.02"},
+		{"", "3.30"}, {"1.44", "3.30"}, {"3.41", "3.41"}, {"3.3\x00", "3.41"}, {"x.99", "3.41"}, {"9999", "3.41"}, {"3.30", "3.41"}, {"3.64", "3.64"}, {"4.02", "4.02"}, {"1.85", "4.02"},
 	} {
 		if c.heard != "" {
 			r.heardLocked(ip, status(c.heard))
@@ -1281,6 +1399,137 @@ func TestExportBeatPortTakesBroadcasts(t *testing.T) {
 		if got := beatAddress(c.cfg, c.ip); got != c.want {
 			t.Fatalf("beat port for %v: %s, want %s", c.ip, got, c.want)
 		}
+	}
+}
+
+// rb-bridge listens on the beat port as well, on every address, and in a unit it can have opened it after the export. A CDJ sends its request for
+// MASTER to our address alone, and gets its answer (#579: pressed on a CDJ-3000, it asked four times and gave up).
+func TestACDJGetsMasterBesideTheBridge(t *testing.T) {
+	root := t.TempDir()
+	testfixture.Export(t, root)
+	cfg := testExportConfig(root)
+	cfg.IP, cfg.BeatAddr, cfg.Observe = net.IPv4(127, 63, 91, 1), "0.0.0.0:0", func(Device) {}
+	e := NewExporter(cfg)
+	defer e.Close()
+	if err := e.SetEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	waitNumber(t, e, 4, 2*time.Second)
+	port := e.run.beat.LocalAddr().(*net.UDPAddr).Port
+	bridge, err := listenLinkUDP(net.JoinHostPort("0.0.0.0", strconv.Itoa(port)), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.Close()
+	cdj, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 63, 91, 2), Port: 50001})
+	if err != nil {
+		t.Skip("beat port:", err)
+	}
+	defer cdj.Close()
+	e.SetDeck(ExportDeck{Playing: true, Master: true, BPM: 128})
+	if _, err := cdj.WriteToUDP((&exportRun{player: 2}).handoffPacket(0x26, 0x28), &net.UDPAddr{IP: cfg.IP, Port: port}); err != nil {
+		t.Fatal(err)
+	}
+	for until := time.Now().Add(2 * time.Second); ; {
+		_ = cdj.SetReadDeadline(until)
+		b := make([]byte, 128)
+		n, _, err := cdj.ReadFromUDP(b)
+		if err != nil {
+			t.Fatalf("no answer to the CDJ's request: %v", err)
+		}
+		if n == 0x2c && b[10] == 0x27 && b[0x21] == 4 && b[0x2b] == 1 {
+			break
+		}
+	}
+}
+
+// A CDJ that is MASTER is switched off while our deck plays beside it. It cannot let go of MASTER, and when it is back it can have another
+// number: our deck has MASTER by then, or a CDJ with BEAT SYNC finds nobody to follow (#579).
+func TestMasterComesBackFromACDJThatIsSwitchedOff(t *testing.T) {
+	old := masterGone
+	masterGone = 400 * time.Millisecond
+	defer func() { masterGone = old }()
+	root := t.TempDir()
+	testfixture.Export(t, root)
+	cfg := testExportConfig(root)
+	cfg.IP = net.IPv4(127, 63, 92, 1)
+	for _, at := range []*string{&cfg.DBAddr, &cfg.PortmapAddr, &cfg.DiscoveryAddr, &cfg.StatusAddr} {
+		*at = "127.63.92.1:0"
+	}
+	e := NewExporter(cfg)
+	defer func() { e.Close() }() // before masterGone is set back
+	if err := e.SetEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	waitNumber(t, e, 4, 2*time.Second)
+	r := e.run
+	cdj := net.IPv4(127, 63, 92, 2)
+	says := func(number, flags byte) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.peers["cdj"] = exportPeer{number: number, name: "CDJ-3000", seen: time.Now(), ip: cdj}
+		r.heardLocked(cdj, peerStatus(number, "CDJ-3000", flags, 0, 0xff, 1))
+	}
+	ours := func() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.masterLocked(time.Now()) }
+	decks := func(first bool) { // deck 1 plays and is Engine's master, deck 3 stands still
+		lead, other := ExportDeck{Number: 1, Playing: first, Master: true, BPM: 128}, ExportDeck{Number: 3}
+		e.SetDeck(lead, lead, other)
+	}
+	// The CDJ is player 1, the number of our deck 1: our player 3 speaks for that deck.
+	says(1, 0xe4)
+	e.LeaveMaster()
+	decks(true)
+	for until := time.Now().Add(1800 * time.Millisecond); time.Now().Before(until); time.Sleep(50 * time.Millisecond) {
+		if says(1, 0xe4); ours() { // longer than our own look at the link takes
+			t.Fatal("MASTER taken from a CDJ that is there")
+		}
+	}
+	if says(1, 0xc4); !ours() {
+		t.Fatal("the CDJ gave MASTER up, our deck plays, and nobody is MASTER")
+	}
+	says(1, 0xe4)
+	e.LeaveMaster()
+	for until := time.Now().Add(3 * time.Second); !ours(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatal("the CDJ is off, and nobody is MASTER")
+		}
+	}
+	if says(2, 0xc4); !ours() {
+		t.Fatal("the CDJ is back as player 2, and nobody is MASTER")
+	}
+	// Only its cable was out: the CDJ is MASTER all along, ours took it meanwhile, and one of them has to give way.
+	says(2, 0xe4)
+	e.LeaveMaster()
+	for until := time.Now().Add(3 * time.Second); !ours(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatal("the CDJ is out of hearing, and nobody is MASTER")
+		}
+	}
+	if says(2, 0xe4); ours() {
+		t.Fatal("the cable is in again: the CDJ says MASTER, and so do we")
+	}
+	if says(2, 0xe4); ours() {
+		t.Fatal("the CDJ says MASTER, and we took it back")
+	}
+	// The same when the next deck of ours starts before the ten seconds are over: nobody answers, so it claims MASTER.
+	if e.ClaimMaster(); !ours() {
+		t.Fatal("MASTER claimed, and it is not ours")
+	}
+	if says(2, 0xe4); ours() {
+		t.Fatal("the cable is in again: the CDJ says MASTER, and so do we, after a deck of ours claimed it")
+	}
+	if says(2, 0xc4); !ours() {
+		t.Fatal("the CDJ gave MASTER up, our deck plays, and nobody is MASTER")
+	}
+	// What a CDJ gave us stays ours, also when it says for a moment longer that it is MASTER.
+	says(2, 0xe4)
+	e.LeaveMaster()
+	_ = e.RequestMaster(cdj)
+	r.mu.Lock()
+	r.yielded, r.claimAt, r.askUntil, r.granted = false, time.Time{}, time.Time{}, time.Now() // as receiveBeats notes the answer
+	r.mu.Unlock()
+	if says(2, 0xe4); !ours() {
+		t.Fatal("the CDJ gave MASTER to us, and we gave it back")
 	}
 }
 
@@ -1766,6 +2015,14 @@ func TestNFSServerStopsServingAVolumeBeingEjected(t *testing.T) {
 	}
 	if _, _, err := c.Fetch(t.Context(), "/C/", "/Music/two.flac", 1<<26); err == nil {
 		t.Fatal("export still serves a stick Engine is ejecting")
+	}
+	// Engine gave up half a minute ago ("Failed to eject"), the stick is still in: the linked players have it again.
+	ago := time.Now().Add(-30 * time.Second)
+	if err := os.Chtimes(EjectingMark(root), ago, ago); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.Fetch(t.Context(), "/C/", "/Music/two.flac", 1<<26); err != nil {
+		t.Fatalf("after an Eject that failed: %v", err)
 	}
 }
 

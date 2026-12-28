@@ -11,7 +11,8 @@
  *   enginex-avdec --check                               exit 0 if stock libav 58/56/3 loads, else 3
  *   enginex-avdec --probe <audio-path>                  print key=value stream metadata to stdout
  *   enginex-avdec --framed <audio-path> [sr=0]          write 40-byte EXA2 header then mono f32le PCM
- *   enginex-avdec --framed-stereo <audio-path> [sr=0]   write 40-byte EXA3 header then L/R f32le PCM
+ *   enginex-avdec --framed-stereo <audio-path> [sr=0]   write 40-byte EXA3 header then L/R f32le PCM (1 ch if mono)
+ *   enginex-avdec --stereo <audio-path> [sr=0]          stream raw stereo f32le PCM interleaved L R (mono duped full-level)
  *   enginex-avdec --slice <audio-path> <start> <count>  write 16-byte EXS1 header then s16le PCM
  *   enginex-avdec --worker                              persistent EXW1 decode worker over stdin/stdout
  *   enginex-avdec <audio-path> [target-sr=22050]        stream raw mono f32le PCM (sr=0 keeps native rate)
@@ -185,6 +186,7 @@ enum {
 
 typedef struct {
     int worker_mode;
+    int dup_mono; /* CLI --stereo on mono source: write (v, v) pairs without swr -3 dB pan law */
     int io_failed;
     char err_msg[512];
     uint8_t *wbuf;
@@ -246,6 +248,25 @@ static int sink_write_header(pcm_sink_t *sink, const uint8_t *hdr, size_t len) {
 static int sink_write_pcm(pcm_sink_t *sink, const void *data, size_t nbytes) {
     if (nbytes == 0) return 0;
     if (!sink->worker_mode) {
+        if (sink->dup_mono) {
+            const float *src = (const float *)data;
+            size_t total = nbytes / sizeof(float);
+            float pair[2 * 1024];
+            size_t i = 0;
+            while (i < total) {
+                size_t chunk = total - i > 1024 ? 1024 : total - i;
+                for (size_t k = 0; k < chunk; k++) {
+                    pair[2 * k] = src[i + k];
+                    pair[2 * k + 1] = src[i + k];
+                }
+                if (fwrite(pair, sizeof(float) * 2U, chunk, stdout) != chunk) {
+                    sink->io_failed = 1;
+                    return -1;
+                }
+                i += chunk;
+            }
+            return 0;
+        }
         if (fwrite(data, 1, nbytes, stdout) != nbytes) {
             sink->io_failed = 1;
             return -1;
@@ -870,6 +891,7 @@ static int decode_audio_request(av_api_t *api, const char *path, int req_target_
     const uint64_t total_frames = total_frames_hint(dur_s, target_sr);
     int out_channels = (stereo_mode && ctx->channels >= 2) ? 2 : 1;
     uint64_t out_layout = (out_channels == 2) ? AV_CH_LAYOUT_STEREO : AV_CH_LAYOUT_MONO;
+    sink->dup_mono = (!sink->worker_mode && !framed_mode && stereo_mode && ctx->channels == 1) ? 1 : 0;
 
     struct SwrContext *swr = NULL;
     int used_swr = (target_sr != ctx->sample_rate);
@@ -1067,7 +1089,7 @@ static int run_worker_mode(av_api_t *api) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: enginex-avdec --check | --probe <path> | --framed <path> [sr=0] | --framed-stereo <path> [sr=0] | --slice <path> <start> <count> | --worker | <path> [sr=22050]\n");
+        fprintf(stderr, "Usage: enginex-avdec --check | --probe <path> | --framed <path> [sr=0] | --framed-stereo <path> [sr=0] | --stereo <path> [sr=0] | --slice <path> <start> <count> | --worker | <path> [sr=22050]\n");
         return 2;
     }
     av_api_t api;
@@ -1097,13 +1119,14 @@ int main(int argc, char **argv) {
         probe_only = 1;
         target_sr = 0;
         path = argv[2];
-    } else if (strcmp(argv[1], "--framed") == 0 || strcmp(argv[1], "--framed-stereo") == 0) {
-        stereo_mode = strcmp(argv[1], "--framed-stereo") == 0;
+    } else if (strcmp(argv[1], "--framed") == 0 || strcmp(argv[1], "--stereo") == 0 ||
+               strcmp(argv[1], "--framed-stereo") == 0) {
         if (argc < 3) {
             fprintf(stderr, "Usage: enginex-avdec %s <audio-path> [target-sr=0]\n", argv[1]);
             return 2;
         }
-        framed_mode = 1;
+        framed_mode = strcmp(argv[1], "--stereo") != 0;
+        stereo_mode = strcmp(argv[1], "--framed") != 0;
         path = argv[2];
         target_sr = 0;
         if (argc >= 4 && parse_target_sr(argv[3], &target_sr) != 0) {

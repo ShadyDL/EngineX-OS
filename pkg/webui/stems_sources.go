@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Cd1s/EngineX-OS/internal/stems"
+	"github.com/Cd1s/EngineX-OS/pkg/providers"
 )
 
 const (
@@ -27,6 +28,9 @@ const (
 	// stemsSourcesGapPerScanTime: a scan that took long (many libraries, a slow stick) is not started again sooner than
 	// this many times its own duration, so a batch of renders cannot keep the deck's CPU busy with listing folders.
 	stemsSourcesGapPerScanTime = 4
+	// streamedStemsMinGap is the least time between two looks at which streamed rows have Stems. That is one short list and one folder, not
+	// every library, so the icon comes a few seconds after a render.
+	streamedStemsMinGap = 3 * time.Second
 	// stemsSourcesScanTimeout bounds one background scan.
 	stemsSourcesScanTimeout = 90 * time.Second
 )
@@ -45,6 +49,8 @@ type stemsSourceCache struct {
 	ready     bool
 	libs      map[string]map[string]string // lower-case library UUID -> track id -> tag
 	origins   map[string]map[string]string // lower-case library UUID -> track id -> "<origin track id> <origin library uuid>" (Desktop exports only)
+	computer  map[string]map[string]bool   // lower-case library UUID -> track ids whose Stems a computer made as a whole file (#548), as the last scan found them
+	internal  string                       // the internal library's UUID in libs
 	builtSig  string                       // signature the cache was built from
 	hasSig    bool
 	scanning  bool
@@ -52,6 +58,13 @@ type stemsSourceCache struct {
 	started   bool
 	lastTook  time.Duration // how long the last finished scan took
 	fails     int           // scans in a row that failed or were incomplete
+
+	// streams: title -> the streamed rows of that title whose Stems exist (streamedStems). It has its own signature and pace.
+	streams     map[string][]streamedRow
+	streamsSig  string
+	streamsRead bool // streams is what streamsSig stands for
+	streamsBusy bool
+	streamsAt   time.Time
 
 	// mem keeps what made a stem file once the render receipts that said so have rolled over. Only the one running
 	// scan touches it (scans never overlap), so it needs no lock of its own.
@@ -62,6 +75,16 @@ type stemsSourceCache struct {
 	sig  func() string
 	now  func() time.Time
 	took func() time.Duration // test hook: how long the scan that just ended took (the real elapsed time when nil)
+
+	rows    func(ctx context.Context) (map[string][]streamedRow, error)
+	rowsSig func() string
+}
+
+// streamedRow is a streamed row whose Stems exist: its id (a gateway row's number, or "tidal-77640617" for a row of Engine's own services) and
+// the internal library's track that has the Stems.
+type streamedRow struct {
+	id    string
+	track int64
 }
 
 // newestStemFiles picks, for every (library, track), the one Stems file in use: rows that name one track unambiguously. When
@@ -123,6 +146,26 @@ func stemsOriginsFromFiles(files []stems.StemFileInfo) map[string]map[string]str
 	return out
 }
 
+// stemsByComputer lists the tracks whose Stems a computer made as a whole file and that lie in our folder (stems_computers.go, #548). Engine looks a drive's
+// Stems through when the drive comes in and learns of others only when it makes them itself, so its rows of these songs have no Stems icon until the drive
+// is plugged in again, although a deck that loads one has its Stems. The screen shows the icon for them. Nothing stale may be in here: a label without a
+// file does no harm, an icon would.
+func stemsByComputer(files []stems.StemFileInfo) map[string]map[string]bool {
+	out := map[string]map[string]bool{}
+	for uuid, tracks := range newestStemFiles(files) {
+		for id, f := range tracks {
+			if !f.Ours || f.Target != stems.TargetComputer || f.SizeBytes <= 0 {
+				continue
+			}
+			if out[uuid] == nil {
+				out[uuid] = map[string]bool{}
+			}
+			out[uuid][strconv.FormatInt(id, 10)] = true
+		}
+	}
+	return out
+}
+
 // stemsSourcesSignature is a cheap fingerprint of what a scan reads: for every
 // library its root plus the mtime and size of its Stems directory entry, and
 // the render-history file. Stat calls only.
@@ -138,7 +181,8 @@ func (s *Server) stemsSourcesSignature() string {
 	for _, lib := range s.stemsLibraries() {
 		b.WriteString(lib.LibRoot)
 		b.WriteByte('|')
-		stat(filepath.Join(lib.LibRoot, "Stems"))
+		stat(stems.Dir(lib.LibRoot, false))
+		stat(stems.Dir(lib.LibRoot, true))
 	}
 	if dir := s.stemsStateDir(); dir != "" {
 		b.WriteString("history|")
@@ -147,6 +191,89 @@ func (s *Server) stemsSourcesSignature() string {
 		stat(filepath.Join(dir, stems.RenderedLogName))
 	}
 	return b.String()
+}
+
+// streamedStemsSignature is the same for streamedStems: the list of streamed tracks and the internal library's Stems folder, where they are.
+func (s *Server) streamedStemsSignature() string {
+	var b strings.Builder
+	for _, p := range []string{s.stemsFile(), filepath.Join(internalLibrary(), "Stems")} {
+		if fi, err := os.Stat(p); err == nil {
+			fmt.Fprintf(&b, "%d:%d;", fi.ModTime().UnixNano(), fi.Size())
+		} else {
+			b.WriteString("-;")
+		}
+	}
+	return b.String()
+}
+
+// streamedStems lists the streamed tracks whose Stems exist, by the title their rows show: a gateway row by its number, a row of Engine's own
+// services by its track ID ("tidal-77640617"). Engine knows nothing of them, so without this a list did not tell which tracks have Stems
+// until one was loaded (#513). NAS rows are left out: their numbers change with the NAS.
+func (s *Server) streamedStems(ctx context.Context) (map[string][]streamedRow, error) {
+	s.stemsMu.Lock()
+	lists := s.loadStemmed()
+	s.stemsMu.Unlock()
+	tracks := map[string][]providers.Track{} // by file
+	for _, list := range lists {
+		for _, e := range list {
+			if isNASTrack(e.Track.Provider, e.Track.ID) {
+				continue
+			}
+			if st, err := statStemmedPath(e.Path); err == nil && st.Mode().IsRegular() {
+				tracks[e.Path] = append(tracks[e.Path], e.Track)
+			}
+		}
+	}
+	if len(tracks) == 0 {
+		return nil, nil
+	}
+	ids, err := internalTrackIDsSettled(ctx, slices.Collect(maps.Keys(tracks))...)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	files, err := os.ReadDir(filepath.Join(internalLibrary(), "Stems"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	done := map[string]bool{}
+	for _, f := range files {
+		if id, rest, ok := strings.Cut(f.Name(), " "); ok && strings.HasSuffix(rest, ".stems") {
+			done[id] = true
+		}
+	}
+	rows, ours := map[string][]streamedRow{}, map[string]int64{}
+	add := func(title, id string, track int64) {
+		title = strings.TrimSpace(title)
+		rows[title] = append(rows[title], streamedRow{id, track})
+	}
+	for p, list := range tracks {
+		id := ids[p]
+		if id == 0 || !done[strconv.FormatInt(id, 10)] {
+			continue
+		}
+		for _, t := range list {
+			if t.Provider == officialProvider {
+				add(t.Title, t.ID, id)
+			} else {
+				ours[trackKey(t)] = id
+			}
+		}
+	}
+	if g := s.tidal; g != nil && len(ours) > 0 {
+		g.mu.Lock()
+		for id, ref := range g.tracks {
+			if track := ours[trackKey(ref.track)]; track != 0 {
+				add(ref.track.Title, strconv.FormatInt(id, 10), track)
+			}
+		}
+		g.mu.Unlock()
+	}
+	for _, list := range rows {
+		slices.SortFunc(list, func(a, b streamedRow) int { return strings.Compare(a.id, b.id) })
+	}
+	return rows, nil
 }
 
 // stemsSourcesScanFn lists every library's Stems and applies the label memory. A library whose rows could not be tied
@@ -225,7 +352,24 @@ func (c *stemsSourceCache) finish(sig string, files []stems.StemFileInfo, err er
 		c.fails++
 		return
 	}
-	next, nextOrigins := stemsSourcesFromFiles(files), stemsOriginsFromFiles(files)
+	next, nextOrigins, computer := stemsSourcesFromFiles(files), stemsOriginsFromFiles(files), stemsByComputer(files)
+	if partial { // the libraries that were not read keep theirs
+		for uuid, ids := range c.computer {
+			if !slices.ContainsFunc(files, func(f stems.StemFileInfo) bool { return strings.EqualFold(strings.TrimSpace(f.LibraryUUID), uuid) }) {
+				computer[uuid] = ids
+			}
+		}
+	}
+	if !maps.EqualFunc(c.computer, computer, maps.Equal[map[string]bool]) {
+		c.computer = computer
+		c.version++
+	}
+	for _, f := range files {
+		if u := strings.ToLower(strings.TrimSpace(f.LibraryUUID)); u != "" && f.DriveKind == "internal" {
+			c.internal = u
+			break
+		}
+	}
 	switch {
 	case partial:
 		next = mergeSourceMaps(c.libs, next, files)
@@ -244,6 +388,33 @@ func (c *stemsSourceCache) finish(sig string, files []stems.StemFileInfo, err er
 		c.version++
 	}
 	c.libs, c.origins, c.ready = next, nextOrigins, true
+}
+
+// maybeStreams looks again at which streamed rows have Stems when their signature changed, one look at a time. After a failure (Engine holds
+// its library) the rows known so far stay, and the next poll tries again.
+func (c *stemsSourceCache) maybeStreams(sig string, now time.Time, read func(context.Context) (map[string][]streamedRow, error)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.streamsBusy || c.streamsRead && c.streamsSig == sig || !c.streamsAt.IsZero() && now.Sub(c.streamsAt) < streamedStemsMinGap {
+		return
+	}
+	c.streamsBusy, c.streamsAt = true, now
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), stemsSourcesScanTimeout)
+		defer cancel()
+		rows, err := read(ctx)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.streamsBusy, c.streamsRead = false, err == nil
+		if err != nil {
+			return
+		}
+		c.streamsSig = sig
+		if !maps.EqualFunc(c.streams, rows, slices.Equal[[]streamedRow]) {
+			c.streams = rows
+			c.version++
+		}
+	}()
 }
 
 // mergeSourceMaps overlays a partial scan's maps on the old ones: a library the scan read (any row names its UUID, even one
@@ -301,7 +472,7 @@ func (s *Server) stemsSources(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c := &s.stemsSrc
-	sigFn, nowFn, scanFn := c.sig, c.now, c.scan
+	sigFn, nowFn, scanFn, rowsFn, rowsSigFn := c.sig, c.now, c.scan, c.rows, c.rowsSig
 	if sigFn == nil {
 		sigFn = s.stemsSourcesSignature
 	}
@@ -311,6 +482,13 @@ func (s *Server) stemsSources(w http.ResponseWriter, r *http.Request) {
 	if scanFn == nil {
 		scanFn = s.stemsSourcesScanFn
 	}
+	if rowsFn == nil {
+		rowsFn = s.streamedStems
+	}
+	if rowsSigFn == nil {
+		rowsSigFn = s.streamedStemsSignature
+	}
+	c.maybeStreams(rowsSigFn(), nowFn(), rowsFn)
 	c.maybeScan(sigFn(), nowFn(), func(sig string, _ time.Time) {
 		ctx, cancel := context.WithTimeout(context.Background(), stemsSourcesScanTimeout)
 		defer cancel()
@@ -328,7 +506,14 @@ func (s *Server) stemsSources(w http.ResponseWriter, r *http.Request) {
 		c.epoch = newStemsSourcesEpoch()
 	}
 	version, epoch, ready := c.version, c.epoch, c.ready
-	libs, origins := c.libs, c.origins
+	libs, origins, computer := c.libs, c.origins, c.computer
+	streams := map[string]map[string]string{} // title -> row id -> what made its Stems, as for the library's rows; "" while that is not known
+	for title, rows := range c.streams {
+		streams[title] = map[string]string{}
+		for _, r := range rows {
+			streams[title][r.id] = libs[c.internal][strconv.FormatInt(r.track, 10)]
+		}
+	}
 	c.mu.Unlock() // the map is replaced, never mutated, so sharing it is safe
 	q := r.URL.Query()
 	if since, err := strconv.Atoi(q.Get("since")); err == nil && ready && since == version && (!q.Has("epoch") || q.Get("epoch") == epoch) {
@@ -342,5 +527,5 @@ func (s *Server) stemsSources(w http.ResponseWriter, r *http.Request) {
 		origins = map[string]map[string]string{}
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	respond(w, map[string]any{"version": version, "epoch": epoch, "ready": ready, "libraries": libs, "origins": origins})
+	respond(w, map[string]any{"version": version, "epoch": epoch, "ready": ready, "libraries": libs, "origins": origins, "streams": streams, "computer": computer})
 }

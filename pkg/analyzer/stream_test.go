@@ -359,3 +359,70 @@ func TestAnalyzeStreamSkipWaveformMatchesOverviewAndBandPeaks(t *testing.T) {
 		t.Fatalf("PerformanceBlobsRaw diverged between SkipWaveform=true and false")
 	}
 }
+
+func TestOpenFFmpegStreamReportsMonoChannels(t *testing.T) {
+	const sr = 48000
+	const frames = 2400
+	pcmBytes := make([]byte, frames*4)
+	for i := 0; i < frames; i++ {
+		binary.LittleEndian.PutUint32(pcmBytes[i*4:], math.Float32bits(0.25))
+	}
+
+	for _, tc := range []struct {
+		name     string
+		targetSR int
+		probe    string
+	}{
+		{name: "stereo_ffprobe", probe: "sample_rate=48000\nchannels=2\ncodec_name=aac\nduration=0.05\n"},
+		{name: "multichannel_ffprobe", probe: "sample_rate=48000\nchannels=6\ncodec_name=flac\nduration=0.05\n"},
+		{name: "default_without_ffprobe", targetSR: sr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("PATH", dir)
+			pcmPath := filepath.Join(dir, "mono.f32le")
+			if err := os.WriteFile(pcmPath, pcmBytes, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			argsLog := filepath.Join(dir, "args.txt")
+			helperScript(t, filepath.Join(dir, "ffmpeg"), "printf '%s\\n' \"$@\" > \""+argsLog+"\"\nexec /bin/cat \""+pcmPath+"\"")
+			if tc.probe != "" {
+				helperScript(t, filepath.Join(dir, "ffprobe"), "printf '"+tc.probe+"'")
+			}
+			audioPath := filepath.Join(dir, "stereo.m4a")
+			if err := os.WriteFile(audioPath, []byte("stub"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			s, err := OpenFFmpegStream(audioPath, tc.targetSR, nil)
+			if err != nil {
+				t.Fatalf("OpenFFmpegStream: %v", err)
+			}
+			defer s.Close()
+
+			meta := s.Meta()
+			if meta.SampleRate != sr || meta.Channels != 1 || meta.Decoder != "ffmpeg" {
+				t.Fatalf("Meta() = %+v, want sr=%d channels=1 decoder=ffmpeg", meta, sr)
+			}
+			buf := make([]float32, frames+64)
+			var got int
+			for {
+				n, rerr := s.ReadMono(buf[got:])
+				got += n
+				if rerr != nil {
+					break
+				}
+			}
+			if got != frames {
+				t.Fatalf("decoded %d mono samples, want %d", got, frames)
+			}
+			rawArgs, err := os.ReadFile(argsLog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(rawArgs), "\n-ac\n1\n") {
+				t.Fatalf("ffmpeg args missing -ac 1: %q", string(rawArgs))
+			}
+		})
+	}
+}

@@ -42,6 +42,7 @@ func (l *deckLoadLibraryAnalyzer) PrepareExisting(ctx context.Context, path stri
 // analysis slot, and a track in progress pauses in its throttle tick. Both used to run beside the load on the same
 // guarded core.
 func TestLibraryAnalysisPausesWhileADeckLoadHoldsTheSlot(t *testing.T) {
+	noOtherTestsDecks(t)
 	root := t.TempDir()
 	for _, name := range []string{"a.wav", "b.wav"} {
 		p := filepath.Join(root, "Music", name)

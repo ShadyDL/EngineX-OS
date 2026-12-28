@@ -11,6 +11,7 @@ htdemucs neural model instead on CUDA, Apple mps or CPU, in overlapping
 chunks; melody is the remainder there too, so the wire protocol is unchanged.
 """
 import importlib.util
+import inspect
 import argparse
 import ctypes
 import io
@@ -111,6 +112,7 @@ class ReadAhead(Input):
         super().__init__(stream)
         self._cond = threading.Condition()
         self._chunks, self._queued, self._eof, self._limit = deque(), 0, False, limit
+        self._error = None
         threading.Thread(target=self._pump, daemon=True).start()
 
     def _pump(self):
@@ -125,11 +127,13 @@ class ReadAhead(Input):
                     self._cond.notify_all()
                     while self._queued >= self._limit:
                         self._cond.wait()
-        except (OSError, ValueError):
-            pass
-        with self._cond:
-            self._eof = True
-            self._cond.notify_all()
+        except Exception as exc:
+            with self._cond:
+                self._error = exc
+        finally:
+            with self._cond:
+                self._eof = True
+                self._cond.notify_all()
 
     def _fill(self):
         if self.pos:
@@ -139,6 +143,9 @@ class ReadAhead(Input):
             while not self._chunks and not self._eof:
                 self._cond.wait()
             if not self._chunks:
+                # Deliver all buffered input first, just as a plain Input would.
+                if self._error is not None:
+                    raise self._error
                 return False
             while self._chunks:
                 self.buf += self._chunks.popleft()
@@ -326,7 +333,12 @@ def _module_available(name):
 
 
 def preferred_engine():
-    name = os.environ.get('STEMS_DEMUCS_ENGINE', '').strip().lower() or 'auto'
+    name = os.environ.get('STEMS_DEMUCS_ENGINE', '').strip().lower()
+    if not name:
+        legacy = os.environ.get('STEMS_MLX', '').strip().lower()
+        if legacy in ('0', 'false', 'off', 'no'):
+            return 'torch'
+        return 'auto'
     if name in ('0', 'false', 'off', 'no'):
         name = 'torch'
     if name not in ('auto', 'mlx', 'torch'):
@@ -400,6 +412,34 @@ def resolve_backend(name):
 
 
 _model = None
+_model_name = None
+
+# #507: the separator model. Standard is htdemucs; High is htdemucs_ft, Demucs' fine-tuned bag of four models (cleaner
+# stems, about four times the work per window). enginex-stemsd sets STEMS_DEMUCS_MODEL for each render from what the deck
+# asked for; a worker run on its own may set it too. Anything else is Standard.
+DEMUCS_MODELS = ('htdemucs', 'htdemucs_ft')
+QUALITY_MODELS = {'standard': 'htdemucs', 'high': 'htdemucs_ft'}
+
+
+def demucs_model():
+    name = os.environ.get('STEMS_DEMUCS_MODEL', '').strip()
+    if not name:
+        return 'htdemucs'
+    if name not in DEMUCS_MODELS:
+        print('STEMS_DEMUCS_MODEL=%s is not one of %s; using htdemucs' % (name, ', '.join(DEMUCS_MODELS)), file=sys.stderr)
+        return 'htdemucs'
+    return name
+
+
+def demucs_shifts_for(model_name):
+    """Random-shift passes. 0 is allowed (#507): one shift has nothing to average with, so it adds time and
+    randomness but no quality. htdemucs keeps its default of 1; the four-model bag defaults to 0 (repeatable,
+    about half the time on demucs-mlx)."""
+    return _env_int('STEMS_DEMUCS_SHIFTS', 0 if model_name == 'htdemucs_ft' else 1, 0, 5)
+
+
+def is_model_bag(model):
+    return bool(getattr(model, 'models', None))
 
 
 def _env_float(name, default, minimum, maximum):
@@ -483,23 +523,65 @@ def peak_memory():
     return ', peak memory %.1f GB%s' % (rss / 2**30, ', mps %.1f GB' % (mps / 2**30) if mps else '')
 
 
-def cached_htdemucs(get_model):
+def cached_htdemucs(get_model, name='htdemucs'):
     """#197 round 3: htdemucs from the local Hugging Face cache without asking the hub (demucs 4.1 fetches its
     weights there; every render used to ask online and log an unauthenticated-request warning). A missing or
-    partial cache, or an older demucs without the hub, loads as before."""
+    partial cache, or an older demucs without the hub, loads as before. `name` is htdemucs or htdemucs_ft (#507)."""
     try:
         from huggingface_hub import constants
     except ImportError:
-        return get_model('htdemucs')
+        return get_model(name)
     online = constants.HF_HUB_OFFLINE
     constants.HF_HUB_OFFLINE = True
     try:
-        return get_model('htdemucs')
+        return get_model(name)
     except Exception:
         pass
     finally:
         constants.HF_HUB_OFFLINE = online
-    return get_model('htdemucs')
+    return get_model(name)
+
+
+def offline_model_available(name):
+    """#507: True when `name`'s weights load from this computer's caches alone, with every download refused
+    (Hugging Face offline, torch.hub's downloader replaced). enginex-stemsd offers High only then, so a render
+    never starts by fetching four checkpoints. Runs in a probe process of its own."""
+    os.environ['HF_HUB_OFFLINE'] = '1'
+    refused = []
+
+    def refuse(*_args, **_kwargs):
+        refused.append(name)
+        raise OSError('download refused: %s is not installed' % name)
+    try:
+        try:  # demucs and a demucs-mlx conversion both fetch through torch.hub
+            import torch.hub
+            torch.hub.download_url_to_file = refuse
+        except ImportError:
+            pass
+        if available_engine() == 'mlx':
+            from demucs_mlx.api import Separator as MLXSeparator
+            MLXSeparator(model=name, shifts=0, overlap=0.1, split=True, progress=False)
+            return True
+        from demucs.pretrained import get_model
+        cached_htdemucs(get_model, name)
+        return True
+    except Exception as exc:
+        # demucs-mlx words our own refusal as "Restricted Demucs checkpoint load failed", which reads like a conversion that
+        # broke (#507): say what is missing and how to get it.
+        if refused or 'downloading is disabled' in str(exc):
+            print('%s is not installed on this computer (download refused by this check), so decks get Standard Stems quality. To add High, start the worker '
+                  'once with --high-quality (-HighQuality on Windows): it downloads the model.' % name, file=sys.stderr)
+        else:
+            cause = exc.__cause__ or exc
+            print('%s is not available offline: %s' % (name, (str(cause).splitlines() or [''])[0]), file=sys.stderr)
+        return False
+
+
+def available_qualities():
+    """Stems qualities this worker can render now: always standard; high when htdemucs_ft is installed."""
+    if available_engine() is None:
+        return ['standard']
+    return ['standard', 'high'] if offline_model_available(QUALITY_MODELS['high']) else ['standard']
 
 
 def model_segment(model):
@@ -533,40 +615,102 @@ def _resample_np(x, src_rate, dst_rate):
     return resample_poly(x, dst_rate // g, src_rate // g, axis=-1).astype(np.float32, copy=False)
 
 
-def load_demucs_mlx():
+def _mlx_attention_precision():
+    # demucs-mlx defaults attention layers to fp16; default to fp32 for PyTorch parity
+    # (set STEMS_MLX_ATTN=fp16 for faster fp16 attention or STEMS_MLX_ATTN=default for library default).
+    raw = os.environ.get('STEMS_MLX_ATTN', 'fp32').strip().lower()
+    return raw if raw in ('fp32', 'fp16') else None
+
+
+def _mlx_stem_array(value, channels):
+    a = np.asarray(value, dtype=np.float32)
+    while a.ndim > 2:
+        a = a[0]
+    if a.ndim == 2 and a.shape[0] != channels and a.shape[-1] == channels:
+        a = a.T
+    return a
+
+
+def _graphics_gave_up(exc):
+    """macOS ends a job of the graphics chip that takes too long: "[METAL] Command buffer execution failed: Caused GPU Timeout Error"."""
+    text = str(exc).lower()
+    return 'timeout' in text and ('metal' in text or 'gpu' in text)
+
+
+def load_demucs_mlx(allow_torch_fallback=None):
     """Pure open-source Apple Silicon MLX htdemucs separator (demucs-mlx)."""
-    global _model
+    global _model, _model_name
     from demucs_mlx.api import Separator as MLXSeparator
+    name = demucs_model()
     demucs_overlap = _env_float('STEMS_DEMUCS_OVERLAP', 0.25, 0.0, 0.5)
-    demucs_shifts = _env_int('STEMS_DEMUCS_SHIFTS', 1, 1, 5)
-    if _model is None or not isinstance(_model, MLXSeparator):
-        _model = MLXSeparator(model='htdemucs', shifts=demucs_shifts,
-                              overlap=demucs_overlap, split=False, progress=False)
+    shifts = demucs_shifts_for(name)
+    if _model is None or not isinstance(_model, MLXSeparator) or _model_name != name:
+        kwargs = dict(model=name, shifts=shifts,
+                      overlap=demucs_overlap, split=False, progress=False)
+        attn = _mlx_attention_precision()
+        if attn is not None:
+            try:
+                if 'attention_precision' in inspect.signature(MLXSeparator.__init__).parameters:
+                    kwargs['attention_precision'] = attn
+            except (TypeError, ValueError):
+                pass
+        _model = MLXSeparator(**kwargs)
+        _model_name = name
     sep = _model
     load_demucs.device = 'mlx'
+    load_demucs.model = name
     seg_samples = int(model_segment(sep.model) * sep.samplerate)
+    # #507: a model bag always splits. Unsplit, each 7 s window became one long Metal job per model; on an 8 GB M1
+    # macOS stopped it with a GPU timeout, and it was far slower (44 s against 3.2 s per window, measured by the reporter).
+    always_split = is_model_bag(sep.model)
+    if allow_torch_fallback is None:
+        allow_torch_fallback = preferred_engine() == 'auto' and torch_demucs_available()
+    fallback = {'torch': None, 'short': False}
 
     def separate(x, rate):
+        global _model
+        if fallback['torch'] is not None:
+            return fallback['torch'](x, rate)
         channels, n = x.shape
-        mix = np.ascontiguousarray(x, dtype=np.float32)
-        if channels == 1:
-            mix = np.repeat(mix, 2, axis=0)
-        rate = int(round(rate))
-        if rate != sep.samplerate:
-            mix = _resample_np(mix, rate, sep.samplerate)
-        use_split = _demucs_needs_split(mix.shape[-1], seg_samples, sep.samplerate, demucs_shifts)
-        if sep.split != use_split:
-            sep.update_parameter(split=use_split)
-        _, stems = sep.separate_tensor(mix)
-        y = np.stack([np.asarray(stems[s], dtype=np.float32) for s in ('vocals', 'bass', 'drums')])
-        if rate != sep.samplerate:
-            y = _resample_np(y, sep.samplerate, rate)
-        y = y[..., :n]
+        try:
+            try:
+                y = on_graphics(x, rate)
+            except Exception as exc:
+                # A Mac that is busy with something else is late once; the song is fine (GitHub's rented Mac left one out, 2026-12-25).
+                if fallback['short'] or not _graphics_gave_up(exc):
+                    raise
+                print('The graphics chip took too long. Once more, in shorter pieces from here on.', file=sys.stderr, flush=True)
+                fallback['short'] = True
+                y = on_graphics(x, rate)
+        except Exception as exc:
+            if not allow_torch_fallback:
+                raise
+            print('demucs-mlx failed (%s); using PyTorch' % (str(exc).splitlines() or [''])[0], file=sys.stderr)
+            _model = None
+            fallback['torch'] = _load_demucs_torch()
+            return fallback['torch'](x, rate)
         if y.shape[-1] < n:
             y = np.pad(y, ((0, 0), (0, 0), (0, n - y.shape[-1])))
         if channels == 1:
             y = y.mean(axis=1, keepdims=True)
         return np.concatenate((y, (x - y.sum(axis=0))[None]))
+
+    def on_graphics(x, rate):
+        channels, n = x.shape
+        mix = np.ascontiguousarray(x, dtype=np.float32)
+        if channels == 1:
+            mix = np.repeat(mix, 2, axis=0)
+        rate_i = int(round(rate))
+        if rate_i != sep.samplerate:
+            mix = _resample_np(mix, rate_i, sep.samplerate)
+        use_split = always_split or fallback['short'] or _demucs_needs_split(mix.shape[-1], seg_samples, sep.samplerate, shifts)
+        if sep.split != use_split:
+            sep.update_parameter(split=use_split)
+        _, stems = sep.separate_tensor(mix)
+        y = np.stack([_mlx_stem_array(stems[s], 2) for s in ('vocals', 'bass', 'drums')])
+        if rate_i != sep.samplerate:
+            y = _resample_np(y, sep.samplerate, rate_i)
+        return y[..., :n]
 
     return separate
 
@@ -585,17 +729,8 @@ def _use_cuda_fp16(torch, device):
         return False
 
 
-def load_demucs():
-    """Returns separate(x (channels, n) float32, rate) -> (4, channels, n)."""
-    global _model
-    if available_engine() == 'mlx':
-        try:
-            return load_demucs_mlx()
-        except Exception as exc:
-            if preferred_engine() != 'auto' or not torch_demucs_available():
-                raise
-            _model = None
-            print('demucs-mlx unavailable, falling back to PyTorch: %s' % exc, file=sys.stderr)
+def _load_demucs_torch():
+    global _model, _model_name
     os.environ.setdefault('PYTORCH_ENABLE_MPS_FALLBACK', '1')
     import torch
     from demucs.apply import apply_model
@@ -603,16 +738,19 @@ def load_demucs():
     from julius import resample_frac
     device = pick_device(torch)
     configure_torch_threads(torch)
-    if _model is None:
-        _model = cached_htdemucs(get_model).to(device).eval()
+    name = demucs_model()
+    if _model is None or not hasattr(_model, 'sources') or _model_name != name:
+        _model = cached_htdemucs(get_model, name).to(device).eval()
+        _model_name = name
     use_fp16 = _use_cuda_fp16(torch, device)
     load_demucs.device = 'cuda-fp16' if use_fp16 else device
+    load_demucs.model = name
     model = _model
     order = [model.sources.index(s) for s in ('vocals', 'bass', 'drums')]
     seg_samples = int(model_segment(model) * model.samplerate)
     default_overlap = 0.1 if device == 'cpu' else 0.25
     demucs_overlap = _env_float('STEMS_DEMUCS_OVERLAP', default_overlap, 0.0, 0.5)
-    demucs_shifts = _env_int('STEMS_DEMUCS_SHIFTS', 1, 1, 5)
+    demucs_shifts = demucs_shifts_for(name)
 
     def separate(x, rate):
         channels, n = x.shape
@@ -648,6 +786,20 @@ def load_demucs():
         # Canonical order; melody is the remainder so the stems sum to the input.
         return np.concatenate((y, (x - y.sum(axis=0))[None]))
     return separate
+
+
+def load_demucs():
+    """Returns separate(x (channels, n) float32, rate) -> (4, channels, n)."""
+    global _model
+    if available_engine() == 'mlx':
+        try:
+            return load_demucs_mlx()
+        except Exception as exc:
+            if preferred_engine() != 'auto' or not torch_demucs_available():
+                raise
+            _model = None
+            print('demucs-mlx unavailable, falling back to PyTorch: %s' % exc, file=sys.stderr)
+    return _load_demucs_torch()
 
 
 class DemucsSeparator:
@@ -1300,7 +1452,6 @@ def serve_engine_native(native_bin, src, dst, hv=None, pv=None):
         # The exit status is kept: only a status that is our own TERM/KILL ending the child (a negative one, or one
         # still unknown after the waits) counts as success. A positive status the child reports itself, even
         # from its TERM handler, is its own failure (107 round 2).
-        reap_signals = (-signal.SIGTERM, -signal.SIGKILL)
         try:
             rc = proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
@@ -1313,6 +1464,9 @@ def serve_engine_native(native_bin, src, dst, hv=None, pv=None):
                     rc = proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     rc = None
+            # Windows has no SIGKILL and reports positive process exit codes.
+            # Only forgive actual POSIX signal statuses after our bounded reap.
+            reap_signals = (-signal.SIGTERM, -signal.SIGKILL) if os.name == 'posix' else ()
             if rc is None or rc in reap_signals:
                 rc = 0
         if rc != 0:
@@ -1392,6 +1546,8 @@ def serve(src, dst, backend='hpss'):
     if backend == 'htdemucs':
         separator = timed('model', DemucsSeparator, channels, sample_rate)
         device = getattr(load_demucs, 'device', '?')
+        # #507: the model goes into the timing line, so a receipt and a log say which quality made the Stems.
+        device = '%s, model %s' % (device, getattr(load_demucs, 'model', 'htdemucs'))
     else:
         separator, device = Separator(channels, sample_rate), 'hpss'
     queued = np.empty((4, channels, 0), np.float32)
@@ -1418,19 +1574,23 @@ def serve(src, dst, backend='hpss'):
     if encoder:
         record(encoder.session())  # before the first stems: the deck knows at once that packets will come
 
+    def encoded_packets(chunk):
+        nonlocal encoder
+        try:
+            yield from (encoder.finish() if chunk is None else encoder.encode(chunk))
+        except Exception as e:  # the deck then encodes the rest itself
+            print('AAC packets for the deck stopped: %s' % e, file=sys.stderr)
+            encoder = None
+            yield struct.pack('<cBHIQ', b'E', 0, 0, 0, 0)
+
     def encode(chunk):
         """Engine's encode of one reply's stems (chunk None: the tail and the end message)."""
-        nonlocal encoder
         if encoder is None:
             return
         t = time.monotonic()
-        try:
-            for m in (encoder.finish() if chunk is None else encoder.encode(chunk)):
-                record(m)
-        except Exception as e:  # the deck then encodes the rest itself
-            print('AAC packets for the deck stopped: %s' % e, file=sys.stderr)
-            record(struct.pack('<cBHIQ', b'E', 0, 0, 0, 0))
-            encoder = None
+        # A codec error can fall back to PCM. A failed transport cannot.
+        for message in encoded_packets(chunk):
+            record(message)
         clock['encode'] += time.monotonic() - t
 
     def write_reply_bytes(chunk, omit_pcm):
@@ -1449,22 +1609,53 @@ def serve(src, dst, backend='hpss'):
     # on CPU-only hosts inline stays the default unless STEMS_ENCODE_THREAD is set explicitly.
     jobs = queue.Queue(maxsize=256)
 
+    encoder_error = None
+    failed = threading.Event()
+
     def encoding():
+        nonlocal encoder_error
+        try:
+            while True:
+                item = jobs.get()
+                try:
+                    if item is None:
+                        encode(None)
+                        return
+                    mode, chunk = item
+                    if mode == 'barrier':
+                        chunk.set()
+                    elif mode == 'zero':
+                        write_reply_bytes(chunk, False)
+                    else:
+                        encode(chunk)
+                        if mode == 'nopcm':
+                            write_reply_bytes(chunk, encoder is not None)
+                finally:
+                    jobs.task_done()
+        except BaseException as exc:
+            encoder_error = exc
+            failed.set()
+
+    def check_encoder():
+        if failed.is_set():
+            raise encoder_error
+
+    def submit(item):
         while True:
-            item = jobs.get()
+            check_encoder()
             try:
-                if item is None:
-                    encode(None)
-                    return
-                mode, chunk = item
-                if mode == 'zero':
-                    write_reply_bytes(chunk, False)
-                    continue
-                encode(chunk)
-                if mode == 'nopcm':
-                    write_reply_bytes(chunk, encoder is not None)
-            finally:
-                jobs.task_done()
+                jobs.put(item, timeout=0.1)
+                return
+            except queue.Full:
+                pass
+
+    def wait_for_packets():
+        # A FIFO marker waits only for work submitted so far. Unlike Queue.join,
+        # it also lets us observe the encoder dying with unprocessed jobs.
+        done = threading.Event()
+        submit(('barrier', done))
+        while not done.wait(0.1):
+            check_encoder()
 
     env_thread = os.environ.get('STEMS_ENCODE_THREAD')
     if env_thread is not None and env_thread.strip():
@@ -1484,12 +1675,13 @@ def serve(src, dst, backend='hpss'):
 
     def reply(frames):
         nonlocal queued, sent_frames, pcm_omitted, pcm_omitted_at, win_flushed
+        check_encoder()
         chunk = queued[:, :, :frames]
         queued = queued[:, :, frames:]
         n = chunk.shape[-1]
         if n == 0:
             if pcm_omitted and encoder_thread and encoder_thread.is_alive():
-                jobs.put(('zero', chunk))
+                submit(('zero', chunk))
                 return
             write_reply_bytes(chunk, False)
             if not encoder_thread:
@@ -1499,11 +1691,11 @@ def serve(src, dst, backend='hpss'):
             return
         if win_tracker is not None and not pcm_omitted and win_tracker.win_end is not None:
             if encoder_thread and not win_flushed and sent_frames >= win_tracker.win_end:
-                jobs.join()  # flush check-window AAC packets 1s before pcm_stop so the deck verifies early
+                wait_for_packets()  # flush check-window AAC packets 1s before pcm_stop so the deck verifies early
                 win_flushed = True
             if win_tracker.pcm_stop is not None and sent_frames >= win_tracker.pcm_stop:
                 if encoder_thread:
-                    jobs.join()  # ensure packets through win_end are flushed before switching to pcm=0
+                    wait_for_packets()  # ensure packets through win_end are flushed before switching to pcm=0
                 with lock:
                     last_end = encoder_last_end[0]
                 if encoder is not None and win_tracker.can_omit_pcm(sent_frames, last_end):
@@ -1511,7 +1703,7 @@ def serve(src, dst, backend='hpss'):
                     pcm_omitted_at = sent_frames / sample_rate
         if pcm_omitted:
             if encoder_thread:
-                jobs.put(('nopcm', chunk))
+                submit(('nopcm', chunk))
             else:
                 encode(chunk)
                 write_reply_bytes(chunk, encoder is not None)
@@ -1525,7 +1717,7 @@ def serve(src, dst, backend='hpss'):
         write_reply_bytes(chunk, False)
         if encoder:
             if encoder_thread:
-                jobs.put(('pcm', chunk))
+                submit(('pcm', chunk))
             else:
                 encode(chunk)
         if not encoder_thread:
@@ -1571,8 +1763,9 @@ def serve(src, dst, backend='hpss'):
             while queued.shape[-1]:
                 reply(max_block)
             if encoder_thread:
-                jobs.put(None)  # the tail and the end message, after every packet
+                submit(None)  # the tail and the end message, after every packet
                 encoder_thread.join()
+                check_encoder()
             else:
                 encode(None)
             reply(0)
@@ -1753,6 +1946,8 @@ def _segment_main(args):
             else:
                 if args.backend == 'hpss' or resolve_backend(args.backend) != 'htdemucs':
                     raise ValueError('segment server requires external neural or official compute, not hpss')
+                # #507: live seeks stay real time: always the standard model, whatever a render was asked for.
+                os.environ['STEMS_DEMUCS_MODEL'] = 'htdemucs'
                 separate = load_demucs()  # Includes MLX selection and PyTorch fallback.
                 packed = 3
             serve_segments(sys.stdin.buffer, dst, separate, packed)
@@ -1786,6 +1981,8 @@ def main():
                         help='HTDemucs implementation; overrides STEMS_DEMUCS_ENGINE')
     parser.add_argument('--print-engine', action='store_true', help='print the available HTDemucs engine and exit')
     parser.add_argument('--print-backend', action='store_true', help='print hpss or htdemucs and exit')
+    parser.add_argument('--print-qualities', action='store_true',
+                        help='print the Stems qualities this computer can render now (standard[,high]) and exit; never downloads')
     parser.add_argument('--torch-index', metavar='CAPS',
                         help="print the PyTorch CUDA wheel indexes for nvidia-smi's compute_cap output and exit")
     parser.add_argument('--cuda-check', action='store_true',
@@ -1830,6 +2027,9 @@ def main():
         backend = resolve_backend(args.backend)
         if args.print_backend:
             print(backend)
+            return 0
+        if args.print_qualities:
+            print(','.join(available_qualities() if backend == 'htdemucs' else ['standard']))
             return 0
         serve(ReadAhead(sys.stdin.buffer), sys.stdout.buffer, backend)
     except (ValueError, KeyError, BrokenPipeError, OSError) as exc:

@@ -17,6 +17,7 @@ BUILD_PACKS = ROOT / "tools/ui-mod/build_packs.py"
 
 sys.path.insert(0, str(ROOT / "tools/az01-packer"))
 import legacy_names as legacy
+import packs_once
 
 SPEC = importlib.util.spec_from_file_location("ui_mod_build_packs", BUILD_PACKS)
 bp = importlib.util.module_from_spec(SPEC)
@@ -721,7 +722,7 @@ for (const role of ['13', '24', '1', '2']) {{
         rows = bp.load_dict()
         with tempfile.TemporaryDirectory(prefix="show-linked-player-") as tmp:
             out = Path(tmp) / "packs"
-            subprocess.run(
+            packs_once.run(
                 ["python3", str(BUILD_PACKS), "--qrc", str(QRC), "--out", str(out)],
                 check=True,
                 capture_output=True,

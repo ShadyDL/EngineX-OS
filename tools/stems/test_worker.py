@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 import numpy as np
@@ -526,8 +527,10 @@ class WorkerTests(unittest.TestCase):
             self.assertTrue(Input(FakePipe()).waiting())
 
     def test_run_home_worker_tunnel_requires_token_file(self):
-        # --with-tunnel without enginex-relay must never launch enginex-stemsd with
-        # an empty -token-file behind a loopback Quick Tunnel proxy (BH-GF2-14).
+        # --with-tunnel without enginex-relay must never lead the internet to a door
+        # without a password (BH-GF2-14). The script starts no tunnel of its own any
+        # more: enginex-stemsd opens it, to a door that asks for the password
+        # (internal/stemsd, TestAUnitSomewhereElseReachesTheComputerWithThePasswordOnly).
         script = Path(__file__).with_name('run-home-worker.sh')
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -543,7 +546,7 @@ class WorkerTests(unittest.TestCase):
             stemsd.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{args_file}"\n')
             stemsd.chmod(0o755)
             cf = bin_dir / 'cloudflared'
-            cf.write_text('#!/bin/sh\nsleep 1\n')
+            cf.write_text(f'#!/bin/sh\ntouch "{root}/a-tunnel-without-a-door"\nsleep 1\n')
             cf.chmod(0o755)
 
             env = dict(os.environ)
@@ -554,11 +557,22 @@ class WorkerTests(unittest.TestCase):
             env['PATH'] = f"{bin_dir}:/usr/bin:/bin"
 
             res = subprocess.run(['/bin/sh', str(script), '--with-tunnel', 'hpss'],
-                                 env=env, capture_output=True, text=True, timeout=10)
+                                 env=env, capture_output=True, text=True, timeout=180)  # it installs the packages: the network's time, not ours
             self.assertEqual(res.returncode, 0, res.stderr)
             argv = args_file.read_text().splitlines()
-            idx = argv.index('-token-file')
-            tok_path = argv[idx + 1]
+            self.assertEqual(argv[argv.index('-tunnel') + 1], str(home), 'the folder of the password')
+            time.sleep(0.5)
+            self.assertFalse((root / 'a-tunnel-without-a-door').exists(), 'the script opened a tunnel to the door that needs no password')
+            relay = bin_dir / 'enginex-relay'
+            relay.write_text('#!/bin/sh\nsleep 1\n')
+            relay.chmod(0o755)
+            env['ENGINEX_RELAY'] = str(relay)
+            res = subprocess.run(['/bin/sh', str(script), '--with-tunnel', 'hpss'],
+                                 env=env, capture_output=True, text=True, timeout=180)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            argv = args_file.read_text().splitlines()
+            self.assertNotIn('-tunnel', argv)
+            tok_path = argv[argv.index('-token-file') + 1]
             self.assertNotEqual(tok_path, '', 'run-home-worker.sh --with-tunnel passed empty -token-file')
             self.assertGreaterEqual(len(Path(tok_path).read_text().strip()), 24)
 

@@ -127,18 +127,19 @@ func TestColorFXPerSweepSettings(t *testing.T) {
 // Players have no channel knob: per_sweep is refused there.
 func TestColorFXPerSweepRefusedOnPlayers(t *testing.T) {
 	dir := t.TempDir()
-	s := New(Config{UIDir: dir, StateDir: t.TempDir()}, nil)
-	defer s.Close()
-	s.board = "SC6000"
-	w := httptest.NewRecorder()
-	s.uiUpdate(w, httptest.NewRequest("POST", "/api/ui?colorFxSlot=per_sweep", nil))
-	if w.Code != http.StatusBadRequest {
+	// New reads the board once and starts goroutines that read it: each model gets its own server.
+	perSweep := func(dt string) *httptest.ResponseRecorder {
+		bjBoard(t, dt)
+		s := New(Config{UIDir: dir, StateDir: t.TempDir()}, nil)
+		defer s.Close()
+		w := httptest.NewRecorder()
+		s.uiUpdate(w, httptest.NewRequest("POST", "/api/ui?colorFxSlot=per_sweep", nil))
+		return w
+	}
+	if w := perSweep("jp13"); w.Code != http.StatusBadRequest {
 		t.Fatalf("player accepted per_sweep: %d", w.Code)
 	}
-	s.board = "SCLIVE4"
-	w = httptest.NewRecorder()
-	s.uiUpdate(w, httptest.NewRequest("POST", "/api/ui?colorFxSlot=per_sweep", nil))
-	if w.Code != http.StatusOK {
+	if w := perSweep("jp21"); w.Code != http.StatusOK {
 		t.Fatalf("all-in-one refused per_sweep: %d %s", w.Code, w.Body)
 	}
 }
@@ -262,9 +263,12 @@ func TestConsoleColorFXButtonsPerBoard(t *testing.T) {
 		}
 	}
 	// A saved value of a button the board lacks is still accepted (an existing config is never refused).
-	for _, board := range []string{"PRIME4G2", "SYSTEMONE", "PRIMEGO", "PRIME2", "SCLIVE4"} {
+	for board, dt := range map[string]string{"PRIME4G2": "jp24", "SYSTEMONE": "rmz2", "PRIMEGO": "jp11", "PRIME2": "jc16", "SCLIVE4": "jp21"} {
+		bjBoard(t, dt)
 		s := New(Config{UIDir: t.TempDir(), StateDir: t.TempDir()}, nil)
-		s.board = board
+		if s.board != board {
+			t.Fatalf("%s is %q, want %s", dt, s.board, board)
+		}
 		w := httptest.NewRecorder()
 		s.uiUpdate(w, httptest.NewRequest("POST", "/api/ui?colorFxSlot=echo&pioneerFxEcho=space&pioneerFxReverb=filter", nil))
 		if w.Code != http.StatusOK {

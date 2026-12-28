@@ -122,7 +122,7 @@ func NewLiveScheduler(o LiveSchedulerOptions) *LiveScheduler {
 		o.DebounceWindow = 100 * time.Millisecond
 	}
 	if o.SegmentSeconds == 0 {
-		o.SegmentSeconds = 4
+		o.SegmentSeconds = liveDefaultSegmentSeconds
 	}
 	if o.PadSeconds == 0 {
 		o.PadSeconds = 1

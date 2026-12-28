@@ -168,7 +168,10 @@ func configureIsolatedCommand(cmd *exec.Cmd) {
 		}
 		return nil
 	}
-	cmd.WaitDelay = 50 * time.Millisecond
+	// Counts from the command's end too, not only from a cancel: it is the time the last output has to arrive. On a
+	// busy deck 50 ms was not enough, and a header read in full came back as an error (exec.ErrWaitDelay). A cancel
+	// does not wait for it: the whole process group is killed, which closes the pipes.
+	cmd.WaitDelay = 2 * time.Second
 }
 
 func readReserveHeaderIsolated(ctx context.Context, path string) (reserve byte, ok bool, err error) {
@@ -1006,6 +1009,24 @@ func validateMainLibrarySchemaForReserve(ctx context.Context, q sqlQuerier) erro
 	return hasPerformanceDataTable(ctx, q)
 }
 
+func listDBFiles(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	out := make([]string, 0, len(entries))
+	for _, ent := range entries {
+		name := ent.Name()
+		if strings.HasSuffix(name, ".db") {
+			out = append(out, filepath.Join(dir, name))
+		}
+	}
+	return out, nil
+}
+
 func anySiblingReserveNonZero(ctx context.Context, dir string, skip map[string]bool) (bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1013,7 +1034,7 @@ func anySiblingReserveNonZero(ctx context.Context, dir string, skip map[string]b
 	if err := ctx.Err(); err != nil {
 		return true, err
 	}
-	names, err := filepath.Glob(filepath.Join(dir, "*.db"))
+	names, err := listDBFiles(dir)
 	if err != nil {
 		return true, err
 	}
@@ -1063,7 +1084,7 @@ func normalizeDatabase2(ctx, probeCtx context.Context, dir string, cleanPaths ma
 			return nil, true, mainErr
 		}
 	}
-	names, err := filepath.Glob(filepath.Join(dir, "*.db"))
+	names, err := listDBFiles(dir)
 	if err != nil {
 		return nil, true, err
 	}

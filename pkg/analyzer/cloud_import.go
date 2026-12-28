@@ -33,8 +33,8 @@ func (l *Library) ImportCloudUnanalyzed(ctx context.Context, in Import, expected
 	var id int64
 	err = tx.QueryRowContext(ctx, "SELECT id FROM Track WHERE path=?", enginePath).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
-		row, e := tx.ExecContext(ctx, `INSERT INTO Track(path,filename,title,artist,album,comment,fileBytes,fileType,isAnalyzed,isAvailable,isMetadataImported,isBeatGridLocked,dateCreated,dateAdded,lastEditTime)
-		VALUES(?,?,?,?,?,?,?,?,0,1,1,0,strftime('%s'),strftime('%s'),strftime('%s'))`, enginePath, filepath.Base(p), in.Title, in.Artist, in.Album, in.Comment, st.Size(), in.Format)
+		row, e := tx.ExecContext(ctx, `INSERT INTO Track(path,filename,title,artist,album,comment,key,fileBytes,fileType,isAnalyzed,isAvailable,isMetadataImported,isBeatGridLocked,dateCreated,dateAdded,lastEditTime)
+		VALUES(?,?,?,?,?,?,?,?,?,0,1,1,0,strftime('%s'),strftime('%s'),strftime('%s'))`, enginePath, filepath.Base(p), in.Title, in.Artist, in.Album, in.Comment, unknownKey, st.Size(), in.Format)
 		if e != nil {
 			return 0, e
 		}

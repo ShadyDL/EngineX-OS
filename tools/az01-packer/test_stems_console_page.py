@@ -40,7 +40,7 @@ def extract_fn(src, name):
     raise AssertionError(f"unterminated {name}")
 
 
-def i18n_lines(src, pattern=r"^stems(Mgr|Block)\w*:\["):
+def i18n_lines(src, pattern=r"^stems(Mgr|Block|Helper)\w*:\["):
     return [l for l in src.splitlines() if re.match(pattern, l)]
 
 
@@ -57,8 +57,11 @@ FUNCS = ["fmtBytes", "stemKey", "stemItem", "stemRowOk", "filteredStems", "selec
          "showStemsFiles"]
 # Helpers the reason-code fix added: included when the page has them, so the new tests also run (and fail on
 # their assertions, not on a missing function) against a page from before the fix.
-OPTIONAL_FUNCS = ["stemsWhy", "stemsRequestRow", "renderStemsProblems", "stemsProblemRows", "stemsEngineText",
-                  "stemsDeckIdleMin", "renderStemsWarn", "stemsSearchInput", "stemsRetry", "stemsAckedSeen", "loadStemsFiles"]
+OPTIONAL_FUNCS = ["stemLeftover", "stemRowPick", "stemsDeleteLeftovers", "stemsWhy", "stemsRequestRow", "renderStemsProblems", "stemsProblemRows", "stemsEngineText",
+                  "stemsDeckIdleMin", "renderStemsWarn", "stemsSearchInput", "stemsRetry", "stemsAckedSeen", "loadStemsFiles",
+                  "stemsNoneOn", "stemsNoneAll", "stemsNoneFits", "loadStemsNone", "stemsFilter",
+                  "stemsWaits", "stemsLook", "stemsLookPoll", "stemsLookSay", "renderStemsRun", "renderStemsAway",
+                  "renderStemsHelpers", "stemsAll"]
 
 PRELUDE = r"""
 const LANGS=['en','zh-Hans','zh-Hant','es'];let lang='en';
@@ -82,7 +85,11 @@ def run_node(body, timeout=60, extra_funcs=(), analyze_i18n=False):
     code += "let lastStemsData=null,stemsLoaded=false,stemsLoading=false,stemsPoll=null,stemsHadLive=false;const stemsSelected=new Set();\n"
     code += "let stemsEpoch='',stemsLive=0,stemsLost=0,stemsIdleMin=0,stemsSearchTimer=null;\n"
     code += "let stemsAcked=new Map(),stemsRefreshFails=0,stemsRefreshIn=0;\n"
-    code += "let stemsReqSent=0,stemsReqApplied=0,stemsFilesSent=0,stemsFilesApplied=0;\n"
+    code += "let stemsReqSent=0,stemsReqApplied=0,stemsFilesSent=0,stemsFilesApplied=0,stemsNone=null,stemsNoneSent=0,stemsNoneApplied=0;\n"
+    code += "let lastUI=null;\n"
+    code += "let stemsLooks=0,stemsLookAt=null,stemsLookErr='',stemsLookTimer=0;\n"
+    if "srvText" not in extra_funcs:
+        code += "const srvText=x=>x;\n"
     if "srvText" in extra_funcs:
         m = re.search(r"^const SRV_ERR=.*$", src, re.M)
         assert m is not None, "missing SRV_ERR"
@@ -174,6 +181,35 @@ const out={};
 for(const [act,row] of [['delete',desk],['delete',deck],['recalculate',desk],['recalculate',deck]]){
   msgs=[];await stemsRequest(act,[row]);out[act+'/'+row.engine]=msgs[0].includes(W)}
 console.log(JSON.stringify(out));process.exit(0)"""
+
+    # #548: all computers of the network share a list.
+    def test_the_computers_that_share_a_list_are_named_with_what_they_do_in_every_language(self):
+        r = run_node("""
+const v={requests:[{status:'running',action:'render',trackId:1,title:'One',computer:'Mac'}],progress:{done:3,left:27,secondsLeft:600},computers:[
+ {name:'Mac',made:12,state:'works',songs:[{title:'One',state:'made',percent:43},{title:'Two',state:'waits'}]},
+ {name:'PC',made:0,state:'works',songs:[{title:'<b>Three</b>',state:'sends'}]},{name:'Old',made:3,state:'away'}]};
+api=async p=>v;const out={};
+for(lang of LANGS){await showStemsRequests();clearTimeout(stemsPoll);out[lang]=$('stemsHelpers').children.map(r=>all(r).map(e=>e.textContent).filter(Boolean))}
+out.shown=!$('stemsHelpers').hidden;delete v.computers;await showStemsRequests();clearTimeout(stemsPoll);out.gone=$('stemsHelpers').hidden&&!$('stemsHelpers').children.length;
+console.log(JSON.stringify(out));process.exit(0)""")
+        self.assertEqual(r["en"], [["Mac", "One: 43 % \u00b7 next: Two \u00b7 12 made"], ["PC", "gets <b>Three</b>"], ["Old", "is not there right now \u00b7 3 made"]])
+        self.assertTrue(r["shown"] and r["gone"], r)
+        for lang in ("zh-Hans", "zh-Hant", "es"):
+            self.assertEqual([c[0] for c in r[lang]], ["Mac", "PC", "Old"])
+            self.assertTrue(all("stems" not in c[1] and "{" not in c[1] and c[1] != e[1] for c, e in zip(r[lang], r["en"])), r[lang])
+
+    def test_with_all_computers_the_question_says_where_the_stems_play(self):
+        r = run_node("""
+let msgs=[];globalThis.confirm=m=>{msgs.push(m);return false};api=async()=>({requests:[]});
+const row={libraryUuid:'u',trackId:1,renderable:true,engine:'deck'},out={};
+for(const [name,ui] of [['one',{stemsComputers:'one',stemsTarget:'auto'}],['all',{stemsComputers:'all',stemsTarget:'auto'}],['local',{stemsComputers:'all',stemsTarget:'local'}]]){
+ lastUI=ui;out[name]={};for(const act of ['render','recalculate','delete']){msgs=[];await stemsRequest(act,[row]);out[name][act]=msgs[0]}}
+console.log(JSON.stringify(out));process.exit(0)""")
+        for act in ("render", "recalculate"):
+            self.assertIn("only on decks with this EngineX version", r["all"][act])
+            self.assertNotIn("only on decks with this EngineX version", r["one"][act])
+        self.assertEqual(r["all"]["delete"], r["one"]["delete"])
+        self.assertEqual(r["local"], r["one"])
 
     def test_post_is_chunked_at_200(self):
         r = run_node("""
@@ -269,6 +305,101 @@ console.log(JSON.stringify(out));process.exit(0)""" % json.dumps(keys))
                     self.assertIn(o["want"], o["text"], o)
                     self.assertNotIn(o["code"], o["text"].replace(o["want"], ""), o)  # the code itself is not shown
         self.assertIn("<b>odd</b>", r["unknown"])                    # only an unknown code falls back, as plain text
+
+
+@unittest.skipUnless(NODE, "node not installed")
+class PageLeftOver(unittest.TestCase):
+    """#538: a Stems file that no song uses has its own name, is deleted by the Console, and is never recalculated."""
+
+    COMMON = r"""
+const left={libraryUuid:'u',originTrackId:7,filename:'7 u.stems',drive:'D',engine:'stock',sizeBytes:10,renderable:false,leftover:true,token:'tok'};
+const song={libraryUuid:'u',trackId:2,title:'A',artist:'B',drive:'D',engine:'stock',sizeBytes:10,renderable:true,token:'s'};
+const posts=[];let asked=[],scans=0,reply={deleted:['tok'],rejected:[]};globalThis.confirm=m=>{asked.push(m);return true};
+api=async(p,o)=>{if(o&&o.method==='POST'){posts.push({p,body:JSON.parse(o.body)});return p==='stems/leftovers'?reply:{queued:[1],rejected:[]}}
+  if(p==='stems/files'){scans++;return{files:[],drives:[],engines:[]}}return{requests:[]}};
+"""
+
+    def test_the_row_says_what_it_is_and_can_be_deleted(self):
+        r = run_node(self.COMMON + """
+const out={};
+for(const l of LANGS){lang=l;lastStemsData={drives:['D'],engines:['stock'],files:[left]};renderStemsFiles();
+  const els=all($('stemsRows'));
+  out[l]={name:els.some(e=>e.tag==='b'&&e.textContent===t('stemsMgrLeftover')),want:t('stemsMgrLeftover'),
+    file:els.some(e=>e.tag==='small'&&e.textContent.includes('7 u.stems')),
+    enabled:els.filter(e=>e.tag==='input'||e.tag==='button').map(e=>!e.disabled)}}
+console.log(JSON.stringify(out));process.exit(0)""")
+        for lang in LANGS:
+            with self.subTest(lang=lang):
+                self.assertTrue(r[lang]["name"], r)
+                self.assertNotIn("stemsMgr", r[lang]["want"], r)
+                self.assertTrue(r[lang]["file"], r)
+                self.assertEqual(r[lang]["enabled"], [True, True, True], r)
+
+    def test_no_text_says_that_the_song_is_gone(self):
+        """A song added again has a new number, and the file of the old one is left over while the song is in the library (a real Engine
+        does that when a song that left the library is loaded from History)."""
+        r = run_node(self.COMMON + """
+const out={};
+for(const k of ['stemsMgrLeftover','stemsMgrSongGone','stemsMgrConfirmLeft'])for(const l of LANGS){lang=l;out[k+' '+l]=t(k,1)}
+console.log(JSON.stringify(out));process.exit(0)""")
+        for key, text in r.items():
+            with self.subTest(key=key):
+                self.assertNotRegex(text, r"song[^.]* (is|are) no longer in|歌曲已不在|canci(ón|ones)[^.]* ya no est")
+
+    def test_delete_goes_to_the_console_not_to_the_deck(self):
+        r = run_node(self.COMMON + """
+await stemsRequest('delete',[left]);
+console.log(JSON.stringify({posts,asked,scans,notice:noticeText,ask:t('stemsMgrConfirmLeft',1),done:t('stemsMgrLeftDone',1,0)}));process.exit(0)""")
+        self.assertEqual(r["posts"], [{"p": "stems/leftovers", "body": {"items": [
+            {"libraryUuid": "u", "originTrackId": 7, "token": "tok"}]}}], r)
+        self.assertEqual(r["asked"], [r["ask"]], r)
+        self.assertEqual(r["notice"], r["done"], r)
+        self.assertEqual(r["scans"], 1, r)
+
+    def test_left_over_stems_from_the_desktop_are_warned_about_like_those_of_a_song(self):
+        """Engine uses such a file again once Engine DJ Desktop has put its song back on the drive, and the deck cannot make the same."""
+        r = run_node(self.COMMON + """
+await stemsRequest('delete',[{...left,engine:'desktop'}]);await stemsRequest('delete',[left]);
+await stemsRequest('recalculate',[{...left,engine:'desktop'},song]);
+console.log(JSON.stringify({asked,warn:t('stemsMgrDesktopWarn')}));process.exit(0)""")
+        self.assertEqual([r["warn"] in a for a in r["asked"]], [True, False, False], r)
+
+    def test_a_failing_left_over_call_still_lists_what_was_sent_to_the_deck(self):
+        r = run_node(self.COMMON + """
+let listed=0;api=async(p,o)=>{if(o&&o.method==='POST'){if(p==='stems/leftovers')throw new Error('link down');return{queued:[1],rejected:[]}}listed++;return{requests:[]}};
+let err='';try{await stemsRequest('delete',[left,song])}catch(e){err=e.message}
+console.log(JSON.stringify({err,listed,notice:noticeText,sent:t('stemsMgrQueued',1,0)}));process.exit(0)""")
+        self.assertEqual(r["err"], "link down", r)
+        self.assertGreaterEqual(r["listed"], 1, r)
+        self.assertEqual(r["notice"], r["sent"], r)
+
+    def test_recalculate_says_the_song_is_gone(self):
+        r = run_node(self.COMMON + """
+lastStemsData={drives:['D'],engines:['stock'],files:[left]};renderStemsFiles();
+all($('stemsRows')).find(e=>e.tag==='button'&&e.textContent===t('stemsMgrRecalc')).onclick();
+const byButton=noticeText;noticeText='';await stemsRequest('recalculate',[left]);
+const checked=noticeText;await stemsRequest('recalculate',[left,song]);
+console.log(JSON.stringify({byButton,checked,mixed:noticeText,gone:t('stemsMgrSongGone'),posts:posts.map(x=>[x.p,x.body.items.length]),asked:asked.length}));process.exit(0)""")
+        self.assertEqual(r["byButton"], r["gone"], r)
+        self.assertEqual(r["checked"], r["gone"], r)
+        self.assertIn(r["gone"], r["mixed"], r)
+        self.assertEqual(r["posts"], [["stems/requests", 1]], r)     # only the song there is; the left-over is not sent
+        self.assertEqual(r["asked"], 1, r)
+
+    def test_a_file_the_console_keeps_says_why_in_every_language(self):
+        r = run_node(self.COMMON + """
+const out={};
+for(const code of ['leftover_in_use','leftover_claimed','read_only','changed']){out[code]={};
+  for(const l of LANGS){lang=l;noticeText='';reply={deleted:[],rejected:[{token:'tok',reason:code}]};await stemsRequest('delete',[left]);
+    const k=T['stemsMgrBlock_'+code]?'stemsMgrBlock_'+code:'stemsMgrWhy_'+code;
+    out[code][l]={notice:noticeText,want:t(k),counts:t('stemsMgrLeftDone',0,1)}}}
+console.log(JSON.stringify(out));process.exit(0)""")
+        for code, langs in r.items():
+            for lang, o in langs.items():
+                with self.subTest(code=code, lang=lang):
+                    self.assertTrue(o["notice"].startswith(o["counts"]), o)
+                    self.assertIn(o["want"], o["notice"], o)
+                    self.assertNotIn(code, o["notice"].replace(o["want"], ""), o)  # the code itself is not shown
 
 
 @unittest.skipUnless(NODE, "node not installed")
@@ -665,8 +796,20 @@ console.log(JSON.stringify(out));process.exit(0)""")
                 self.assertEqual(tags[0], t["stemsMgrEng_stock"][i], r)
                 self.assertEqual(tags[1], "HTDemucs / htdemucs_ft (" + t["stemsMgrEngLan"][i] + ": studio)", r)
                 self.assertEqual(tags[2], t["stemsMgrEng_hpss"][i] + " · " + t["stemsMgrEngFallback"][i], r)
-                self.assertEqual(r[l]["filter"], [["hpss", t["stemsMgrEng_hpss"][i]], ["htdemucs", "HTDemucs"], ["stock", t["stemsMgrEng_stock"][i]]], r)
+                self.assertEqual(r[l]["filter"], [["better", t["stemsMgrBetter"][i]], ["none", t["stemsMgrNone"][i]], ["hpss", t["stemsMgrEng_hpss"][i]], ["htdemucs", "HTDemucs"], ["stock", t["stemsMgrEng_stock"][i]]], r)
         self.assertIn(1, r["search"], r)  # a search in the Console's language finds the translated maker
+
+    def test_stems_that_end_after_a_few_seconds_say_so(self):
+        """#576: they look like every other song in the list."""
+        r = run_node("""
+const base={libraryUuid:'u',artist:'B',drive:'D',sizeBytes:10,renderable:true,engine:'htdemucs',model:'htdemucs'};
+lastStemsData={drives:['D'],engines:['htdemucs'],files:[{...base,trackId:1,title:'whole'},{...base,trackId:2,title:'short',cut:true}]};
+const out={};
+for(const l of ['en','zh-Hans','zh-Hant','es']){lang=l;renderStemsFiles();out[l]=all($('stemsRows')).filter(e=>e.className==='tag cut').map(e=>e.textContent)}
+console.log(JSON.stringify(out));process.exit(0)""")
+        t = i18n_table(page_source())
+        self.assertEqual(r, {l: [t["stemsMgrCut"][i]] for i, l in enumerate(LANGS)})
+        self.assertEqual(len(set(t["stemsMgrCut"]) - {""}), 3)
 
     def test_an_unknown_engine_keeps_the_server_label(self):
         r = run_node("""
@@ -739,6 +882,25 @@ class PageSyntax(unittest.TestCase):
             r = subprocess.run([NODE, "--check", str(p)], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+
+
+@unittest.skipUnless(NODE, "node not installed")
+class SongsWithoutStems(unittest.TestCase):
+    """#549: the request list for songs that had no Stems."""
+
+    def test_a_row_says_what_became_of_the_song_and_a_refresh_follows_it_to_the_end(self):
+        r = run_node("""
+let step=0;const seen=[];$('stemsEngineFilter').value='none';stemsLoaded=true;lastStemsData={files:[]};
+const q=[{status:'done',reason:'render_queued',making:true},{status:'done',reason:'made'}];
+api=async p=>{seen.push(p);if(p==='stems/requests')return{epoch:'e',requests:[{id:'1',action:'render',trackId:4,title:'A - Four',...q[step]}]};if(p.startsWith('stems/missing'))return{files:[],total:0};return{files:[]}};
+const rows=()=>all($('stemsReqs')).map(e=>e.textContent).filter(Boolean).join(' | ');
+await showStemsRequests();const first=rows();clearTimeout(stemsPoll);step=1;const live=stemsHadLive;seen.length=0;
+await showStemsRequests();
+console.log(JSON.stringify({first,live,second:rows(),seen}));process.exit(0)""")
+        self.assertEqual(r["first"], "A - Four | Make Stems \u00b7 done \u00b7 the deck has it in its queue")
+        self.assertTrue(r["live"], "the page stops looking while the deck still has the song")
+        self.assertEqual(r["second"], "A - Four | Make Stems \u00b7 done \u00b7 the Stems are there")
+        self.assertEqual(r["seen"], ["stems/requests", "stems/files", "stems/missing?drive=&q="], "the list is not brought up to date")
 
 
 @unittest.skipUnless(NODE, "node not installed")
@@ -892,12 +1054,41 @@ console.log(JSON.stringify({calls,on,off,refused,other,box:$('instantStems').che
         self.assertEqual(r["other"], "settings_unavailable")
         self.assertFalse(r["box"])
 
+    def test_single_subtitle_visible_across_states(self):
+        r = run_node(r"""
+$('instantStemsSub').hidden=false;
+$('instantStemsHint').hidden=true;
+let mode='offline';
+api=async(p)=>{
+  if(p==='stems/live/config')throw Error('external_compute_required');
+  if(mode==='err')throw Error('boom');
+  if(mode==='offline')return{enabled:false,externalComputeOnline:false};
+  if(mode==='ready')return{enabled:false,externalComputeOnline:true,backend:'htdemucs',endpoint:'http://lan:17890'};
+  return{enabled:true,externalComputeOnline:true,backend:'htdemucs',endpoint:'http://lan:17890',decks:{1:{active:true,readyRanges:[[0,1]]}}};
+};
+const snap=()=>({subHidden:!!$('instantStemsSub').hidden,hintHidden:!!$('instantStemsHint').hidden});
+await showInstantStems();const offline=snap();
+mode='ready';await showInstantStems();const ready=snap();
+mode='active';await showInstantStems();const active=snap();
+mode='offline';$('instantStems').checked=true;await setInstantStems(true);const refused=snap();
+mode='err';await showInstantStems();const err=snap();
+console.log(JSON.stringify({offline,ready,active,refused,err}));
+""", extra_funcs=("showInstantStems", "setInstantStems"))
+        # Offline and 409 refusal show #instantStemsHint and hide #instantStemsSub (never both).
+        self.assertEqual(r["offline"], {"subHidden": True, "hintHidden": False}, r)
+        self.assertEqual(r["refused"], {"subHidden": True, "hintHidden": False}, r)
+        # Online (ready/active) and status errors show #instantStemsSub and hide #instantStemsHint.
+        self.assertEqual(r["ready"], {"subHidden": False, "hintHidden": True}, r)
+        self.assertEqual(r["active"], {"subHidden": False, "hintHidden": True}, r)
+        self.assertEqual(r["err"], {"subHidden": False, "hintHidden": True}, r)
+
 
 @unittest.skipUnless(NODE, "node not installed")
 class ErrorPanel(unittest.TestCase):
     def test_panel_lists_newest_first_as_text_and_asks_only_for_new_entries(self):
         r = run_node(r"""
 globalThis.errSeq=0;const asked=[];
+if(!document.documentElement)document.documentElement={lang:'en'};
 El.prototype.prepend=function(c){this.children.unshift(c)};
 Object.defineProperty(El.prototype,'lastChild',{get(){return this.children[this.children.length-1]}});
 El.prototype.remove=function(){};

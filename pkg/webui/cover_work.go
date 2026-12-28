@@ -19,6 +19,11 @@ type coverTurn chan struct{}
 var rekordboxCovers = make(coverTurn, 1)
 var networkCovers = make(coverTurn, 4)
 
+// One large picture is decoded at a time, whoever asks: it takes a thread and up to 10 MB. Not rekordboxCovers, which is held
+// while a computer answers; who has that one may wait for this one, never the other way round.
+var coverDecodes = make(coverTurn, 1)
+var coverCPU = runCoverCPU
+
 func (t coverTurn) take(ctx context.Context) bool {
 	select {
 	case <-ctx.Done():
@@ -100,7 +105,11 @@ func decodeLinkCover(ctx context.Context, data []byte) []byte {
 	if cfg.Width <= 128 && cfg.Height <= 128 && len(data) <= 24<<10 {
 		decode()
 	} else {
-		runCoverCPU(decode)
+		if !coverDecodes.take(ctx) {
+			return nil
+		}
+		defer coverDecodes.release()
+		coverCPU(decode)
 	}
 	if ctx.Err() != nil {
 		return nil

@@ -86,16 +86,42 @@ func (f *fft) transformSplitNoBitRev() {
 	n := f.n
 	_ = re[n-1]
 	_ = im[n-1]
-	// Size-2 stage (twiddle = 1): purely additions and subtractions.
-	for start := 0; start < n; start += 2 {
-		ar, ai := re[start], im[start]
-		br, bi := re[start+1], im[start+1]
-		re[start] = ar + br
-		im[start] = ai + bi
-		re[start+1] = ar - br
-		im[start+1] = ai - bi
+	startStage := 1
+	if n >= 4 && len(f.stages) >= 2 {
+		// Fuse size-2 and size-4 stages (twiddles = 1, -i) in registers.
+		for s := 0; s < n; s += 4 {
+			a0r, a0i := re[s], im[s]
+			a1r, a1i := re[s+1], im[s+1]
+			a2r, a2i := re[s+2], im[s+2]
+			a3r, a3i := re[s+3], im[s+3]
+
+			t0r, t0i := a0r+a1r, a0i+a1i
+			t1r, t1i := a0r-a1r, a0i-a1i
+			t2r, t2i := a2r+a3r, a2i+a3i
+			t3r, t3i := a2r-a3r, a2i-a3i
+
+			re[s] = t0r + t2r
+			im[s] = t0i + t2i
+			re[s+2] = t0r - t2r
+			im[s+2] = t0i - t2i
+			re[s+1] = t1r + t3i
+			im[s+1] = t1i - t3r
+			re[s+3] = t1r - t3i
+			im[s+3] = t1i + t3r
+		}
+		startStage = 2
+	} else {
+		// Size-2 stage (twiddle = 1): purely additions and subtractions.
+		for start := 0; start < n; start += 2 {
+			ar, ai := re[start], im[start]
+			br, bi := re[start+1], im[start+1]
+			re[start] = ar + br
+			im[start] = ai + bi
+			re[start+1] = ar - br
+			im[start+1] = ai - bi
+		}
 	}
-	for _, st := range f.stages[1:] {
+	for _, st := range f.stages[startStage:] {
 		half := st.half
 		size := half << 1
 		twRe := st.re

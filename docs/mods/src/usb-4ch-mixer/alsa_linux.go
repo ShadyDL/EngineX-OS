@@ -169,6 +169,19 @@ type PCMDevice struct {
 	IsDJM450    bool   `json:"isDjm450"`
 }
 
+// Errors of the real-time read/write paths, preallocated or plain values, so leaving a loop on
+// an error allocates nothing on the audio thread either.
+var (
+	errPCMClosed      = errors.New("pcm closed")
+	errPCMShortBuffer = errors.New("short pcm buffer")
+)
+
+// pcmLost reports that the device could not be prepared again after an xrun or a poll error.
+type pcmLost struct{ errno error }
+
+func (e pcmLost) Error() string { return "usb pcm lost: " + e.errno.Error() }
+func (e pcmLost) Unwrap() error { return e.errno }
+
 // PCMStream is an open ALSA playback or capture PCM device.
 type PCMStream struct {
 	fd           int
@@ -409,24 +422,24 @@ func (s *PCMStream) prefillSilence() {
 
 // WriteFrames writes `frames` interleaved frames to a playback PCM, waiting via poll(50ms)
 // so Close() or USB unplug never blocks forever. Automatically recovers from EPIPE/ESTRPIPE.
-func (s *PCMStream) WriteFrames(buf []byte, frames int, stop <-chan struct{}) (int, error) {
+// It runs on the real-time ALSA writer thread: it allocates nothing on its normal path and blocks
+// only in poll(2) and the write ioctl; stop is checked with an atomic load.
+func (s *PCMStream) WriteFrames(buf []byte, frames int, stop *atomic.Bool) (int, error) {
 	if s == nil || s.closed.Load() {
-		return 0, errors.New("pcm closed")
+		return 0, errPCMClosed
 	}
 	frameBytes := s.channels * s.sampleBytes
 	if frameBytes <= 0 || len(buf) < frames*frameBytes {
-		return 0, errors.New("short playback buffer")
+		return 0, errPCMShortBuffer
 	}
 	s.pollFds[0] = unix.PollFd{Fd: int32(s.fd), Events: unix.POLLOUT}
 	written := 0
 	for written < frames {
-		select {
-		case <-stop:
+		if stop != nil && stop.Load() {
 			return written, nil
-		default:
 		}
 		if s.closed.Load() {
-			return written, errors.New("pcm closed")
+			return written, errPCMClosed
 		}
 
 		s.pollFds[0].Revents = 0
@@ -442,7 +455,7 @@ func (s *PCMStream) WriteFrames(buf []byte, frames int, stop <-chan struct{}) (i
 		}
 		if s.pollFds[0].Revents&(unix.POLLERR|unix.POLLNVAL|unix.POLLHUP) != 0 {
 			if prepErr := pcmIoctl(s.fd, ioctlPcmPrepare, nil); prepErr != nil {
-				return written, fmt.Errorf("usb pcm lost: %w", prepErr)
+				return written, pcmLost{prepErr}
 			}
 			s.xruns.Add(1)
 			s.prefillSilence()
@@ -469,7 +482,7 @@ func (s *PCMStream) WriteFrames(buf []byte, frames int, stop <-chan struct{}) (i
 		if errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ESTRPIPE) {
 			s.xruns.Add(1)
 			if prepErr := pcmIoctl(s.fd, ioctlPcmPrepare, nil); prepErr != nil {
-				return written, fmt.Errorf("pcm xrun recover: %w", prepErr)
+				return written, pcmLost{prepErr}
 			}
 			s.prefillSilence()
 			continue
@@ -480,27 +493,27 @@ func (s *PCMStream) WriteFrames(buf []byte, frames int, stop <-chan struct{}) (i
 }
 
 // ReadFrames reads up to `frames` interleaved frames from a capture PCM with 50 ms poll timeout.
-func (s *PCMStream) ReadFrames(buf []byte, frames int, stop <-chan struct{}) (int, error) {
+// Like WriteFrames it allocates nothing on its normal path and blocks only in poll(2) and ioctl.
+func (s *PCMStream) ReadFrames(buf []byte, frames int, stop *atomic.Bool) (int, error) {
 	if s == nil || s.closed.Load() {
-		return 0, errors.New("pcm closed")
+		return 0, errPCMClosed
 	}
 	frameBytes := s.channels * s.sampleBytes
 	if frameBytes <= 0 || len(buf) < frames*frameBytes {
-		return 0, errors.New("short capture buffer")
+		return 0, errPCMShortBuffer
 	}
 	// Ensure capture is started if not yet running.
 	_ = pcmIoctl(s.fd, ioctlPcmStart, nil)
 
 	for {
-		select {
-		case <-stop:
+		if stop != nil && stop.Load() {
 			return 0, nil
-		default:
 		}
 		if s.closed.Load() {
-			return 0, errors.New("pcm closed")
+			return 0, errPCMClosed
 		}
-		pfd := []unix.PollFd{{Fd: int32(s.fd), Events: unix.POLLIN}}
+		s.pollFds[0] = unix.PollFd{Fd: int32(s.fd), Events: unix.POLLIN}
+		pfd := s.pollFds[:]
 		n, err := unix.Poll(pfd, 50)
 		if err == unix.EINTR {
 			continue
@@ -513,7 +526,7 @@ func (s *PCMStream) ReadFrames(buf []byte, frames int, stop <-chan struct{}) (in
 		}
 		if pfd[0].Revents&(unix.POLLERR|unix.POLLNVAL|unix.POLLHUP) != 0 {
 			if prepErr := pcmIoctl(s.fd, ioctlPcmPrepare, nil); prepErr != nil {
-				return 0, fmt.Errorf("capture pcm lost: %w", prepErr)
+				return 0, pcmLost{prepErr}
 			}
 			_ = pcmIoctl(s.fd, ioctlPcmStart, nil)
 			s.xruns.Add(1)
@@ -535,7 +548,7 @@ func (s *PCMStream) ReadFrames(buf []byte, frames int, stop <-chan struct{}) (in
 		if errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ESTRPIPE) {
 			s.xruns.Add(1)
 			if prepErr := pcmIoctl(s.fd, ioctlPcmPrepare, nil); prepErr != nil {
-				return 0, fmt.Errorf("capture xrun recover: %w", prepErr)
+				return 0, pcmLost{prepErr}
 			}
 			_ = pcmIoctl(s.fd, ioctlPcmStart, nil)
 			continue

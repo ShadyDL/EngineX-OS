@@ -853,20 +853,25 @@ func TestRelayCollectsSoundCloudAndDeckChecksIt(t *testing.T) {
 
 func TestStrayEthernetDefaultOnlyWhenWiFiHasARoute(t *testing.T) {
 	wifi := "default via 192.168.1.6 dev wlan0 \n"
-	if got, ok := strayEthernetDefault("0.0.0.0 dev eth0 scope link \n" + wifi + "169.254.0.0/16 dev eth0 scope link src 169.254.1.2\n"); !ok || got != "0.0.0.0" {
-		t.Fatal(got, ok)
+	for _, cable := range []string{"eth0", "enu1u2"} { // the built-in socket, and an adapter in a USB socket (#577)
+		if got, dev, ok := strayEthernetDefault("0.0.0.0 dev " + cable + " scope link \n" + wifi + "169.254.0.0/16 dev " + cable + " scope link src 169.254.1.2\n"); !ok || got != "0.0.0.0" || dev != cable {
+			t.Fatal(got, dev, ok)
+		}
+		if got, dev, ok := strayEthernetDefault("default dev " + cable + " scope link \n" + wifi); !ok || got != "default" || dev != cable {
+			t.Fatal(got, dev, ok)
+		}
+		if _, _, ok := strayEthernetDefault(wifi + "169.254.0.0/16 dev " + cable + " scope link\n"); ok {
+			t.Fatal("removed nothing stray")
+		}
+		if _, _, ok := strayEthernetDefault("0.0.0.0 dev " + cable + " scope link \n"); ok {
+			t.Fatal("would cut the only route")
+		}
+		if _, _, ok := strayEthernetDefault("default via 10.0.0.1 dev " + cable + " \n" + wifi); ok {
+			t.Fatal("touched a real Ethernet gateway")
+		}
 	}
-	if got, ok := strayEthernetDefault("default dev eth0 scope link \n" + wifi); !ok || got != "default" {
-		t.Fatal(got, ok)
-	}
-	if _, ok := strayEthernetDefault(wifi + "169.254.0.0/16 dev eth0 scope link\n"); ok {
-		t.Fatal("removed nothing stray")
-	}
-	if _, ok := strayEthernetDefault("0.0.0.0 dev eth0 scope link \n"); ok {
-		t.Fatal("would cut the only route")
-	}
-	if _, ok := strayEthernetDefault("default via 10.0.0.1 dev eth0 \n" + wifi); ok {
-		t.Fatal("touched a real Ethernet gateway")
+	if _, dev, ok := strayEthernetDefault("default dev tailscale0 scope link \n" + wifi); ok {
+		t.Fatal("a tunnel is no cable:", dev)
 	}
 }
 

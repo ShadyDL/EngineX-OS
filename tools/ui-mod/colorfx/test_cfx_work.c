@@ -22,6 +22,8 @@
  * (the cfx_flush / absolute-value tricks, about a hundred per sample in the network effects) into a real 4-byte memcpy call; those are
  * neither clears nor buffer copies, and 64 KB of them would be sixteen thousand calls.
  *
+ * With an argument N/M only every M-th effect runs, from the N-th on; the suite runner uses that.   run_tests parts: 7
+ *
  * Build (the wraps need real calls, so -fno-builtin; run_tests.sh adds these flags for this test only):
  *   gcc -std=c99 -O2 -Wall -Wextra -Werror -pedantic -ffp-contract=off -fno-builtin-memset -fno-builtin-memcpy -fno-builtin-memmove \
  *     test_cfx_work.c -Wl,--wrap=memset,--wrap=memcpy,--wrap=memmove -lm -o /tmp/test_cfx_work
@@ -186,10 +188,17 @@ static void run_config(int effect, unsigned rate, unsigned mode, unsigned channe
     scenario_long(&r);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    unsigned part = 1u, parts = 1u;
+    if (argc > 1 && (sscanf(argv[1], "%u/%u", &part, &parts) != 2 || !part || part > parts)) {
+        fprintf(stderr, "usage: %s [N/M]\n", argv[0]);
+        return 2;
+    }
     static const struct { unsigned rate, mode, channels; } cfgs[] = {
         {44100u, 0u, 2u}, {48000u, 1u, 2u}, {96000u, 2u, 2u}, {44100u, 2u, 1u}, {96000u, 1u, 1u}, {96000u, 0u, 2u}};
     for (int e = 0; e < CFX_EFFECT_COUNT; ++e) {
+        if ((unsigned)e % parts != part - 1u) continue;
+        rng = 20261212u + (unsigned)e; /* the same noise for an effect whatever runs before it */
         for (unsigned c = 0; c < sizeof cfgs / sizeof cfgs[0]; ++c) {
             if (cfgs[c].rate == 96000u && cfgs[c].mode == 0u && e != CFX_REVERB && e != CFX_SPACE) continue; /* the 96 kHz 1-frame case only for the two big ones */
             run_config(e, cfgs[c].rate, cfgs[c].mode, cfgs[c].channels);

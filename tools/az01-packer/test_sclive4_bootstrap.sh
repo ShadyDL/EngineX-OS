@@ -51,7 +51,7 @@ test -d "$ROOTFS/data"
 TMP=$(mktemp -d "${BOOTSTRAP_TMP_PARENT:-/tmp}/sclive4-sbx-XXXXXX")
 cleanup() {
     umount -R "$TMP" 2>/dev/null || :
-    if findmnt -rn -R "$TMP" | grep -q .; then echo "refusing mounted work directory: $TMP" >&2; return 1; fi
+    if [ -n "$(findmnt -rn -R "$TMP")" ]; then echo "refusing mounted work directory: $TMP" >&2; return 1; fi
     rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -151,7 +151,7 @@ debugfs -R "stat /enginex/bundle/lib/libedisksd-hook.so" "$IMG" 2>&1 | grep -q "
 debugfs -R "stat /enginex/bundle/boot-activate.sh" "$IMG" 2>&1 | grep -q "regular"
 test "$(debugfs -R "cat /enginex/version.txt" "$IMG" 2>/dev/null | tr -d '\r\n')" = "5.4.0.1"
 # The current bundle is reachable only by its current data path.
-! debugfs -R "stat /$legacy_data_name" "$IMG" 2>&1 | grep -q 'Inode:'
+if debugfs -R "stat /$legacy_data_name" "$IMG" 2>&1 | grep 'Inode:'; then echo "the old data path /$legacy_data_name is in the image" >&2; exit 1; fi
 debugfs -R "stat /enginex/authorized_keys" "$IMG" 2>&1 | grep -q "Mode:  0600"
 echo "  Method A ext4 userdata injection: PASS"
 
@@ -216,7 +216,7 @@ grep -Fq 'env LD_PRELOAD=\"/data/enginex/bundle/lib/libengine-ui-hook.so\" /usr/
 grep -Fq 'env LD_PRELOAD=\"/data/enginex/bundle/lib/libengine-ui-hook.so\" /usr/bin/planck-remote-screen --update' '$TARGET/usr/Engine/Scripts/engine'
 grep -Fq 'env LD_PRELOAD=\"/data/enginex/bundle/lib/libengine-ui-hook.so\" /usr/sbin/az01-update --erase-data' '$TARGET/usr/Engine/Scripts/engine'
 grep -q '/usr/bin/az01-ethernet-speed 1000' '$TARGET/usr/Engine/Scripts/engine'
-! grep -E 'az01-ethernet-speed[[:space:]]+100([[:space:]]|$)' '$TARGET/usr/Engine/Scripts/engine'
+if grep -E 'az01-ethernet-speed[[:space:]]+100([[:space:]]|$)' '$TARGET/usr/Engine/Scripts/engine'; then echo 'the engine script still forces 100 Mbps' >&2; exit 1; fi
 grep -q 'engine-ui-guard service /usr/Engine/Scripts/runengine' '$TARGET/run/systemd/system/engine.service.d/99-enginex.conf'
 # Repeated activation in one boot must not truncate its own bound input, and restores gen2-unlocked if absent.
 rm -f '$TARGET/data/enginex/gen2-unlocked'
@@ -294,7 +294,8 @@ timeout 8 chroot '$TARGET' /usr/bin/env -i \
     /usr/Engine/Engine -d0 > '$TMP/stage2.log' 2>&1 || true
 
 grep -q 'engine-ui-hook: Engine $PROFILE' '$TMP/stage2.log'
-test \$(grep -c 'engine-ui-hook: applied 0x' '$TMP/stage2.log') -eq $EDITS
+n=\$(grep -c 'engine-ui-hook: applied 0x' '$TMP/stage2.log')
+test \$n -eq $EDITS || { echo \$n memory edits, $EDITS expected >&2; exit 1; }
 grep -Eq 'engine-ui-hook: .*packs/en: [1-9][0-9]* files' '$TMP/stage2.log'
 if [ '$AZ04' = 1 ]; then
     grep -q 'engine-ui-hook: 21 DSP guards/transitions installed' '$TMP/stage2.log'

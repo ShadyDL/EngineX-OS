@@ -38,6 +38,9 @@ type Track struct {
 	StartOffsetSamples int   `json:",omitempty"`
 	Cues               []Cue `json:",omitempty"`
 	ColorID            uint8 `json:",omitempty"` // DeviceSQL track color; zero is unassigned.
+	// DateAdded is the day the track joined the rekordbox collection, YYYY-MM-DD, read from an export.pdb (#579). It is
+	// left out of the record's fingerprint (json:"-"): tracks that were imported before keep theirs.
+	DateAdded string `json:"-"`
 }
 
 // Metadata is the editable library metadata that Engine can carry from a deck
@@ -64,6 +67,11 @@ type Library struct {
 	Colors         map[uint32]string `json:",omitempty"`
 	Columns        [][]byte          // unknown browse-column definitions retained verbatim
 	DjayOneLibrary bool              // exportLibrary.db contains Algoriddim djay vendor tables (djay_content / djay_migrations)
+
+	// What an export.pdb says to a player beside its songs; empty where it does not, or where it is another kind of library.
+	Categories []uint16   `json:"-"` // the categories that a player shows for this medium, in their order, by the numbers of the player's menu
+	Histories  []Playlist `json:"-"` // what was played from it, the first list first
+	Exported   string     `json:"-"` // the day of the export, YYYY-MM-DD
 }
 
 func RecordHash(t Track) string {

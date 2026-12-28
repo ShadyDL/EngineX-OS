@@ -28,8 +28,8 @@ for t in linux-amd64 macos-amd64 macos-arm64 windows-amd64; do
 	# legacy_names.py: both Python helpers import it at start and stop without it.
 	cp tools/az01-packer/az01_packer.py tools/az01-packer/legacy_names.py tools/az01-packer/host-install-userdata.py tools/az01-packer/host-install-fastboot.sh "$d/"
 	cp -R third_party/installer "$d/third_party/"
-	cp tools/stems/worker.py tools/stems/engine_aac.py tools/stems/official.py tools/stems/run-home-worker.sh tools/stems/run-home-worker.command tools/stems/run-home-worker.ps1 tools/stems/README.md "$d/stems/"
-	chmod 644 "$d/az01_packer.py" "$d/legacy_names.py" "$d/stems/worker.py" "$d/stems/engine_aac.py" "$d/stems/official.py" "$d/stems/run-home-worker.ps1" "$d/stems/README.md"
+	cp tools/stems/worker.py tools/stems/engine_aac.py tools/stems/drive_stems.py tools/stems/official.py tools/stems/run-home-worker.sh tools/stems/run-home-worker.command tools/stems/run-home-worker.ps1 tools/stems/run-home-worker.bat tools/stems/README.md "$d/stems/"
+	chmod 644 "$d/az01_packer.py" "$d/legacy_names.py" "$d/stems/worker.py" "$d/stems/engine_aac.py" "$d/stems/drive_stems.py" "$d/stems/official.py" "$d/stems/run-home-worker.ps1" "$d/stems/run-home-worker.bat" "$d/stems/README.md"
 	chmod 755 "$d/stems/run-home-worker.command"
 	chmod 755 "$d/$exe" "$d/host-install-userdata.py" "$d/host-install-fastboot.sh" "$d/stems/$stemsd" "$d/stems/run-home-worker.sh"
 	# Every launcher passes its arguments on (--uninstall, --image, --key...: BH-G2-8).

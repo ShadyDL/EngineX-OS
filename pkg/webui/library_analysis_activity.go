@@ -16,13 +16,18 @@ import (
 
 var errBatchPlaying = errors.New("playing on a deck")
 
+// errBatchEject ends the read of a song whose drive the DJ ejects.
+var errBatchEject = errors.New("the drive is being ejected")
+
 // Analyze must work when Remote Load and linked decks are both off. Only
 // accept the local Engine view's small activity sample, never a LAN client.
 type batchActivity struct {
 	sync.Mutex
 	decks           []deckState
 	at, bridgeAt    time.Time
+	uiBusyUntil     time.Time
 	active, loading bool
+	known           bool // the screen has told it a moment ago
 }
 
 func (s *Server) observeBatchDecks(r *http.Request) {
@@ -42,11 +47,20 @@ func (s *Server) observeBatchDecks(r *http.Request) {
 	a.Unlock()
 }
 
+// decksKnown reports whether the unit's screen has told lately what its decks do. It does only while something wants to know (deckClockWanted). Call
+// deckBusy first.
+func (s *Server) decksKnown() bool {
+	a := &s.libraryAnalysis.activity
+	a.Lock()
+	defer a.Unlock()
+	return a.known || time.Since(a.at) < 3*time.Second
+}
+
 func (s *Server) deckBusy(path string) (playing, loading bool) {
 	a := &s.libraryAnalysis.activity
 	a.Lock()
 	if time.Since(a.bridgeAt) > 250*time.Millisecond {
-		a.active, a.loading, _ = bridge.DeckActivityState()
+		a.active, a.loading, a.known = bridge.DeckActivityState()
 		a.bridgeAt = time.Now()
 	}
 	playing, loading = path == "" && a.active, a.loading || s.analyzerDeckLoads.Load() > 0
@@ -90,7 +104,7 @@ func (s *Server) batchPlaying(path string) bool { playing, _ := s.deckBusy(path)
 func (s *Server) yieldBatch(ctx context.Context) error {
 	for {
 		active, loading := s.deckBusy("")
-		if !loading {
+		if !loading && !s.uiBusy() {
 			if active {
 				return waitLibraryAnalysis(ctx, 2*time.Millisecond)
 			}

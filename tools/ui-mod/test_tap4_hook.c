@@ -12,6 +12,9 @@ int hook_test_engine;
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <sched.h>
+#include <sys/mount.h>
+#include <sys/wait.h>
 
 static uint64_t g_frame;
 static uint32_t mock_4ch_device(void *host, void *context, int ic, const float *const *in,
@@ -27,7 +30,58 @@ static uint32_t mock_4ch_device(void *host, void *context, int ic, const float *
     return (uint32_t)oc;
 }
 
+// In a child of its own: `work` with a RAM disk of 128 KiB at `dir` that is full to the last byte (a file of holes can still
+// be made there). 1: it came back, 0: it died, -1: no right to mount here (not root).
+static int on_a_full_ram_disk(const char *dir, void (*work)(void)) {
+    fflush(NULL);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) || (mkdir(dir, 0755) && errno != EEXIST) ||
+            mount("test", dir, "tmpfs", 0, "size=128k")) _exit(77);
+        char path[200], block[4096] = {1};
+        snprintf(path, sizeof path, "%s/fill", dir);
+        int fd = open(path, O_WRONLY | O_CREAT, 0644);
+        while (write(fd, block, sizeof block) > 0) {}
+        assert(errno == ENOSPC && !close(fd));
+        work();
+        fflush(NULL);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(pid, &status, 0) == pid);
+    return WIFEXITED(status) && WEXITSTATUS(status) == 77 ? -1 : WIFEXITED(status) && !WEXITSTATUS(status);
+}
+
+/* The files Engine maps on a RAM disk: they are made by the hook or, sized first and filled then, by stream-sync. */
+static void full_disk(void) {
+    struct sc_tap4_shm *s = sc_tap4_init("/run/enginex/tap4.shm");
+    if (s) s->armed = s->magic; /* a map it gives out can be used */
+    struct stat st; /* the USB mixer Mod maps the file when it is long enough, and dies the same way on a hole */
+    assert(s || stat("/run/enginex/tap4.shm", &st) || st.st_size < (off_t)sizeof *s);
+    int fd = open(SC_TG_FEED_PATH, O_RDWR | O_CREAT, 0644); /* stream-sync made and sized it, and found no space to fill it */
+    assert(fd >= 0 && !ftruncate(fd, SC_TG_RECORD_SIZE * SC_TG_CHANNELS));
+    struct sc_tg_record r = {.seq = 2, .flags = SC_TG_VALID, .channel = 1, .lufs = -9.0f, .posted_ns = 5}, got;
+    track_gain_map_feed();
+    if (tg_feed) (void)sc_tg_read(tg_feed, 0, &got);
+    int index = open("/run/enginex/live-stems-index", O_RDWR | O_CREAT, 0600); /* the live Stems index, the same way */
+    assert(index >= 0 && !ftruncate(index, LS_INDEX_DECKS * sizeof(struct ls_deck_index_entry)));
+    ls_poll_once("/run/enginex/live-stems-index");
+    assert(!unlink("/run/enginex/fill")); /* space again: the next poll finds the writer's record */
+    assert(pwrite(fd, &r, sizeof r, 0) == (ssize_t)sizeof r);
+    track_gain_map_feed();
+    assert(tg_feed && sc_tg_read(tg_feed, 0, &got) && got.lufs == -9.0f);
+    s = sc_tap4_init("/run/enginex/tap4.shm");
+    assert(s && s->magic == SC_TAP4_MAGIC);
+}
+
 int main(void) {
+    int full = on_a_full_ram_disk("/run/enginex", full_disk);
+    if (full < 0) printf("a full RAM disk: SKIP (root only)\n");
+    else {
+        assert(full);
+        printf("a full RAM disk gives no map instead of a SIGBUS (4-channel tap, Track Gain feed, live Stems index): PASS\n");
+    }
     unlink(SC_TAP4_PATH);
     unlink(SC_TAP_PATH);
     dsp_originals[DSP_MASTER] = (void *)mock_4ch_device;

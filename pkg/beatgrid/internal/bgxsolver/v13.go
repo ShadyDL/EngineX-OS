@@ -212,21 +212,21 @@ func givens(a, b float64) (c, s, r float64) {
 // to knot values z = f(u_r), reducing TV-Huber MM/IRLS from O(N*m^2) dense QR to O(N + m)
 // exact banded Givens QR with full QR conditioning.
 type splineBandedContext struct {
-	N, m   int
-	u      []float64 // m strictly increasing abscissas: u[0] < k_1 < ... < k_K < u[K+1]
-	h      []float64 // m-1 step sizes h[r] = u[r+1] - u[r] > 0
-	invH   []float64 // m-1 reciprocals 1 / h[r]
-	seg    []int     // interval index r in [0, m-2] for each data point i
-	alpha  []float64 // (n[i] - u[r]) / h[r] for each data point i
-	g00    []float64 // reusable interval 2x2 QR scratch (length m-1)
-	g01    []float64
-	gy0    []float64
-	g11    []float64
-	gy1    []float64
-	R0     []float64 // reusable banded upper-triangular factor (length m)
-	R1     []float64
-	R2     []float64
-	rhs    []float64
+	N, m     int
+	u        []float64 // m strictly increasing abscissas: u[0] < k_1 < ... < k_K < u[K+1]
+	h        []float64 // m-1 step sizes h[r] = u[r+1] - u[r] > 0
+	invH     []float64 // m-1 reciprocals 1 / h[r]
+	seg      []int     // interval index r in [0, m-2] for each data point i
+	alpha    []float64 // (n[i] - u[r]) / h[r] for each data point i
+	g00      []float64 // reusable interval 2x2 QR scratch (length m-1)
+	g01      []float64
+	gy0      []float64
+	g11      []float64
+	gy1      []float64
+	R0       []float64 // reusable banded upper-triangular factor (length m)
+	R1       []float64
+	R2       []float64
+	rhs      []float64
 	zScratch []float64
 }
 

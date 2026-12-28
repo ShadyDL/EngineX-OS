@@ -364,8 +364,8 @@ func localFile(ref trackRef) (string, error) {
 	return file, nil
 }
 
-// omniPlaylists adds local playlists and, outside Deezer, other services' playlists.
-func (g *tidalGateway) omniPlaylists(ctx context.Context, scope string, add func(map[string]any)) (string, error) {
+// omniPlaylists adds local playlists and, outside Deezer, other services' playlists. services ends the wait for those.
+func (g *tidalGateway) omniPlaylists(ctx, services context.Context, scope string, add func(map[string]any)) (string, error) {
 	drives := g.s.drives()
 	for _, lists := range each(ctx, drives, drivePlaylists) {
 		for _, p := range lists {
@@ -405,7 +405,7 @@ func (g *tidalGateway) omniPlaylists(ctx context.Context, scope string, add func
 	var failedMu sync.Mutex
 	var partialErr error
 	var partialProvider string
-	lists := each(ctx, others, func(ctx context.Context, v *Session) ([]providers.Playlist, error) {
+	lists := each(services, others, func(ctx context.Context, v *Session) ([]providers.Playlist, error) {
 		lists, err := g.browseLists(ctx, v)
 		if err != nil && len(lists) > 0 {
 			failedMu.Lock()
@@ -416,11 +416,12 @@ func (g *tidalGateway) omniPlaylists(ctx context.Context, scope string, add func
 		}
 		return lists, err
 	})
+	lang := sync.OnceValue(g.uiLang)
 	for i, v := range others {
 		for _, p := range lists[i] {
 			p.Title = "[" + providerLabels[v.Provider] + "] " + p.Title
 			ref := playlistRef{v.ID, v.Provider, p, v.Guest}
-			add(g.refJSON(g.addPlaylist(ref), ref))
+			add(g.namedJSON(g.addPlaylist(ref), ref, lang))
 		}
 	}
 	nasListing := g.s.jobs.NASGen() + 1 // before the NAS settings are read (#335)
@@ -622,7 +623,7 @@ func (g *tidalGateway) omniSearch(ctx context.Context, query string, selected <-
 					seenFiles[ref.file] = true
 				}
 				if id := g.addTrack(ref); id != 0 { // 0: no ID may be handed out now (#335)
-					items = append(items, g.trackJSON(id, ref.track))
+					items = append(items, g.rowJSON(id, ref.track))
 				}
 			}
 		}

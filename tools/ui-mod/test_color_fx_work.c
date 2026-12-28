@@ -39,6 +39,7 @@ void *__wrap_memmove(void *d, const void *s, size_t n) { if (audio) wbytes += n;
 
 #define LIMIT 65536u
 #define NCH 4
+#include "test_fx_memory.h"
 static struct sc_pfx_instance chan[NCH];
 static float wl[NCH][4096], wr[NCH][4096];
 static size_t worst_call, worst_cycle;
@@ -97,7 +98,7 @@ static size_t cycle(int mode, unsigned n, const char *what)
 static void setup(unsigned rate)
 {
     for (unsigned c = 0; c < NCH; ++c) {
-        memset(&chan[c], 0, sizeof chan[c]);
+        fresh_instance(&chan[c]);
         sc_pfx_instance_prepare(&chan[c]);
         chan[c].rate = rate;
     }

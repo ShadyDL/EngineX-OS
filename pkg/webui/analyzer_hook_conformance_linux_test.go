@@ -260,6 +260,7 @@ func TestHookClientConformance(t *testing.T) {
 	}
 
 	// 3. 408 on deadline (floor forced to 1 ms, timeout_ms=0 as the hook sends): fail-open, no state.
+	h.waitSlotFree()
 	oldMin, oldMax := analyzerMinTimeout, analyzerMaxTimeout
 	analyzerMinTimeout, analyzerMaxTimeout = time.Millisecond, time.Millisecond
 	if ok, _, _ := hc.run(track); ok {

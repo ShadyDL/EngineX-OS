@@ -61,7 +61,8 @@ class ShiftWindowTests(unittest.TestCase):
             # floor length here, not scipy's ceil.
             return worker._resample_np(x, a, b)[..., :x.shape[-1]*b//a].view(Tensor)
 
-        torch = SimpleNamespace(from_numpy=lambda x: x.view(Tensor), no_grad=nullcontext)
+        # SciPy asks a loaded torch for its Tensor, to tell torch's arrays from numpy's: none of these is one.
+        torch = SimpleNamespace(from_numpy=lambda x: x.view(Tensor), no_grad=nullcontext, Tensor=type('Tensor', (), {}))
         mock.patch.dict(sys.modules, {'torch': torch, 'demucs.apply': SimpleNamespace(apply_model=apply),
                                      'demucs.pretrained': SimpleNamespace(get_model=None),
                                      'julius': SimpleNamespace(resample_frac=resample)}).start()

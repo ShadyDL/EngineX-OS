@@ -713,7 +713,6 @@ func OpenFFmpegStream(path string, targetSR int, ticker Ticker) (*AVDecStream, e
 		return nil, err
 	}
 	sr := targetSR
-	ch := 2
 	bits := 16
 	codec := ""
 	var duration float64
@@ -725,7 +724,7 @@ func OpenFFmpegStream(path string, targetSR int, ticker Ticker) (*AVDecStream, e
 		if sr == 0 {
 			if ffprobeBin, perr := exec.LookPath("ffprobe"); perr == nil {
 				out, oerr := probeOutput(control, exec.Command(ffprobeBin, "-v", "error", "-select_streams", "a:0",
-					"-show_entries", "stream=sample_rate,channels,codec_name,bits_per_raw_sample,duration",
+					"-show_entries", "stream=sample_rate,codec_name,bits_per_raw_sample,duration",
 					"-of", "default=noprint_wrappers=1", path))
 				if helperWasCanceled(oerr) {
 					return nil, oerr
@@ -740,10 +739,6 @@ func OpenFFmpegStream(path string, targetSR int, ticker Ticker) (*AVDecStream, e
 						case "sample_rate":
 							if n, e := strconv.Atoi(v); e == nil && n >= 8000 && n <= 384000 {
 								sr = n
-							}
-						case "channels":
-							if n, e := strconv.Atoi(v); e == nil && n >= 1 && n <= 32 {
-								ch = n
 							}
 						case "bits_per_raw_sample":
 							if n, e := strconv.Atoi(v); e == nil && n > 0 && n <= 64 {
@@ -784,7 +779,7 @@ func OpenFFmpegStream(path string, targetSR int, ticker Ticker) (*AVDecStream, e
 	}
 	meta := StreamMeta{
 		SampleRate:      sr,
-		Channels:        ch,
+		Channels:        1, // Matches -ac 1 above.
 		BitsPerSample:   bits,
 		Format:          normalizeCodecFormat(path, codec),
 		Codec:           codec,

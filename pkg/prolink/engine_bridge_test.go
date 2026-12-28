@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/jpeg"
@@ -468,7 +469,7 @@ func TestEngineBridgeNativePerformance(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := bytes.Index(rawDAT, []byte("PQTZ"))
-	if at < 0 || binary.BigEndian.Uint32(rawDAT[at+4:]) != 24 || binary.BigEndian.Uint32(rawDAT[at+16:]) != 0x00800000 {
+	if at < 0 || binary.BigEndian.Uint32(rawDAT[at+4:]) != 24 || binary.BigEndian.Uint32(rawDAT[at+16:]) != 0x00080000 { // crate-digger, python-prodj-link and rekordbox.BuildPQTZ
 		t.Fatal("PQTZ wire header differs from the documented byte layout")
 	}
 	wantTimes := []uint32{0, 500, 1000, 1500, 2167, 2833, 3500}
@@ -509,13 +510,13 @@ func TestEngineBridgeNativePerformance(t *testing.T) {
 			t.Errorf("extended cue: %+v", got[1])
 		}
 	}
-	if len(dat.Waveforms) != 1 || dat.Waveforms[0].Tag != "PWAV" || dat.Waveforms[0].EntryBytes != 1 || len(dat.Waveforms[0].Data) != 400 {
+	if len(dat.Waveforms) != 2 || dat.Waveforms[1].Tag != "PWV2" || len(dat.Waveforms[1].Data) != 100 || dat.Waveforms[0].Tag != "PWAV" || dat.Waveforms[0].EntryBytes != 1 || len(dat.Waveforms[0].Data) != 400 {
 		t.Fatalf("missing preview PWAV waveform: %+v", dat.Waveforms)
 	}
-	if len(ext.Waveforms) != 2 || len(two.Waveforms) != 2 {
+	if len(ext.Waveforms) != 3 || len(two.Waveforms) != 2 || ext.Waveforms[0].Tag != "PWV3" || len(ext.Waveforms[0].Data) != len(ext.Waveforms[1].Data)/2 {
 		t.Fatal("missing measured waveforms")
 	}
-	w5, w4 := ext.Waveforms[0], ext.Waveforms[1]
+	w5, w4 := ext.Waveforms[1], ext.Waveforms[2]
 	w7, w6 := two.Waveforms[0], two.Waveforms[1]
 	if w5.Tag != "PWV5" || w5.EntryBytes != 2 || len(w5.Data) != 600*2 || w4.Tag != "PWV4" || w4.EntryBytes != 6 || len(w4.Data) != 1200*6 ||
 		w7.Tag != "PWV7" || len(w7.Data) != 600*3 || w6.Tag != "PWV6" || w6.EntryBytes != 3 || len(w6.Data) != 1200*3 {
@@ -542,6 +543,56 @@ func TestEngineBridgeNativePerformance(t *testing.T) {
 		t.Fatalf("stale tracks/playlists retained after source edit: %+v / %+v", refreshed.Tracks, refreshed.Playlists)
 	}
 
+}
+
+func TestEngineBridgePlaylistSourceIdentity(t *testing.T) {
+	bridgeNoStreams(t)
+	for _, tc := range []struct {
+		name, edit string
+		want       []uint32
+	}{
+		{"known", "", []uint32{30, 10, 4, 5, 20}},
+		{"missing", "DROP TABLE Information", []uint32{4, 5}},
+		{"blank", "UPDATE Information SET uuid=NULL", []uint32{4, 5}},
+		{"ambiguous", "INSERT INTO Information(uuid) VALUES('drive-B')", []uint32{4, 5}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mdb, root, db := testlibrary.Create(t)
+			testlibrary.Schema303(t, db)
+			for _, id := range []int{4, 5, 10, 20, 30} {
+				bridgeExec(t, db, "INSERT INTO Track(id,title,path) VALUES(?,?,?)", id, fmt.Sprintf("A/%d", id), fmt.Sprintf("../Music/%d.wav", id))
+			}
+			// Chain order, not row order: A/30 -> B/20 -> A/10 -> missing -> NULL/4 -> ''/5 -> A/20.
+			// Filtering foreign rows out of the query would strand A/30 at the end.
+			bridgeExec(t, db, `UPDATE Information SET uuid='drive-A';
+				INSERT INTO Playlist(id,title,parentListId) VALUES (10,'Mixed',0),(11,'Foreign',0);
+				INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId) VALUES
+				(9,10,30,'drive-A',4),(4,10,20,'drive-B',1),(1,10,10,' drive-A ',6),
+				(6,10,9999,'drive-A',7),(7,10,4,NULL,8),(8,10,5,'',2),(2,10,20,'drive-A',0),
+				(12,11,20,'drive-B',0)`)
+			if tc.edit != "" {
+				bridgeExec(t, db, tc.edit)
+			}
+			before, err := os.ReadFile(mdb)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := prolink.SyncEngineToPioneerExport(root); err != nil {
+				t.Fatal(err)
+			}
+			lib := bridgeReadLibrary(t, root)
+			if len(lib.Tracks) != 5 || lib.Tracks[3].ID != 20 || lib.Tracks[3].Title != "A/20" {
+				t.Fatalf("local track inventory changed: %+v", lib.Tracks)
+			}
+			if len(lib.Playlists) != 2 || lib.Playlists[0].ID != 10 || lib.Playlists[1].ID != 11 ||
+				!reflect.DeepEqual(lib.Playlists[0].Tracks, tc.want) || len(lib.Playlists[1].Tracks) != 0 {
+				t.Errorf("exported %+v, want Mixed=%v Foreign=[]", lib.Playlists, tc.want)
+			}
+			if after, err := os.ReadFile(mdb); err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("source m.db changed or unreadable: %v", err)
+			}
+		})
+	}
 }
 
 func TestEngineBridgeIncrementalAndWALRefresh(t *testing.T) {
@@ -818,5 +869,100 @@ func bridgeWaitExportComplete(t *testing.T, root string) {
 			t.Fatal("background export did not finish automatically")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// The export for CDJs works through the drive's library in the background, with m.db open for as long as it takes: a drive that is
+// ejected meanwhile stayed busy (discussion 554). It ends at the first of Engine's tries, and goes on where it stopped the next time.
+func TestEngineBridgeLetsGoOfADriveBeingEjected(t *testing.T) {
+	bridgeNoStreams(t)
+	old := prolink.EjectingDir
+	prolink.EjectingDir = t.TempDir()
+	t.Cleanup(func() { prolink.EjectingDir = old })
+	_, root, db := testlibrary.Create(t)
+	for id := 1; id <= 120; id++ {
+		bridgeExec(t, db, `INSERT INTO Track(id,title,path,filename,length) VALUES(?,?,?,?,4)`, id, fmt.Sprintf("Track %d", id), fmt.Sprintf("../Music/%d.wav", id), fmt.Sprintf("%d.wav", id))
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	try := func(ago time.Duration) {
+		mark, at := prolink.EjectingMark(root), time.Now().Add(-ago)
+		if err := errors.Join(os.WriteFile(mark, nil, 0o600), os.Chtimes(mark, at, at)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	try(0)
+	if err := prolink.SyncEngineToPioneerExport(root); err != nil {
+		t.Fatal(err)
+	}
+	stamp := filepath.Join(root, "PIONEER/rekordbox/.enginex-stamp")
+	open := func() (out []string) {
+		fds, _ := os.ReadDir("/proc/self/fd")
+		for _, fd := range fds {
+			if l, _ := os.Readlink("/proc/self/fd/" + fd.Name()); strings.HasPrefix(l, root+"/") {
+				out = append(out, l)
+			}
+		}
+		return out
+	}
+	for end := time.Now().Add(1500 * time.Millisecond); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		try(0)
+	}
+	if held := open(); len(held) > 0 {
+		t.Fatalf("still open while Engine tries to unmount the drive: %v", held)
+	}
+	if _, err := os.Stat(stamp); err == nil {
+		t.Fatal("the export went on over a drive that is being ejected")
+	}
+	try(time.Minute) // that Eject failed, or was given up: its mark is still there
+	if err := prolink.SyncEngineToPioneerExport(root); err != nil {
+		t.Fatal(err)
+	}
+	bridgeWaitExportComplete(t, root)
+}
+
+// A song of an Engine library keeps its album on the way to a CDJ.
+func TestEngineBridgeKeepsTheAlbum(t *testing.T) {
+	bridgeNoStreams(t)
+	_, root, db := testlibrary.Create(t)
+	bridgeExec(t, db, `INSERT INTO Track(id,path,filename,title,album,length) VALUES(1,'../Music/a.wav','a.wav','Low Tide','Shore',4)`)
+	if err := prolink.SyncEngineToPioneerExport(root); err != nil {
+		t.Fatal(err)
+	}
+	if got := bridgeReadLibrary(t, root).Tracks[0]; got.Album != "Shore" {
+		t.Fatalf("the album is %q", got.Album)
+	}
+}
+
+// The stars, the year, the bit rate and the day of a song in an Engine library reach a CDJ as they are. Engine counts 20 for a star; 1 to 5
+// stands in rows that an older version took from a rekordbox stick.
+func TestEngineBridgeKeepsTheStars(t *testing.T) {
+	bridgeNoStreams(t)
+	_, root, db := testlibrary.Create(t)
+	ratings := []int{0, 20, 40, 60, 80, 100, 1, 3, 5, 55, 200, -1}
+	for i, r := range ratings {
+		bridgeExec(t, db, `INSERT INTO Track(id,path,filename,title,length,rating,year,bitrate,dateAdded) VALUES(?,?,?,?,4,?,1998,256,1792411200)`, i+1, fmt.Sprintf("../Music/%d.wav", i), fmt.Sprintf("%d.wav", i), fmt.Sprint(r), r)
+	}
+	bridgeExec(t, db, `INSERT INTO Track(id,path,filename,title,length) VALUES(90,'../Music/z.wav','z.wav','none',4)`)
+	if err := prolink.SyncEngineToPioneerExport(root); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int{"0": 0, "20": 1, "40": 2, "60": 3, "80": 4, "100": 5, "1": 1, "3": 3, "5": 5, "55": 3, "200": 5, "-1": 0, "none": 0}
+	for _, song := range bridgeReadLibrary(t, root).Tracks {
+		if stars, known := want[song.Title]; !known || song.Rating != stars {
+			t.Errorf("rating %s: %d stars, want %d", song.Title, song.Rating, stars)
+		}
+		year, rate, day := 1998, 256, "2026-10-19"
+		if song.Title == "none" {
+			year, rate, day = 0, 320, ""
+		}
+		if song.Year != year || song.Bitrate != rate || song.DateAdded != day {
+			t.Errorf("%s: year %d, %d kbit/s, came on %q", song.Title, song.Year, song.Bitrate, song.DateAdded)
+		}
+		delete(want, song.Title)
+	}
+	if len(want) != 0 {
+		t.Fatalf("songs missing: %v", want)
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Cd1s/EngineX-OS/internal/engineproc"
 	"github.com/Cd1s/EngineX-OS/pkg/enginedb"
 	"github.com/Cd1s/EngineX-OS/pkg/rbstate"
 )
@@ -47,6 +48,8 @@ type window struct {
 	built          bool                    // library was built fresh from exports; holds no legacy artwork
 	missingCovers  int                     // tracks with artwork missing AlbumArt linkage left for next/window
 	pendingRepairs int                     // stock-OA rows left over on an OnDemand mount that hit its deadline
+	owedLeft       int                     // rows whose cues are owed the window did not look at (cues_owed.go)
+	owedOnly       bool                    // the exports are unchanged and were not read: the window is for those rows alone
 	rulesLeft      int                     // OnDemand rows filled under other rules the window did not look at (#318, rules_reset.go)
 	exportChanged  bool                    // source export stamp differed from snapshot on this mount (#381-2)
 	took           laps                    // where the time of the commits and of the staged step went
@@ -196,6 +199,12 @@ func (w *window) run() (err error) {
 	} else {
 		w.leaveExtra(first, firstListExtra, "the first library")
 		return nil
+	}
+	// Before staged data and before the rules: both take a row by what it holds.
+	if err == nil && !w.built && !w.next && w.lib != nil {
+		if err = w.settleOwedCues(); err == nil && !w.left {
+			err = w.showStars()
+		}
 	}
 	// Staged data is applied in place by the window the job asked for, and by a run without a
 	// kill: an insert gives the DJ the stick. In OnDemand mode, tracks are read directly at load.
@@ -540,6 +549,10 @@ func (w *window) saveIfChanged() error {
 // count fills the snapshot's header (what it was made from, what is pending) and its tracks' refs.
 func (w *window) count() {
 	s := w.snap
+	if w.owedOnly {
+		s.Header.CuesOwed, s.Header.AllSettled = snapshotOwesCues(s), rbstate.ComputeAllSettled(s)
+		return
+	}
 	wantMode := rbstate.ModeFull
 	if w.o.OnDemand {
 		wantMode = rbstate.ModeOnDemand
@@ -604,6 +617,7 @@ func (w *window) count() {
 		p.Perf += max(w.rulesLeft, exportPending)
 	}
 	s.Pending = p
+	s.Header.CuesOwed = snapshotOwesCues(s)
 	s.Header.BrowseAt, s.Header.BrowseStamp = 0, ""
 	s.Header.AllSettled = rbstate.ComputeAllSettled(s)
 }
@@ -834,6 +848,17 @@ func (w *window) putLists(b *enginedb.Batch, idx []int) error {
 	return nil
 }
 
+// When the worker cannot make a second library, retry in the existing
+// time-bounded mount transaction instead of handing the same work back to it.
+// Never start extra writes on a full or unmeasurable volume.
+func (w *window) windowOnly() bool {
+	if w.next || !w.o.OnDemand {
+		return false
+	}
+	only, _ := nextRoom(w.dir, w.snap.LibraryUUID, true)
+	return only
+}
+
 // apply writes a plan: removed, moved and new rows (while the window has time) and the lists in
 // one transaction, then the rows whose export fields changed (updateRows).
 func (w *window) apply(p *Plan) error {
@@ -858,9 +883,12 @@ func (w *window) apply(p *Plan) error {
 		rows.entries += len(w.view.Lists[at].Tracks)
 	}
 	listDirtyCommit := listCommitExtra(len(p.PutLists)+len(p.RemoveLists), rows.entries)
+	listAndCommit := work{lists: len(p.PutLists) + len(p.RemoveLists), entries: rows.entries, commits: 1, tracks: len(s.Tracks)}.cost() + listDirtyCommit
 	if !w.st.fits(rows) || (!w.next && !w.st.kill.IsZero() && time.Until(w.st.kill.Add(-spare)) < rows.cost()+listDirtyCommit) {
-		w.leaveExtra(rows, listDirtyCommit, "the rows and lists")
-		return nil
+		if !w.st.must(max(listAndCommit, 2*time.Second)) || !w.windowOnly() {
+			w.leaveExtra(rows, listDirtyCommit, "the rows and lists")
+			return nil
+		}
 	}
 	if !p.structural() {
 		if err := w.updateRows(p.UpdateTracks); err != nil {
@@ -877,7 +905,6 @@ func (w *window) apply(p *Plan) error {
 	}
 	defer b.Rollback()
 	commitCost := work{commits: 1, tracks: len(s.Tracks)}.cost() + listDirtyCommit
-	listAndCommit := work{lists: len(p.PutLists) + len(p.RemoveLists), entries: rows.entries, commits: 1, tracks: len(s.Tracks)}.cost() + listDirtyCommit
 	cutRows := false
 	for idx, key := range p.RemoveTracks {
 		if w.rest != nil && idx&15 == 0 {
@@ -1121,8 +1148,8 @@ func (w *window) updateRows(idx []int) error {
 		}
 	}
 	if all := len(writeIdx); all > 0 && !w.st.fits(cost(all)) {
-		room := nextRoom(w.dir, w.snap.LibraryUUID)
-		if room == nil {
+		windowOnly, room := nextRoom(w.dir, w.snap.LibraryUUID, w.o.OnDemand)
+		if room == nil || (w.o.OnDemand && !windowOnly) {
 			w.res.Updated += skippedWrites
 			w.leave(cost(all), "the rows' export fields")
 			return nil
@@ -1196,7 +1223,7 @@ func (w *window) maybeBackfillDirectCovers() error {
 
 func (w *window) backfillDirectCovers(idx []int) error {
 	coverCost := work{updates: len(idx), commits: 1 + len(idx)/updateBatch, tracks: len(w.snap.Tracks)}
-	if !w.next && !w.st.fits(coverCost) {
+	if !w.next && !w.st.fits(coverCost) && !w.windowOnly() {
 		w.missingCovers = len(idx)
 		w.leave(coverCost, "missing track covers")
 		return nil
@@ -1369,6 +1396,8 @@ func (w *window) applyStaged() error {
 					t.Synced = nil
 				}
 				kept++
+			} else {
+				t.CuesOwed, t.CuesKept = false, false
 			}
 			t.FastCues, t.FastLoops, t.FastActive, t.FastKnown = nil, nil, 0, false
 			// A list waveform only for a row the stick's library has, and not when the job staged the
@@ -1516,8 +1545,7 @@ func isEngineCopyingForArtwork() bool {
 		if _, err := strconv.Atoi(e.Name()); err != nil {
 			continue
 		}
-		comm, err := os.ReadFile(filepath.Join(artworkProcDir, e.Name(), "comm"))
-		if err != nil || strings.TrimSpace(string(comm)) != "Engine" {
+		if !engineproc.IsEngine(filepath.Join(artworkProcDir, e.Name())) {
 			continue
 		}
 		fds, err := os.ReadDir(filepath.Join(artworkProcDir, e.Name(), "fd"))

@@ -251,4 +251,3 @@ func resamplePolyBatchFast(buf, filtFlat, dst []float32, nOut, taps, up, qStep, 
 	_ = filtFlat[up*taps-1]
 	resamplePolyBatchNEON64(&buf[0], &filtFlat[0], &dst[0], nOut, taps, up, qStep, rStep, p0)
 }
-

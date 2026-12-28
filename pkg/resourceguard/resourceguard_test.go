@@ -5,6 +5,8 @@ package resourceguard
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"os/exec"
 	"runtime"
 	"slices"
@@ -219,5 +221,78 @@ func TestMultiCPUProcessCanWidenInheritedAffinity(t *testing.T) {
 		if _, err := New(Config{CPUs: []int{maxCPUs}}).ApplyToProcess(pid); err == nil {
 			t.Fatal("accepted an audio-only affinity")
 		}
+	}
+}
+
+// The process has one Go processor. While a song is analysed, somebody who has to do something at a certain moment (a beat for a CDJ) does it
+// then, not when the runtime takes the processor from the analysis after 10 to 20 ms.
+func TestThrottleLetsOthersGoFirst(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- New(Config{Disabled: true, ThrottleWork: time.Hour, ThrottleSleep: time.Millisecond}).Run(ctx, func(th *Throttle) error {
+			sum := 0.0
+			for {
+				for i := range 20000 { // some tens of microseconds of work, as between two ticks of an analysis
+					sum += math.Sqrt(float64(i))
+				}
+				if err := th.Tick(); err != nil {
+					if sum < 0 {
+						t.Log(sum)
+					}
+					return err
+				}
+			}
+		})
+	}()
+	var late []time.Duration
+	for range 60 {
+		at := time.Now().Add(7 * time.Millisecond)
+		time.Sleep(time.Until(at))
+		late = append(late, time.Since(at))
+	}
+	stop()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	slices.Sort(late)
+	if half := late[len(late)/2]; half > 6*time.Millisecond {
+		t.Fatalf("beside an analysis everything is %v late (most %v)", half, late[len(late)-1])
+	}
+	t.Logf("late: half of them %v, most %v", late[len(late)/2], late[len(late)-1])
+}
+
+// A thread that has to do something in time has the ordinary priority again beside the others of a process that has the lowest one.
+func TestPunctualLeavesTheLowestPriority(t *testing.T) {
+	if unix.Geteuid() != 0 {
+		t.Skip("needs the right to it")
+	}
+	done := make(chan string, 1)
+	go func() {
+		runtime.LockOSThread() // the thread ends with this
+		applyCurrentThread(Config{CPU: 3, SchedIdle: true, Nice: 19})
+		was, err := unix.SchedGetAttr(0, 0)
+		if err != nil || was.Policy != unix.SCHED_IDLE {
+			done <- "not at the lowest priority to begin with"
+			return
+		}
+		if err := Punctual(); err != nil {
+			t.Errorf("no ordinary priority: %v", err)
+		}
+		is, err := unix.SchedGetAttr(0, 0)
+		if err != nil || is.Policy != unix.SCHED_NORMAL || is.Nice != 0 {
+			done <- fmt.Sprintf("%+v %v", is, err)
+			return
+		}
+		from := time.Now()
+		if Sleep(20 * time.Millisecond); time.Since(from) < 19*time.Millisecond {
+			done <- "it did not sleep"
+			return
+		}
+		done <- ""
+	}()
+	if bad := <-done; bad != "" {
+		t.Fatal(bad)
 	}
 }

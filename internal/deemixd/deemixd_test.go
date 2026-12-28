@@ -329,3 +329,110 @@ func TestMainExitsCleanlyWhenPortIsTaken(t *testing.T) {
 		t.Fatalf("second instance must exit 0 so systemd does not respawn it: %v", err)
 	}
 }
+
+// Eight Stems taps on streamed rows and then LOAD on a ninth track: the deck's track stood behind all eight downloads, and Engine gave up on
+// it. What a deck waits for has a place beside the row; a track that is in the row already moves there when a deck asks for it.
+func TestADeckDoesNotWaitBehindTheRow(t *testing.T) {
+	d := testDaemon(t)
+	writeState(t, filepath.Join(d.stateDir, "deezer-owner.json"), `{"ARL":"`+strings.Repeat("a", 192)+`"}`)
+	var mu sync.Mutex
+	gates := map[string]chan struct{}{}
+	gate := func(id string) chan struct{} {
+		mu.Lock()
+		defer mu.Unlock()
+		if gates[id] == nil {
+			gates[id] = make(chan struct{})
+		}
+		return gates[id]
+	}
+	began := make(chan string, 64)
+	d.download = func(ctx context.Context, arl, id, path string, opts deezer.DownloadOptions) (string, error) {
+		began <- id
+		select {
+		case <-gate(id):
+		case <-ctx.Done():
+		}
+		return "flac", os.WriteFile(path, []byte("audio"), 0o600)
+	}
+	h := d.routes()
+	ask := func(id string, first bool) job {
+		body := `{"url":"https://www.deezer.com/track/` + id + `","bitrate":9,"allowLossy":true`
+		if first {
+			body += `,"first":true`
+		}
+		return enqueueTest(t, h, body+"}")
+	}
+	next := func(want string) {
+		t.Helper()
+		select {
+		case id := <-began:
+			if id != want {
+				t.Fatalf("download %s began, want %s", id, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("download %s does not begin", want)
+		}
+	}
+	nothing := func(why string) {
+		t.Helper()
+		select {
+		case id := <-began:
+			t.Fatalf("%s, but %s began", why, id)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	ask("1", false)
+	next("1")
+	var row []job
+	for _, id := range []string{"2", "3", "4", "5", "6", "7", "8"} {
+		row = append(row, ask(id, false))
+		time.Sleep(2 * time.Millisecond) // the row is in the order it was asked for
+	}
+	nothing("the row goes one at a time")
+	ask("9", true) // LOAD
+	next("9")
+	ask("10", true) // LOAD on the other deck: one place, not two
+	nothing("two downloads at a time are the most")
+	close(gate("9"))
+	next("10")
+	close(gate("10"))
+	// LOAD on a track that is in the row already.
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("POST", "/api/queue/"+row[4].ID+"/first", nil))
+	if w.Code != 200 {
+		t.Fatalf("moving a job up: %d %s", w.Code, w.Body)
+	}
+	next("6")
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/api/queue/"+row[4].ID+"/first", nil)) // the deck asks again
+	close(gate("6"))
+	nothing("the others stay in the row")
+	for _, id := range []string{"1", "2", "3", "4", "5", "7"} { // the row goes on in its order
+		close(gate(id))
+		next(map[string]string{"1": "2", "2": "3", "3": "4", "4": "5", "5": "7", "7": "8"}[id])
+	}
+	close(gate("8"))
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("POST", "/api/queue/none/first", nil))
+	if w.Code != 404 {
+		t.Fatalf("an unknown job: %d", w.Code)
+	}
+	d.wg.Wait()
+}
+
+// A full row (an offline playlist) does not turn a deck away.
+func TestAFullRowStillTakesADecksTrack(t *testing.T) {
+	d := testDaemon(t)
+	writeState(t, filepath.Join(d.stateDir, "deezer-owner.json"), `{"ARL":"`+strings.Repeat("a", 192)+`"}`)
+	release := make(chan struct{})
+	d.download = func(ctx context.Context, arl, id, path string, opts deezer.DownloadOptions) (string, error) {
+		<-release
+		return "", errors.New("test stopped")
+	}
+	h := d.routes()
+	for range maxPending {
+		enqueueTest(t, h, trackRequest)
+	}
+	enqueueTest(t, h, strings.Replace(trackRequest, "{", `{"first":true,`, 1))
+	close(release)
+	d.wg.Wait()
+}

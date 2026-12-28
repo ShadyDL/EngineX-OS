@@ -16,7 +16,7 @@ from test_stems_reanalyze_qml import run_node
 
 CHANGED = "This track changed or could not be checked. Open it again from the list and try again."
 CHANGED_AFTER = "This track changed after its Stems were removed. Open it again from the list and tap Stems to analyze it."
-COULD_NOT_START = "The Stems were removed but the new analysis could not start. Tap Stems to analyze the track."
+COULD_NOT_START = "The new analysis could not start. The track keeps its old Stems."
 
 # Every way the number can come to mean another song after the question opened.
 CHANGES = [
@@ -31,8 +31,8 @@ CHANGES = [
 # One mutable description of where Engine says the track is: the resolver of every test below reads it.
 WORLD = r"""
 const world = {db: 'file:///media/USB/Engine%20Library/Database2/m.db', uuid: 'u', tid: '42', uri: 'file:///media/USB/Music/Song.flac'};
-Planck.librarianController.collectionController.getTrackUrisFromUniversalIds = ids =>
-  world.uri ? (world.db + '?databaseUuid=' + world.uuid + '&trackId=' + world.tid + '&uri=' + world.uri + '#' + encodeURIComponent(world.uri)) : '';
+Planck.librarianController.collectionController.getTrackUrisFromUniversalIds = ids =>  // as Engine: one slot holds the track
+  world.uri && Number(ids[0]) < 281474976710656 ? (world.db + '?databaseUuid=' + world.uuid + '&trackId=' + world.tid + '&uri=' + world.uri + '#' + encodeURIComponent(world.uri)) : '';
 const reset = () => { idle(); log.length = 0; prompts.length = 0; dropped.length = 0; scReFlow = null; scReFlowPin = null; scReRender = null;
   scReAsking = ''; scReOpenAt = {}; scReStaleUid = ''; timerArmed = false; renderTimerArmed = false; scStemOrigin = {};
   Object.assign(world, {db: 'file:///media/USB/Engine%20Library/Database2/m.db', uuid: 'u', tid: '42', uri: 'file:///media/USB/Music/Song.flac'}); };

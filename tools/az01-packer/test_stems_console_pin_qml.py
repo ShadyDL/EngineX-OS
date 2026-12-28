@@ -252,14 +252,114 @@ const request = (external, action) => {
 
 
 @unittest.skipUnless(shutil.which("node"), "Node is required")
+class FirstStemsTest(unittest.TestCase):
+    """#549: a Console request for a song that has no Stems. Nothing is removed; the rest is a Recalculate's way after its removal."""
+
+    def js(self, body):
+        res = run(SLOTS + PIN + body)
+        self.assertEqual(res.returncode, 0, res.stderr[-3000:])
+
+    def test_it_renders_after_the_servers_last_look_and_removes_nothing(self):
+        self.js(r"""
+clean(); verifies.length = 0; verifyReply = null; verifyHeld = null;
+scMgrStart(usb('n1', 'render'));
+assert.deepEqual(verifies, ['n1']); assert.deepEqual(log, [], 'not before the server has answered');
+assert.equal(scReFlow, null); assert.ok(scReRender);
+scMgrStart(usb('n2', 'render')); assert.deepEqual(sent, [{id: 'n2', status: 'failed', reason: 'busy'}]); sent.length = 0;
+verifyHeld({ok: true});
+assert.deepEqual(log, [['render', String(U + 42)]]);
+scReQueued('/lib1/43 usb-uuid'); assert.deepEqual(sent, []);
+scReQueued('/lib1/42 usb-uuid'); assert.deepEqual(sent, [{id: 'n1', status: 'done', reason: 'render_queued'}]);
+assert.equal(scReRender, null); assert.equal(renderTimerArmed, false);
+// Exported by the computer: Engine names the song's origin.
+clean(); verifyReply = {ok: true};
+scMgrStart(usb('n3', 'render', {originTrackId: 501, originUuid: 'Desk-UUID'}));
+scReQueued('/lib1/501 other-uuid'); assert.deepEqual(sent, []);
+scReQueued('/lib1/501 desk-uuid'); assert.deepEqual(sent, [{id: 'n3', status: 'done', reason: 'render_queued'}]);
+// A Recalculate after it says its own words again.
+clean(); scMgrStart(usb('r1', 'recalculate')); scReRemoved([U + 42]); scReQueued('/lib1/42 usb-uuid');
+assert.deepEqual(sent, [{id: 'r1', status: 'done', reason: 'render_started'}]);
+""")
+
+    def test_what_keeps_it_back_has_a_reason_of_its_own_and_never_speaks_of_old_stems(self):
+        self.js(r"""
+verifyReply = {ok: true};
+// Engine takes no song it cannot do: it names none, and the wait ends.
+clean(); scMgrStart(usb('a', 'render')); assert.ok(renderTimerArmed); scReRenderLate();
+assert.deepEqual(sent, [{id: 'a', status: 'failed', reason: 'not_taken'}]); assert.equal(scReRender, null);
+// The server sees another song, or Stems, by now.
+clean(); verifyReply = {ok: false, reason: 'has_stems'}; scMgrStart(usb('b', 'render'));
+assert.deepEqual(log, []); assert.deepEqual(sent, [{id: 'b', status: 'failed', reason: 'changed'}]);
+verifyReply = {ok: true};
+// Another file under that number.
+clean(); const req = usb('c', 'render'); req.pin.places[0].file = '/media/S1/Other.flac'; scMgrStart(req);
+assert.deepEqual(log, []); assert.deepEqual(sent, [{id: 'c', status: 'failed', reason: 'changed'}]);
+// Loaded while the server looked.
+clean(); verifyReply = null; verifyHeld = null; scMgrStart(usb('d', 'render'));
+const was = scReOccupancy; scReOccupancy = () => 'loaded'; verifyHeld({ok: true}); scReOccupancy = was;
+assert.deepEqual(log, []); assert.deepEqual(sent, [{id: 'd', status: 'skipped', reason: 'loaded'}]);
+verifyReply = {ok: true};
+// An Engine without its removal can still make them; one without the render cannot.
+clean(); const q = root.scStemQueue, remove = q.removeStemsFromDrive, render = q.startRenderTracks;
+q.removeStemsFromDrive = undefined; scMgrStart(usb('e', 'render')); assert.deepEqual(log, [['render', String(U + 42)]]); q.removeStemsFromDrive = remove;
+clean(); q.startRenderTracks = undefined; scMgrStart(usb('f', 'render')); q.startRenderTracks = render;
+assert.deepEqual(sent, [{id: 'f', status: 'failed', reason: 'unavailable'}]);
+""")
+
+
+@unittest.skipUnless(shutil.which("node"), "Node is required")
 class NativeTrackURITest(unittest.TestCase):
     def js(self, body):
         res = run(NATIVE + body)
         self.assertEqual(res.returncode, 0, res.stderr[-3000:])
 
+    # #538: two sticks whose track numbers collide, beside the internal library's same number, none of their rows drawn
+    # (scStemSlots is empty): Engine answers for a drive's slot all the same.
+    TWO = r"""
+const cardUUID = '2d50abbe-75ba-4021-94c1-b9398b3434f3';
+const card = outside.replaceAll(usbUUID, cardUUID).replace('URIUSB', 'CARD');
+lines[10*281474976710656+1] = card;
+const onCard = action => ({id:'card', action, libraryUuid:cardUUID, trackId:1,
+  pin:pinOf(cardUUID, 1, '/media/CARD/Engine Library', '/media/CARD/music/outside.wav')});
+"""
+
+    def test_a_drive_whose_rows_were_never_drawn_is_found_and_only_it(self):
+        self.js(self.TWO + r"""
+assert.deepEqual(scStemSlots, {});
+for (const [q, uid] of [[request(true,'delete'), base+1], [onCard('delete'), 10*281474976710656+1], [request(false,'delete'), 1]]) {
+  scMgrStart(q);
+  assert.deepEqual(log.splice(0), [['remove', String(uid)]], q.libraryUuid);
+  scReRemoved([uid]);
+  assert.equal(sent.pop().status, 'done');
+}
+// The highest slot a universal id can hold.
+lines[31*281474976710656+1] = lines[base+1]; delete lines[base+1];
+assert.equal(scMgrMaps(request(true,'delete')).uid, String(31*281474976710656+1));
+""")
+
+    def test_colliding_numbers_never_reach_the_other_drive(self):
+        self.js(self.TWO + r"""
+const q = request(true, 'delete');
+// The asked-for stick is gone: the card and the internal library have the same number, and neither is touched.
+delete lines[base+1];
+scMgrStart(q);
+assert.deepEqual(log, []);
+assert.equal(sent.pop().reason, 'identity');
+// Another stick with this library and number but another folder (a copy): refused.
+lines[10*281474976710656+1] = outside.replace('URIUSB', 'COPY');
+scMgrStart(q);
+assert.deepEqual(log, []);
+assert.equal(sent.pop().reason, 'changed');
+// The same library in two slots, both never drawn: they cannot be told apart.
+lines[base+1] = outside;
+scMgrStart(q);
+assert.deepEqual(log, []);
+assert.equal(sent.pop().reason, 'identity');
+""")
+
     def test_internal_and_vfat_same_number_different_slots(self):
         self.js(r"""
-assert.equal(scMgrMaps(request(true,'delete')).why, 'identity'); // not drawn yet
+assert.equal(scMgrMaps(request(true,'delete')).uid, String(base+1)); // found without a drawn row (#538)
 assert.equal(scStemSlot(base+1).uuid, usbUUID);
 for (const external of [false,true]) for (const action of ['recalculate','delete']) {
   const uid=String((external?base:0)+1), q=request(external,action);

@@ -34,6 +34,8 @@ const (
 	bpmRateLimitWait = 5 * time.Minute
 	bpmQueueLimit    = 2000
 	maxBPMEntries    = 20000
+	// bpmSaveGap is the least time between two writes of the cache for single answers (Put).
+	bpmSaveGap = 30 * time.Second
 	// Per-track catalog lookups are network waits, so a few at a time cost no CPU. Spotify keeps
 	// its own one-at-a-time gate, and Deezer calls are spaced by deezerGap.
 	bpmLookupWorkers = 3
@@ -107,6 +109,11 @@ type BPMStore struct {
 	spotifyGate     chan struct{}
 	// Deezer's request spacing (deezerGap).
 	deezerNext time.Time
+
+	// dirty: a tempo is not on disk yet; saveTimer writes it, bpmSaveGap after the last write (at savedAt).
+	dirty     bool
+	savedAt   time.Time
+	saveTimer *time.Timer
 }
 
 // workerContextLocked is the context every background lookup runs under; Close cancels it.
@@ -193,18 +200,36 @@ func (b *BPMStore) load() {
 
 // Put records a tempo for a track. A measured value replaces a looked-up one, and
 // never the other way round.
+//
+// The cache is one file of up to 20,000 tracks, and writing it takes 40 ms of CPU at that size (0.2 s on a deck), so single answers are
+// written at most every bpmSaveGap and when the store is closed. A lost one is only looked up again.
 func (b *BPMStore) Put(t Track, info BPMInfo) error {
-	if info.BPM <= 0 {
-		return nil
-	}
-	info.BPM = math.Round(info.BPM*10) / 10
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.load()
-	if b.known[bpmKey(t)].Measured && !info.Measured {
+	if !b.recordLocked(t, info) {
 		return nil
 	}
-	if _, exists := b.known[bpmKey(t)]; !exists && len(b.known) >= maxBPMEntries {
+	if wait := time.Until(b.savedAt.Add(bpmSaveGap)); wait > 0 && !b.closed {
+		if b.saveTimer == nil {
+			b.saveTimer = time.AfterFunc(wait, b.flush)
+		}
+		return nil
+	}
+	return b.saveLocked()
+}
+
+// recordLocked keeps info for t, and reports whether that changed anything.
+func (b *BPMStore) recordLocked(t Track, info BPMInfo) bool {
+	if info.BPM <= 0 {
+		return false
+	}
+	info.BPM = math.Round(info.BPM*10) / 10
+	b.load()
+	old, exists := b.known[bpmKey(t)]
+	if old.Measured && !info.Measured || exists && old == info {
+		return false
+	}
+	if !exists && len(b.known) >= maxBPMEntries {
 		evicted := false
 		for k, v := range b.known {
 			if !v.Measured {
@@ -221,10 +246,29 @@ func (b *BPMStore) Put(t Track, info BPMInfo) error {
 		}
 	}
 	b.known[bpmKey(t)] = info
-	return b.saveLocked()
+	b.dirty = true
+	return true
 }
 
-func (b *BPMStore) saveLocked() error { return SaveJSON(b.Path, b.known) }
+func (b *BPMStore) saveLocked() error {
+	if b.saveTimer != nil {
+		b.saveTimer.Stop()
+		b.saveTimer = nil
+	}
+	b.dirty, b.savedAt = false, time.Now()
+	err := SaveJSON(b.Path, b.known)
+	b.dirty = err != nil // tried again with the next answer, and at Close
+	return err
+}
+
+// flush writes what Put left for later.
+func (b *BPMStore) flush() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.dirty && !b.closed {
+		_ = b.saveLocked()
+	}
+}
 
 // Apply fills in what is already known.
 func (b *BPMStore) Apply(tracks []Track) {
@@ -452,6 +496,11 @@ func (b *BPMStore) Close() {
 	}
 	b.mu.Unlock()
 	b.workers.Wait()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.dirty {
+		_ = b.saveLocked()
+	}
 }
 
 // queueLocked adds a track to a work channel and starts another worker for it, up to limit.
@@ -630,15 +679,22 @@ func (b *BPMStore) batch(ctx context.Context, tracks []Track) {
 		if b.get(ctx, b.reccoURL()+"/v1/audio-features?"+q.Encode(), nil, &r) != nil {
 			return
 		}
+		// A page's answers are one write, not one for each track.
+		b.mu.Lock()
+		changed := false
 		for _, v := range r.Content {
 			t, ok := byID[strings.ToUpper(v.ISRC)]
 			if !ok {
 				t, ok = byID[v.Href[strings.LastIndex(v.Href, "/")+1:]]
 			}
-			if ok {
-				b.Put(t, v.info())
+			if ok && b.recordLocked(t, v.info()) {
+				changed = true
 			}
 		}
+		if changed {
+			_ = b.saveLocked()
+		}
+		b.mu.Unlock()
 	}
 }
 

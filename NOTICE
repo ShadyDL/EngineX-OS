@@ -23,3 +23,7 @@ SOFTWARE.
 Historical licensing notice
 
 Contributions made up to commit 866204bc, including releases up to and including v5.4.0.1, were released under the MIT licence. This notice is kept because the MIT licence requires its copyright and permission notice to remain with those releases. Those releases remain available under the MIT licence.
+
+Fonts
+
+The Web Console and its sign-in page contain letters of the typeface Unbounded, Copyright 2022 The Unbounded Project Authors (https://github.com/googlefonts/unbounded), licensed under the SIL Open Font License, Version 1.1. The licence and how the letters were cut are in third_party/unbounded/.

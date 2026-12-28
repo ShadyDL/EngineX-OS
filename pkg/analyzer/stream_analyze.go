@@ -2,6 +2,7 @@ package analyzer
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"math"
 )
@@ -180,6 +181,58 @@ func (k *streamKeyState) finish() (Key, float64) {
 	return k.acc.result()
 }
 
+// MeasureFile decodes a whole file without analyzing it: length, format and loudness, so a file that is damaged, cut
+// off or another recording than expected is noticed. No tempo, grid, key or waveform.
+func MeasureFile(path string, ticker Ticker) (meta StreamMeta, res *Result, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			res, err = nil, fmt.Errorf("analyzer: malformed audio: %v", p)
+		}
+	}()
+	s, err := OpenStream(path, ticker)
+	if err != nil {
+		return StreamMeta{}, nil, err
+	}
+	open := true
+	defer func() {
+		if open {
+			_ = s.Close()
+		}
+	}()
+	meta = s.Meta()
+	if meta.SampleRate < 8000 || meta.SampleRate > 384000 {
+		return meta, nil, errors.New("analyzer: invalid sample rate (8000..384000)")
+	}
+	lm := NewLoudnessMeter(meta.SampleRate, true)
+	buf := make([]float32, loudnessChunk)
+	res = &Result{SampleRate: meta.SampleRate}
+	for {
+		if ticker != nil {
+			if err := ticker.Tick(); err != nil {
+				return meta, nil, err
+			}
+		}
+		n, rerr := s.ReadMono(buf)
+		lm.Write(buf[:n])
+		res.TotalSamples += int64(n)
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			return meta, nil, rerr
+		}
+	}
+	open = false
+	if err := s.Close(); err != nil { // a decoder that failed in the middle says so only here
+		return meta, nil, err
+	}
+	if res.Duration = float64(res.TotalSamples) / float64(meta.SampleRate); res.Duration < 4 {
+		return meta, nil, ErrTooShort
+	}
+	res.setLoudness(lm.Result())
+	return meta, res, nil
+}
+
 // AnalyzeStream computes RGB Waveform, 1024-bin Overview, Loudness, BandPeaks, and Key
 // in a single O(1)-PCM-memory streaming pass while forwarding every decoded chunk to
 // opts.OnChunk (so BeatGridX neural inference runs in the exact same pass without
@@ -212,13 +265,13 @@ func analyzeStream(s MonoStream, opts StreamAnalyzeOptions, vector bool) (*Resul
 	sr := float64(meta.SampleRate)
 	spe := sr / WaveformEntriesPerSecond
 	var (
-		raw          []waveRawAcc
-		lp1, lp2     biquadFast
-		mh1, mh2     biquadFast
-		ml1, ml2     biquadFast
-		hp1, hp2     biquadFast
-		stage1       bandPair64
-		stage2       bandPair64
+		raw      []waveRawAcc
+		lp1, lp2 biquadFast
+		mh1, mh2 biquadFast
+		ml1, ml2 biquadFast
+		hp1, hp2 biquadFast
+		stage1   bandPair64
+		stage2   bandPair64
 	)
 	if !opts.SkipWaveform {
 		initCap := 4096
@@ -242,6 +295,7 @@ func analyzeStream(s MonoStream, opts StreamAnalyzeOptions, vector bool) (*Resul
 	}
 	ov := newOverviewAccHint(sr, meta.TotalFramesHint)
 	ov.vector = vector
+	lm := NewLoudnessMeter(meta.SampleRate, true)
 	var keySt *streamKeyState
 	if !opts.SkipKey {
 		keySt = newStreamKeyState(meta.SampleRate, opts.MaxKeySeconds)
@@ -419,6 +473,7 @@ func analyzeStream(s MonoStream, opts StreamAnalyzeOptions, vector bool) (*Resul
 			}
 			chunk = buf[:n]
 			ov.process(chunk)
+			lm.Write(chunk)
 			if opts.OnOverview != nil {
 				if block, ok := ov.progress(meta.TotalFramesHint); ok {
 					if err := opts.OnOverview(block); err != nil {
@@ -440,6 +495,13 @@ func analyzeStream(s MonoStream, opts StreamAnalyzeOptions, vector bool) (*Resul
 		}
 		if rerr != nil {
 			return nil, meta, rerr
+		}
+	}
+	if opts.OnOverview != nil {
+		if block, ok := ov.finishProgress(meta.TotalFramesHint); ok {
+			if err := opts.OnOverview(block); err != nil {
+				return nil, meta, err
+			}
 		}
 	}
 	if !opts.SkipWaveform {
@@ -526,5 +588,6 @@ func analyzeStream(s MonoStream, opts StreamAnalyzeOptions, vector bool) (*Resul
 	if keySt != nil {
 		res.Key, res.KeyConfidence = keySt.finish()
 	}
+	res.setLoudness(lm.Result())
 	return res, meta, nil
 }

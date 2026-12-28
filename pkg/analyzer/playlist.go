@@ -222,3 +222,13 @@ func playlistFile(root, stored string) string {
 	}
 	return p
 }
+
+// TrackAnalysisState reports whether the library holds an analysis of the track, and the track's length
+// in seconds (0 when unknown). Engine stores an analysis over its own connection; every call reads anew.
+func (l *Library) TrackAnalysisState(ctx context.Context, id int64) (analyzed bool, seconds int, err error) {
+	if l == nil || l.db == nil {
+		return false, 0, errors.New("library: closed")
+	}
+	err = l.db.QueryRowContext(ctx, `SELECT COALESCE(isAnalyzed,0),COALESCE(length,0) FROM Track WHERE id=?`, id).Scan(&analyzed, &seconds)
+	return analyzed, seconds, err
+}

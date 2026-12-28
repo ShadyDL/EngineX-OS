@@ -468,9 +468,13 @@ func FillInBackground(ctx context.Context, mount string, o FillOptions) (FillRes
 			res.Publish = f.publish()
 		}
 	}
-	log.Printf("rb-bridge: fill of %s: %d staged, %d degraded, %d missing, %d unread, %d left of %d in %s (snapshot %s, exports %s; %s); publish=%v",
+	missingMore := res.Missing - f.missingLogged
+	if missingMore < 0 {
+		missingMore = 0
+	}
+	log.Printf("rb-bridge: fill of %s: %d staged, %d degraded, %d missing, %d unread, %d left of %d in %s (snapshot %s, exports %s; %s; %d more not listed); publish=%v",
 		mount, res.Staged, res.Degraded, res.Missing, res.Unread, res.Left, f.total,
-		time.Since(start).Round(time.Millisecond), loaded.Sub(start).Round(time.Millisecond), read.Sub(loaded).Round(time.Millisecond), f.pace, res.Publish)
+		time.Since(start).Round(time.Millisecond), loaded.Sub(start).Round(time.Millisecond), read.Sub(loaded).Round(time.Millisecond), f.pace, missingMore, res.Publish)
 	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 		return res, nil // stopped: the next job goes on from the stage
 	}
@@ -512,27 +516,28 @@ func hasMissingDirectCovers(ctx context.Context, dbPath string, view *View, snap
 }
 
 type filler struct {
-	ctx      context.Context
-	mount    string
-	r        *compat.Resolver
-	snap     *rbstate.Snapshot
-	stage    *rbstate.Stage
-	view     *fillView
-	entries  map[string]*rbstate.Staged // the stage's index, with this run's records
-	quick    bool                       // the stage verified this stamp: built tracks are not stat'ed
-	pace     *pacer
-	byKey    map[string]int
-	handled  []bool // compared (counted in done)
-	built    []bool // compared and staged or up to date
-	total    int
-	done     int
-	shown    int
-	puts     int
-	res      FillResult
-	progress func(done, total int)
-	rgbDir   string
-	rgbFull  bool              // the list waveform folder took no more files: no further file is tried
-	inNext   *rbstate.Snapshot // of the next library, nil without one
+	ctx           context.Context
+	mount         string
+	r             *compat.Resolver
+	snap          *rbstate.Snapshot
+	stage         *rbstate.Stage
+	view          *fillView
+	entries       map[string]*rbstate.Staged // the stage's index, with this run's records
+	quick         bool                       // the stage verified this stamp: built tracks are not stat'ed
+	pace          *pacer
+	byKey         map[string]int
+	handled       []bool // compared (counted in done)
+	built         []bool // compared and staged or up to date
+	total         int
+	done          int
+	shown         int
+	puts          int
+	missingLogged int
+	res           FillResult
+	progress      func(done, total int)
+	rgbDir        string
+	rgbFull       bool              // the list waveform folder took no more files: no further file is tried
+	inNext        *rbstate.Snapshot // of the next library, nil without one
 	// the priority queue: the last sequence served, and tries of a path that cannot be staged
 	lastAckSeq uint64
 	retries    map[string]int
@@ -541,6 +546,7 @@ type filler struct {
 const (
 	stageSyncEvery     = 16 // records between syncs of the stage's index
 	maxPriorityRetries = 3
+	maxMissingPathLogs = 20
 )
 
 func (f *filler) report() {
@@ -635,6 +641,10 @@ func (f *filler) fill(i int) (ok bool, err error) {
 	rec, err := enginedb.BuildTrack(f.r, vt.track, src, opts)
 	if err != nil {
 		return f.unread(vt, err)
+	}
+	if rec.Missing && f.missingLogged < maxMissingPathLogs {
+		log.Printf("rb-bridge: track %d (%q) skipped: audio file missing at the exported path", vt.track.ID, src.Rel)
+		f.missingLogged++
 	}
 	if witnessed != ([32]byte{}) && !rec.Missing && rec.Degraded == "" {
 		after, e := anlzHash(f.ctx, f.mount, src.Sig.ANLZ, func(t time.Duration) error { return f.pace.chunkPause(64<<10, t) })

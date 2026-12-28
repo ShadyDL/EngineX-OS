@@ -38,7 +38,7 @@ Register an EngineX public client in Microsoft Entra; enable public client flows
 and delegated Microsoft Graph `Files.Read`. Select supported account types
 appropriate for the installation (the service uses the Microsoft public-cloud
 `common` authority). Paste the Application (Client) ID into Web Console → **Music →
-Cloud Storage (OneDrive / Google Drive)** (or set **ENGINEX_ONEDRIVE_CLIENT_ID** in
+More → Cloud Storage (OneDrive / Google Drive)** (or set **ENGINEX_ONEDRIVE_CLIENT_ID** in
 `/data/enginex/cloud.env` and restart the service). No client secret belongs on the
 deck. In `Settings → Services → Cloud` enable OneDrive, open its account button,
 then scan the QR and enter the displayed code on Microsoft's sign-in page. Web
@@ -55,8 +55,8 @@ authorization-code flow, S256 PKCE, a one-use state and offline access.
 For a **privately administered installation**, register a Google web application,
 enable the Drive v3 API and configure OAuth consent for the *restricted*
 `https://www.googleapis.com/auth/drive.readonly` scope. Enter the Client ID, Client
-Secret and Redirect URI in Web Console → **Music → Cloud Storage (OneDrive / Google
-Drive)** (or set **ENGINEX_GOOGLEDRIVE_CLIENT_ID**,
+Secret and Redirect URI in Web Console → **Music → More → Cloud Storage (OneDrive /
+Google Drive)** (or set **ENGINEX_GOOGLEDRIVE_CLIENT_ID**,
 **ENGINEX_GOOGLEDRIVE_CLIENT_SECRET** and **ENGINEX_GOOGLEDRIVE_REDIRECT_URI** in
 `/data/enginex/cloud.env`).
 The registered redirect must exactly match a stable HTTPS address ending in

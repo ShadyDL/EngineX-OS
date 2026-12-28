@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,6 +57,7 @@ type Job struct {
 	Quality   string          `json:"quality,omitempty"`
 	Error     string          `json:"error,omitempty"`
 	TrackID   int64           `json:"trackId,omitempty"`
+	Waveform  bool            `json:"waveform,omitempty"` // Result has one: BeatGridX analyzed the file
 
 	// Set when the TIDAL gateway already downloaded the file for playback.
 	matched providers.Track
@@ -124,6 +126,7 @@ type Jobs struct {
 	beatport      func() *providers.Beatport
 	spotify       func() *providers.Spotify
 	applemusic    func() *providers.AppleMusic
+	tidal         *tidalGateway // the deck's own TIDAL login (stems_tidal.go)
 	selfHosted    func() *providers.SelfHostedProvider
 	server        func(k serverKind, id string) *providers.SelfHostedProvider // a server a row names
 	peerServer    func(ctx context.Context, provider, trackID, destDir string) (string, error)
@@ -137,10 +140,52 @@ type fetched struct {
 }
 
 type downloadFlight struct {
-	done chan struct{}
-	path string
-	err  error
+	done  chan struct{}
+	path  string
+	err   error
+	first chan struct{} // closed when a deck waits for the track; nil: it is not in the downloader's row
+	once  sync.Once
+	// A download that only players on the link wanted (openFetch) ends when they let go of it. Under Jobs.mu.
+	shared  bool // somebody else waits for it too
+	dropped bool // it was ended that way, and says nothing about the song
+	// The file it is written to and how long it will be, as soon as that is known, and who wants to know. Under Jobs.mu.
+	file string
+	size int64
+	tell []func(path string, size int64)
 }
+
+func (f *downloadFlight) raise() {
+	if f.first != nil {
+		f.once.Do(func() { close(f.first) })
+	}
+}
+
+// comes is what a download says of its file (providers.Incoming), for all players that read it along, whoever began it.
+func (j *Jobs) comes(f *downloadFlight, path string, size int64) {
+	j.mu.Lock()
+	f.file, f.size = path, size
+	tell := slices.Clone(f.tell)
+	j.mu.Unlock()
+	for _, say := range tell {
+		say(path, size)
+	}
+}
+
+type flightKey struct{}
+
+// readAlong lets the download in ctx be read along. Only the sources that hand out plain files (openSource) call it.
+func (j *Jobs) readAlong(ctx context.Context) context.Context {
+	f, _ := ctx.Value(flightKey{}).(*downloadFlight)
+	if f == nil {
+		return ctx
+	}
+	return providers.WithIncoming(ctx, func(path string, size int64) { j.comes(f, path, size) })
+}
+
+type forDeckKey struct{}
+
+// forDeck marks a request behind which a deck waits: its download goes before those of the Stems and the offline library.
+func forDeck(ctx context.Context) context.Context { return context.WithValue(ctx, forDeckKey{}, true) }
 
 var coverEmbedTimeout = 8 * time.Second
 
@@ -212,6 +257,14 @@ func (j *Jobs) FileAt(t providers.Track, gen uint64) string {
 			}
 		} else {
 			dl = j.p.Deemix.Cached(strings.TrimSuffix(name, filepath.Ext(name)))
+			// A server's file keeps its own format. Cached looks for the services'
+			// only, so a WAV or AIFF was downloaded again after every restart.
+			if dl == nil && strings.HasPrefix(name, "nas-") { // a NAS or peer-deck download
+				p := filepath.Join(j.p.Deemix.DownloadDir, filepath.Base(name))
+				if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() && st.Size() > 0 {
+					dl, _ = j.finishDownloadedTrack(p)
+				}
+			}
 		}
 		if dl == nil {
 			return ""
@@ -237,7 +290,7 @@ func (j *Jobs) FileAt(t providers.Track, gen uint64) string {
 			if id, err := strconv.ParseUint(t.ID, 10, 64); err == nil && id > 0 {
 				name = t.ID
 			}
-		case "spotify", "beatport", "netease", "applemusic":
+		case "spotify", "beatport", "netease", "applemusic", officialProvider:
 			name = t.Provider + "-" + t.ID
 		}
 		if name == "" || t.ID == "" || filepath.Base(name) != name || strings.ContainsAny(name, `/\\`) {
@@ -283,7 +336,7 @@ func (j *Jobs) reusable(t providers.Track, path string) bool {
 	switch t.Provider {
 	case "spotify":
 		return strings.HasPrefix(base, "spotify-")
-	case "beatport", "soundcloud", "applemusic":
+	case "beatport", "soundcloud", "applemusic", officialProvider:
 		return strings.HasPrefix(base, t.Provider+"-")
 	case "netease":
 		j.mu.Lock()
@@ -567,13 +620,74 @@ func (j *Jobs) Fetch(wait context.Context, session string, t providers.Track, gu
 // FetchAt is Fetch for a track listed at NAS generation gen: once the NAS server,
 // share or root changed since, a NAS track is neither played nor filed (#335).
 func (j *Jobs) FetchAt(wait context.Context, session string, t providers.Track, guest bool, gen uint64) (string, error) {
-	return j.fetchAt(wait, session, t, guest, gen, false)
+	return j.fetchAt(wait, session, t, guest, gen, false, nil)
 }
 
 // FetchNoImport downloads t into the local stream cache without queueing
 // Engine library import/SQLite writes (#49).
 func (j *Jobs) FetchNoImport(wait context.Context, t providers.Track) (string, error) {
-	return j.fetchAt(wait, "", t, false, j.NASGen(), true)
+	return j.fetchAt(wait, "", t, false, j.NASGen(), true, nil)
+}
+
+// openFetch is a download for a player on the link: only from the source the track is listed at, and only when that hands out plain files.
+// coming hears of the file while it comes in (providers.WithIncoming).
+type openFetch struct {
+	coming func(path string, size int64)
+}
+
+var errNotOpen = errors.New("this source hands out no plain files")
+
+// openSource reports that a service hands out plain files of the DJ's own account or server. The others are copy protected, or play what
+// another service has: a player on the link is not offered their songs before they are on the unit.
+func openSource(provider string) bool {
+	switch provider {
+	case "soundcloud", "netease", "webdav", "subsonic", "plex", "smb":
+		return true
+	}
+	return false
+}
+
+// FetchOpen is FetchNoImport for a player on the link that takes a song which is not on the unit. Unlike the others it does not go on when wait
+// ends, unless a deck of ours wants the song too.
+func (j *Jobs) FetchOpen(wait context.Context, session string, t providers.Track, gen uint64, coming func(path string, size int64)) (string, error) {
+	if !openSource(t.Provider) || t.PreviewOnly {
+		return "", errNotOpen
+	}
+	return j.fetchAt(wait, session, t, false, gen, true, &openFetch{coming})
+}
+
+// RaiseOpen puts a song that FetchOpen fetches before the downloads of the Stems and the offline library: a player takes it now.
+func (j *Jobs) RaiseOpen(t providers.Track) {
+	j.mu.Lock()
+	f := j.fetches[trackKey(t)]
+	j.mu.Unlock()
+	if f != nil {
+		f.raise()
+	}
+}
+
+func (j *Jobs) acquireOpen(ctx context.Context, session string, t providers.Track) (providers.Track, *deemixclient.Download, error) {
+	switch t.Provider {
+	case "soundcloud":
+		dl, err := j.fromSoundCloud(ctx, t)
+		return t, dl, err
+	case "netease":
+		if dl := j.p.Deemix.Cached("netease-" + t.ID); dl != nil {
+			return t, dl, nil
+		}
+		j.mu.Lock()
+		lookup := j.netease
+		j.mu.Unlock()
+		if lookup != nil {
+			if n := lookup(session, false); n != nil {
+				return j.fromNetease(ctx, n, t)
+			}
+		}
+	case "webdav", "subsonic", "plex", "smb":
+		dl, err := j.fromSelfHosted(ctx, t)
+		return t, dl, err
+	}
+	return t, nil, errNotOpen
 }
 
 // StreamAppleMusic streams a helper response to write while atomically filling
@@ -597,6 +711,7 @@ func (j *Jobs) StreamAppleMusic(wait context.Context, session string, t provider
 		j.mu.Unlock()
 		if done {
 			if st, err := os.Stat(f.dl.Path); err == nil && st.Mode().IsRegular() {
+				j.p.Deemix.MarkUsed(f.dl.Path)
 				if !j.queueImport(session, t, guest, f, gen) {
 					return "", errNASChanged
 				}
@@ -773,7 +888,7 @@ func (j *Jobs) StreamAppleMusic(wait context.Context, session string, t provider
 	return finish(finalName, nil)
 }
 
-func (j *Jobs) fetchAt(wait context.Context, session string, t providers.Track, guest bool, gen uint64, skipImport bool) (result string, resultErr error) {
+func (j *Jobs) fetchAt(wait context.Context, session string, t providers.Track, guest bool, gen uint64, skipImport bool, open *openFetch) (result string, resultErr error) {
 	if j.p.Catalog == nil || j.p.Deemix == nil {
 		return "", errors.New("pipeline is not configured")
 	}
@@ -784,6 +899,7 @@ func (j *Jobs) fetchAt(wait context.Context, session string, t providers.Track, 
 	j.File(t) // loads a download saved before a restart
 	j.dropUnusable(t)
 	var ownerFlight *downloadFlight
+	told := map[*downloadFlight]bool{}
 	for {
 		// Check the cache and claim the download under one lock so a fetch
 		// finishing in between cannot trigger a second download.
@@ -800,16 +916,31 @@ func (j *Jobs) fetchAt(wait context.Context, session string, t providers.Track, 
 				j.mu.Unlock()
 				return "", context.Canceled
 			}
-			busy = &downloadFlight{done: make(chan struct{})}
+			busy = &downloadFlight{done: make(chan struct{}), first: make(chan struct{})}
 			j.fetches[key] = busy
 			j.fetchWG.Add(1)
+		} else if ok && !busy.dropped {
+			busy.shared = true
+		}
+		file, size := "", int64(0)
+		if busy != nil && open != nil && !busy.dropped && !told[busy] {
+			told[busy] = true
+			busy.tell = append(busy.tell, open.coming)
+			file, size = busy.file, busy.size
 		}
 		j.mu.Unlock()
+		if file != "" {
+			open.coming(file, size)
+		}
+		if busy != nil && wait.Value(forDeckKey{}) != nil {
+			busy.raise()
+		}
 		if moved {
 			return "", errNASChanged
 		}
 		if done {
 			if st, err := os.Stat(f.dl.Path); err == nil && st.Mode().IsRegular() {
+				j.p.Deemix.MarkUsed(f.dl.Path)
 				if !skipImport && !j.queueImport(session, t, guest, f, gen) {
 					return "", errNASChanged
 				}
@@ -834,7 +965,7 @@ func (j *Jobs) fetchAt(wait context.Context, session string, t providers.Track, 
 			if j.pause != nil {
 				j.pause("woke")
 			}
-			if busy.err != nil {
+			if busy.err != nil && !busy.dropped {
 				return "", busy.err
 			}
 		case <-wait.Done():
@@ -844,9 +975,11 @@ func (j *Jobs) fetchAt(wait context.Context, session string, t providers.Track, 
 	// The download runs on its own goroutine under j.ctx, so the caller that
 	// started it still returns when its wait context ends, and the file lands in
 	// the cache for the next load (S24).
+	run, stop := context.WithCancel(deemixclient.WithFirst(j.ctx, ownerFlight.first))
 	go func() {
 		defer j.fetchWG.Done()
-		path, err := j.fetchOwned(key, session, t, guest, gen, skipImport)
+		defer stop()
+		path, err := j.fetchOwned(context.WithValue(run, flightKey{}, ownerFlight), key, session, t, guest, gen, skipImport, open)
 		if path == "" && err == nil {
 			err = errors.New("fetch aborted")
 		}
@@ -862,16 +995,36 @@ func (j *Jobs) fetchAt(wait context.Context, session string, t providers.Track, 
 	case <-ownerFlight.done:
 		return ownerFlight.path, ownerFlight.err
 	case <-wait.Done():
+		if open != nil {
+			j.mu.Lock()
+			drop := !ownerFlight.shared && j.fetches[key] == ownerFlight
+			if drop {
+				ownerFlight.dropped = true
+			}
+			j.mu.Unlock()
+			if drop {
+				stop()
+				<-ownerFlight.done
+				return ownerFlight.path, ownerFlight.err // it can have become whole just now
+			}
+		}
 		return "", wait.Err()
 	}
 }
 
 // fetchOwned is the download a fetchAt flight owner runs: acquire, tag, file,
 // queue the import.
-func (j *Jobs) fetchOwned(key, session string, t providers.Track, guest bool, gen uint64, skipImport bool) (string, error) {
-	ctx, cancel := context.WithTimeout(j.ctx, j.timeout())
+func (j *Jobs) fetchOwned(ctx context.Context, key, session string, t providers.Track, guest bool, gen uint64, skipImport bool, open *openFetch) (string, error) {
+	ctx, cancel := context.WithTimeout(providers.WithLinePatience(ctx), j.timeout())
 	defer cancel()
-	matched, dl, err := j.acquire(ctx, session, t, guest, nil)
+	var matched providers.Track
+	var dl *deemixclient.Download
+	var err error
+	if open != nil {
+		matched, dl, err = j.acquireOpen(ctx, session, t)
+	} else {
+		matched, dl, err = j.acquire(ctx, session, t, guest, nil)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -951,6 +1104,9 @@ func (j *Jobs) acquire(ctx context.Context, session string, t providers.Track, g
 		return t, dl, err
 	case "spotify":
 		dl, err := j.acquireSpotify(ctx, session, t, guest, progress)
+		return t, dl, err
+	case officialProvider:
+		dl, err := j.acquireOfficial(ctx, session, t, guest, progress)
 		return t, dl, err
 	case "applemusic":
 		dl, err := j.fromAppleMusic(ctx, t)
@@ -1106,8 +1262,11 @@ func (j *Jobs) acquireSoundCloud(ctx context.Context, session string, t provider
 		return dl, nil
 	}
 	dl, err := j.fromSoundCloud(ctx, t)
+	if errors.Is(err, providers.ErrSoundCloudTokenExpired) || errors.Is(err, providers.ErrSoundCloudEncryptedStream) {
+		return nil, err
+	}
 	if errors.Is(err, providers.ErrNoFullStream) {
-		return nil, errors.New(soundCloudLoginHint)
+		return nil, fmt.Errorf("%s: %w", soundCloudLoginHint, err)
 	}
 	return dl, err
 }
@@ -1172,9 +1331,17 @@ func (j *Jobs) acquireSpotify(ctx context.Context, session string, t providers.T
 // matchAudioSource never falls back outside the selected service.
 func (j *Jobs) matchAudioSource(ctx context.Context, session string, t providers.Track, guest bool, name, source string, progress func(deemixclient.QueueStatus)) (*deemixclient.Download, error) {
 	j.mu.Lock()
-	deezerReady, netease, beatport, apple, soundcloud := j.deezerReady, j.netease, j.beatport, j.applemusic, j.soundcloud
+	deezerReady, netease, beatport, apple, soundcloud, tidal := j.deezerReady, j.netease, j.beatport, j.applemusic, j.soundcloud, j.tidal
 	j.mu.Unlock()
 	switch source {
+	case "tidal":
+		if tidal.tidalSignedIn() {
+			matched, err := spotifySearchRecording(ctx, tidal.tidalSearch, t)
+			if err != nil {
+				return nil, err
+			}
+			return tidal.tidalSave(ctx, j.p.Deemix, name, matched.ID)
+		}
 	case "deezer":
 		if deezerReady != nil && deezerReady() && j.p.Catalog != nil {
 			matched, err := deemixclient.Resolve(ctx, j.p.Catalog, t)
@@ -1191,7 +1358,7 @@ func (j *Jobs) matchAudioSource(ctx context.Context, session string, t providers
 		if netease != nil {
 			if n := netease(session, guest); n != nil {
 				matched := t
-				if t.Provider == "spotify" {
+				if t.Provider == "spotify" || t.Provider == officialProvider {
 					var err error
 					matched, err = spotifySearchRecording(ctx, n.Search, t)
 					if err != nil {
@@ -1210,7 +1377,7 @@ func (j *Jobs) matchAudioSource(ctx context.Context, session string, t providers
 			if b := beatport(); b != nil {
 				var matched providers.Track
 				var err error
-				if t.Provider == "spotify" {
+				if t.Provider == "spotify" || t.Provider == officialProvider {
 					matched, err = spotifySearchRecording(ctx, b.Search, t)
 				} else {
 					var found []providers.Track
@@ -1248,7 +1415,7 @@ func (j *Jobs) matchAudioSource(ctx context.Context, session string, t providers
 			if sc := soundcloud(); sc != nil && (sc.UserID != 0 || sc.Username != "" || sc.Token != "" || sc.Auth != nil && sc.Auth.HasUser()) {
 				var matched providers.Track
 				var err error
-				if t.Provider == "spotify" {
+				if t.Provider == "spotify" || t.Provider == officialProvider {
 					matched, err = spotifySearchRecording(ctx, sc.Search, t)
 				} else {
 					var found []providers.Track
@@ -1307,7 +1474,11 @@ func spotifySearchRecording(ctx context.Context, search func(context.Context, st
 		}
 		found = unknown
 	}
-	return deemixclient.MatchNearby(source, found, neteaseMatchToleranceMS)
+	tolerance := int64(neteaseMatchToleranceMS)
+	if source.Provider == officialProvider {
+		tolerance = officialMatchToleranceMS
+	}
+	return deemixclient.MatchNearby(source, found, tolerance)
 }
 
 // soundCloudSearch is "artist title" as the other services' search wants it.
@@ -1381,6 +1552,7 @@ func (j *Jobs) tagDownload(t, matched providers.Track, dl *deemixclient.Download
 // (SoundCloud's own MP3/AAC, the smallest file) straight away. Lossless first
 // tries the uploader's original, then falls back to that stream.
 func (j *Jobs) fromSoundCloud(ctx context.Context, t providers.Track) (*deemixclient.Download, error) {
+	ctx = j.readAlong(ctx)
 	name := "soundcloud-" + t.ID
 	lossless := j.p.Deemix.Lossless()
 	cached := j.p.Deemix.Cached(name)
@@ -1518,6 +1690,7 @@ func (j *Jobs) saveBeatportStream(ctx context.Context, b *providers.Beatport, na
 const neteaseMatchToleranceMS = 5000
 
 func (j *Jobs) fromNetease(ctx context.Context, n *providers.Netease, t providers.Track) (providers.Track, *deemixclient.Download, error) {
+	ctx = j.readAlong(ctx)
 	if t.Provider != "netease" {
 		primary := t.Artist
 		if len(t.Artists) > 0 {
@@ -1563,6 +1736,7 @@ func (j *Jobs) selfHostedFor(t providers.Track) *providers.SelfHostedProvider {
 }
 
 func (j *Jobs) fromSelfHosted(ctx context.Context, t providers.Track) (*deemixclient.Download, error) {
+	ctx = j.readAlong(ctx)
 	if j.p.Deemix == nil {
 		return nil, errors.New("nas: download cache unavailable")
 	}
@@ -1800,6 +1974,11 @@ func (j *Jobs) worker() {
 			cancel()
 			if err != nil {
 				j.update(id, func(v *Job) { v.State = "error"; v.Error = err.Error() })
+				// Nothing was filed: the next load of the track tries again (a busy
+				// library, a full disk, a file trimmed before its turn).
+				j.mu.Lock()
+				delete(j.queued, v.Playlist+"\x00"+trackKey(v.Track))
+				j.mu.Unlock()
 			}
 		}
 	}
@@ -1842,16 +2021,24 @@ func (j *Jobs) run(ctx context.Context, v Job, t *resourceguard.Throttle) error 
 	if err != nil {
 		return err
 	}
+	metadataOnly := false
+	if isCloud(v.Track.Provider) {
+		switch strings.ToLower(filepath.Ext(dl.Path)) {
+		case ".m4a", ".aac", ".alac", ".aif", ".aiff":
+			metadataOnly = true
+		}
+	}
+	if metadataOnly && !j.beatGridXSelected() {
+		return j.cloudMetadataImport(ctx, v, dl)
+	}
 	meta, res, err := j.analyzeImportFile(dl.Path, t)
 	if err != nil {
-		if isCloud(v.Track.Provider) {
-			switch strings.ToLower(filepath.Ext(dl.Path)) {
-			case ".m4a", ".aac", ".alac", ".aif", ".aiff":
-				return j.cloudMetadataImport(ctx, v, dl)
-			}
+		if metadataOnly {
+			return j.cloudMetadataImport(ctx, v, dl)
 		}
 		return err
 	}
+	analyzed := len(res.Beatgrid) >= 2
 	if !formatsCompatible(meta.Format, dl.Quality.Format) ||
 		(dl.Quality.SampleRate > 0 && meta.SampleRate != dl.Quality.SampleRate) ||
 		(dl.Quality.Lossless && dl.Quality.Bits > 0 && meta.BitsPerSample != dl.Quality.Bits) {
@@ -1861,7 +2048,7 @@ func (j *Jobs) run(ctx context.Context, v Job, t *resourceguard.Throttle) error 
 		return errors.New("download duration differs from matched recording by more than 15 seconds")
 	}
 	// What the deck measured replaces the preview shown in lists.
-	if j.bpm != nil {
+	if j.bpm != nil && analyzed {
 		j.bpm.Put(v.Track, providers.BPMInfo{BPM: res.BPM, Key: res.Key.Camelot, Measured: true})
 	}
 	if err = t.Tick(); err != nil {
@@ -1897,27 +2084,28 @@ func (j *Jobs) run(ctx context.Context, v Job, t *resourceguard.Throttle) error 
 	if isCloud(v.Track.Provider) && meta.Format == "wav" {
 		comment = dl.Quality.Label
 	}
-	id, err := j.p.Library.Import(ctx, analyzer.Import{Path: dl.Path, Title: v.Track.Title, Artist: v.Track.Artist, Album: v.Track.Album, Comment: comment, Format: meta.Format, Playlist: v.Playlist, Result: res})
+	id, err := j.p.Library.Import(ctx, analyzer.Import{Path: dl.Path, Title: v.Track.Title, Artist: v.Track.Artist, Album: v.Track.Album, Comment: comment, Format: meta.Format, Playlist: v.Playlist, Result: res, Unanalyzed: !analyzed})
 	if err != nil {
 		return err
 	}
-	j.mu.Lock()
-	j.results[v.ID] = res
-	j.resultOrder = append(j.resultOrder, v.ID)
-	for len(j.resultOrder) > maxJobResults {
-		dropID := j.resultOrder[0]
-		j.resultOrder = j.resultOrder[1:]
-		delete(j.results, dropID)
+	if analyzed {
+		j.mu.Lock()
+		j.results[v.ID] = res
+		j.resultOrder = append(j.resultOrder, v.ID)
+		for len(j.resultOrder) > maxJobResults {
+			dropID := j.resultOrder[0]
+			j.resultOrder = j.resultOrder[1:]
+			delete(j.results, dropID)
+		}
+		j.mu.Unlock()
 	}
-	j.mu.Unlock()
-	j.update(v.ID, func(v *Job) { v.State = "done"; v.Progress = 1; v.TrackID = id })
+	j.update(v.ID, func(v *Job) { v.State = "done"; v.Progress = 1; v.TrackID = id; v.Waveform = analyzed })
 	return nil
 }
 
-// The whole-track DSP analyzers, and the longest track (in samples) the BeatGridX fallback hands
-// them: their own PCM limit. Variables only so tests can count the calls and shrink the limit.
+// The whole-track DSP analyzer, and the longest track (in samples) the BeatGridX fallback hands
+// it: its own PCM limit. Variables only so tests can count the calls and shrink the limit.
 var (
-	analyzeFileDSP              = analyzer.AnalyzeFile
 	analyzeLocalFileDSP         = analyzer.AnalyzeLocalFile
 	dspFallbackMaxSamples int64 = analyzer.MaxDecodedSamples
 )
@@ -1941,11 +2129,7 @@ func formatsCompatible(decoded, inspected string) bool {
 	return norm(a) == norm(b)
 }
 
-// analyzeImportFile performs single-pass O(1)-memory streaming analysis of any supported audio
-// format (WAV, FLAC, MP3, OGG, Opus, M4A/MP4/AAC, ALAC, AIFF, WMA) for EngineX imports and
-// streaming tracks. When BeatGridX is selected (opt-in), BeatGridX replaces DSP tempo detection in
-// the same streaming pass and applies verified AudioTimeline Engine 5.3/5.4 sample alignment;
-// legacy DSP tempo stays as fallback when BeatGridX is not selected or finds no beat structure.
+// analyzeImportFile is analyzeFile with the DJ's choice of analyzer (Settings > Analysis Engine).
 func (j *Jobs) analyzeImportFile(path string, t *resourceguard.Throttle) (analyzer.StreamMeta, *analyzer.Result, error) {
 	return j.analyzeFile(path, t, j.beatGridXSelected())
 }
@@ -1959,12 +2143,17 @@ func (j *Jobs) beatGridXSelected() bool {
 	return onFn != nil && onFn()
 }
 
-// analyzeFile is the single-pass analysis behind imports of downloads; folder and playlist Analyze
-// and the single-track service use the same pass through analyzeLocalFile and analyzeTrackFile.
-// useBGX takes the grid and BPM from BeatGridX; the key, the RGB/overview waveform and the band
-// peaks always come from pkg/analyzer in Engine's own blob format.
+// analyzeFile reads a file EngineX brought to the deck (downloads, Wi-Fi Drop, cloud and NAS tracks) before it is
+// filed in the library, in one O(1)-memory streaming pass over any supported format. With BeatGridX selected the
+// result has BeatGridX's grid and BPM, on Engine's sample origin, and pkg/analyzer's key, waveform and band peaks in
+// Engine's own blob format. With Engine selected, and for a track in which BeatGridX finds no grid, the result has no
+// grid (Beatgrid is empty): the player analyzes the track at its first load. Our DSP analyzer is never asked, because
+// Engine keeps the grid of a track that has one.
 func (j *Jobs) analyzeFile(path string, t *resourceguard.Throttle, useBGX bool) (analyzer.StreamMeta, *analyzer.Result, error) {
-	return j.analyzeFileFormats(path, t, useBGX, false, true, false, false, 0, nil)
+	if !useBGX {
+		return analyzer.MeasureFile(path, t)
+	}
+	return j.analyzeFileFormats(path, t, true, true, false, false, 0, nil)
 }
 
 // analyzeLocalFile is analyzeFile for a file already on a drive (folder and playlist Analyze): every
@@ -1973,17 +2162,17 @@ func (j *Jobs) analyzeFile(path string, t *resourceguard.Throttle, useBGX bool) 
 // DSP analyzer finds a grid is errNoGrid, never the neutral grid: the job leaves it unanalyzed, so the
 // player analyzes it itself the first time it loads.
 func (j *Jobs) analyzeLocalFile(path string, t *resourceguard.Throttle, useBGX bool) (analyzer.StreamMeta, *analyzer.Result, error) {
-	return j.analyzeFileFormats(path, t, useBGX, true, false, false, true, 90, nil)
+	return j.analyzeFileFormats(path, t, useBGX, false, false, true, 90, nil)
 }
 
 // analyzeTrackFile is analyzeLocalFile for the single-track service: a track with no grid is an error
-// (errNoGrid), never the neutral grid, so the deck analyzes it itself.
+// (errNoGrid), so the deck analyzes it itself.
 func (j *Jobs) analyzeTrackFile(path string, t *resourceguard.Throttle, useBGX bool) (analyzer.StreamMeta, *analyzer.Result, error) {
-	return j.analyzeFileFormats(path, t, useBGX, true, false, false, true, 90, nil)
+	return j.analyzeFileFormats(path, t, useBGX, false, false, true, 90, nil)
 }
 
 func (j *Jobs) analyzeLocalFileProgress(path string, t *resourceguard.Throttle, onOverview func([]byte) error) (analyzer.StreamMeta, *analyzer.Result, error) {
-	return j.analyzeFileFormats(path, t, true, true, false, true, true, 90, onOverview)
+	return j.analyzeFileFormats(path, t, true, false, true, true, 90, onOverview)
 }
 
 // errNoGrid is the answer of the single-track service and of folder and playlist Analyze for a track in which
@@ -2000,20 +2189,15 @@ func dspFoundNoGrid(err error) bool {
 	return errors.Is(err, analyzer.ErrNoOnsets) || errors.Is(err, analyzer.ErrTooShort) || errors.Is(err, analyzer.ErrUnsupportedAudio)
 }
 
-// analyzeFileFormats analyzes one file. neutralGrid keeps the behaviour of imports of downloads for a track with no
-// grid: a neutral 120 BPM grid with the measured waveforms and key. Without it such a track is errNoGrid.
-func (j *Jobs) analyzeFileFormats(path string, t *resourceguard.Throttle, useBGX, anyFormat, neutralGrid, progressive, skipWaveform bool, maxKeySeconds int, onOverview func([]byte) error) (analyzer.StreamMeta, *analyzer.Result, error) {
+// analyzeFileFormats analyzes one file. For an imported file a track with no grid is the measurement without one
+// (Beatgrid empty); for every other caller it is errNoGrid.
+func (j *Jobs) analyzeFileFormats(path string, t *resourceguard.Throttle, useBGX, imported, progressive, skipWaveform bool, maxKeySeconds int, onOverview func([]byte) error) (analyzer.StreamMeta, *analyzer.Result, error) {
 	var tick func() error
 	if t != nil {
 		tick = t.Tick
 	}
-	dsp := analyzeFileDSP
-	if anyFormat {
-		dsp = analyzeLocalFileDSP
-	}
-
 	if !useBGX {
-		audio, res, err := dsp(path, analyzer.Options{Ticker: t})
+		audio, res, err := analyzeLocalFileDSP(path, analyzer.Options{Ticker: t})
 		if err != nil {
 			return analyzer.StreamMeta{}, nil, err
 		}
@@ -2049,6 +2233,9 @@ func (j *Jobs) analyzeFileFormats(path string, t *resourceguard.Throttle, useBGX
 	var onChunk func([]float32) error
 	if saErr == nil {
 		defer sa.Close()
+		if h := stream.Meta().TotalFramesHint; h > 0 && stream.SampleRate() > 0 {
+			sa.ReserveDuration(float64(h) / float64(stream.SampleRate()))
+		}
 		onChunk = sa.Push
 	} else {
 		log.Printf("ai-beatgrid: model unavailable, falling back to DSP analyzer: %v", saErr)
@@ -2121,46 +2308,27 @@ func (j *Jobs) analyzeFileFormats(path string, t *resourceguard.Throttle, useBGX
 		}
 	}
 
+	if imported {
+		return meta, res, nil // no grid of ours: the player analyzes the track at its first load
+	}
 	// Fallback when BeatGridX returned ErrNoGrid (e.g. beatless/ambient/corrupt override):
-	// try legacy DSP analyzer if within RAM budget. Without a grid from either, imports of downloads
-	// attach a neutral 120 BPM grid while preserving the already-computed streaming waveforms and key;
-	// every other caller gets errNoGrid and writes nothing. The DSP analyzer decodes
+	// ask the legacy DSP analyzer if within RAM budget, only to tell a failure from a track with no
+	// grid: its own grid is never used for a library track. The DSP analyzer decodes
 	// the whole track into memory and gives up at analyzer.MaxDecodedSamples, so a track the stream
 	// pass measured as longer than that is not decoded a second time: on a long mix that decode
 	// used to fill about 128 MB (more while the buffer grows) only to fail.
 	//
 	// Only a genuine "no grid" from the DSP analyzer (see dspFoundNoGrid) or that size skip counts as a track with
 	// no grid. A cancellation, a read or decoder failure is returned as it is, so the job reports it as a failure
-	// instead of counting the track as beatless (left_for_player) or giving an import the neutral grid (#11).
+	// instead of counting the track as beatless (left_for_player) (#11).
 	if res.TotalSamples > dspFallbackMaxSamples {
 		log.Printf("ai-beatgrid: %d samples exceed the DSP fallback's PCM budget; no DSP fallback", res.TotalSamples)
 	} else {
-		_, dspRes, derr := dsp(path, analyzer.Options{Ticker: t})
-		if derr == nil && dspRes != nil && len(dspRes.Beatgrid) >= 2 {
-			res.BPM = dspRes.BPM
-			res.FirstBeat = dspRes.FirstBeat
-			res.Beatgrid = dspRes.Beatgrid
-			return meta, res, nil
-		}
-		if derr != nil && !dspFoundNoGrid(derr) {
+		if _, _, derr := analyzeLocalFileDSP(path, analyzer.Options{Ticker: t}); derr != nil && !dspFoundNoGrid(derr) {
 			return meta, nil, derr
 		}
 	}
-	if !neutralGrid {
-		return meta, nil, errNoGrid
-	}
-	spb := 60 * float64(meta.SampleRate) / 120.0
-	nBeats := int64(math.Ceil(float64(res.TotalSamples)/spb)) + 1
-	if nBeats < 1 {
-		nBeats = 1
-	}
-	res.BPM = 120.0
-	res.FirstBeat = 0
-	res.Beatgrid = []analyzer.BeatMarker{
-		{SampleOffset: -4 * spb, BeatNumber: -4, NumBeats: int32(nBeats + 4)},
-		{SampleOffset: float64(nBeats) * spb, BeatNumber: nBeats, NumBeats: 0},
-	}
-	return meta, res, nil
+	return meta, nil, errNoGrid
 }
 
 // refineBeatgrid runs the AI beatgrid engine when BeatGridX is the chosen analyzer. Its grid replaces the

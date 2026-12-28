@@ -54,8 +54,14 @@ func TestExportOverviewRoundTrip(t *testing.T) {
 							t.Fatal(got.Tag, got.EntryBytes)
 						}
 						data = got.Data
-					} else if got.Tag != w.Tag || !bytes.Equal(got.Data, w.Data) {
-						t.Fatal("changed/unexpected detail", got.Tag)
+					} else if got.Tag == w.Tag {
+						if !bytes.Equal(got.Data, w.Data) {
+							t.Fatal("changed detail", got.Tag)
+						}
+					} else if width := map[string]int{"PWV2": 1, "PWV3": 1, "PWV5": 2, "PWV7": 3}[got.Tag]; mode == "empty" || width == 0 || got.EntryBytes != uint32(width) {
+						t.Fatal("unexpected waveform", got.Tag, got.EntryBytes)
+					} else if columns := len(w.Data) / int(w.EntryBytes); got.Tag != "PWV2" && len(got.Data) != width*columns || got.Tag == "PWV2" && len(got.Data) != 100 {
+						t.Fatal("a made waveform has another length", got.Tag, len(got.Data)) // made from the one that was given, column by column
 					}
 				}
 				if mode == "empty" {
@@ -98,8 +104,8 @@ func TestExportOverviewRoundTrip(t *testing.T) {
 				offset := sp.width - 3
 				at := func(i int) []byte { return data[i*sp.width+offset:][:3] }
 				switch mode {
-				case "three-band":
-					for i, x := range map[int][]byte{99: {255, 0, 0}, 399: {0, 210, 0}, 999: {0, 0, 242}, 98: {0, 0, 0}} {
+				case "three-band": // 255, 210 and 242 in the players' range (0..127), one factor for the whole song
+					for i, x := range map[int][]byte{99: {127, 0, 0}, 399: {0, 105, 0}, 999: {0, 0, 121}, 98: {0, 0, 0}} {
 						if !bytes.Equal(at(i), x) {
 							t.Fatalf("%s[%d]=%v want %v", sp.tag, i, at(i), x)
 						}
@@ -110,7 +116,7 @@ func TestExportOverviewRoundTrip(t *testing.T) {
 						want = w.Data
 					}
 					if mode == "rgb-only" {
-						want = []byte{255, 0, 0}
+						want = []byte{127, 0, 0}
 					}
 					for i := 0; i < 1200; i++ {
 						if !bytes.Equal(at(i), want) {

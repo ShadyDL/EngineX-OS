@@ -15,7 +15,7 @@ import (
 func TestCommunityModDownload(t *testing.T) {
 	base := t.TempDir()
 	const id = "xdj-az-ui-theme"
-	const filename = id + "-3.0.0.tar.gz"
+	const filename = id + "-3.1.3.tar.gz"
 	archive, err := os.ReadFile("../../docs/mods/packages/" + filename)
 	if err != nil {
 		t.Fatal(err)
@@ -61,7 +61,7 @@ func TestCommunityModDownload(t *testing.T) {
 	found := false
 	for _, m := range v.Community {
 		if m.ID == id {
-			found = m.Compatibility == "EngineX OS 5.4.0.3+" && strings.Contains(m.Models, "PRIME 4 G2")
+			found = m.Compatibility == "EngineX OS 5.4.0.4+" && strings.Contains(m.Models, "PRIME 4 G2")
 		}
 	}
 	if !found {
@@ -85,10 +85,10 @@ func TestCommunityModDownload(t *testing.T) {
 	communityCatalog = append([]communityMod(nil), original...)
 	for i := range communityCatalog {
 		if communityCatalog[i].ID == id {
-			communityCatalog[i].SourceURL = "https://github.com/example/theme/releases/tag/v3.0.0"
+			communityCatalog[i].SourceURL = "https://github.com/example/theme/releases/tag/v3.1.3"
 		}
 	}
-	upstream = "https://github.com/example/theme/releases/download/v3.0.0/" + filename
+	upstream = "https://github.com/example/theme/releases/download/v3.1.3/" + filename
 	requests = 0
 	redirect = "https://release-assets.githubusercontent.com/package"
 	w := get(path+"?url=https://invalid.example/", true, 200)

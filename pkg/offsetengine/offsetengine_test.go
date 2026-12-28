@@ -467,7 +467,7 @@ func appliedTable() string {
 // Rules (and SC_RBS_RULES) in the same commit, so already-imported sticks are converted again exactly once; then
 // update both pins here.
 func TestAppliedOffsetsArePinnedToRules(t *testing.T) {
-	const pinnedRules = 8
+	const pinnedRules = 9
 	if ModelVersion != 2 || Engine53.Version != 3 || Rekordbox7.Version != 2 {
 		t.Errorf("Rules %d require model/Engine53/Rekordbox7 versions 2/3/2, got %d/%d/%d",
 			pinnedRules, ModelVersion, Engine53.Version, Rekordbox7.Version)

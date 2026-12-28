@@ -37,14 +37,7 @@
     e: { info: "NOTE", warn: "WARNING", new: "COMING NEXT" },
   };
 
-  const ICONS = {
-    "usb-lock": `<svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
-      <path d="M32 6L52 14v15c0 13.5-8.5 23.8-20 29-11.5-5.2-20-15.5-20-29V14L32 6z" fill="rgba(56,189,248,.16)" stroke="#38bdf8" stroke-width="2.5" stroke-linejoin="round"/>
-      <rect x="23" y="29" width="18" height="14" rx="3" fill="rgba(0,229,163,.18)" stroke="#00e5a3" stroke-width="2.5"/>
-      <path d="M27 29v-4a5 5 0 0 1 10 0v4" stroke="#00e5a3" stroke-width="2.5" stroke-linecap="round"/>
-      <circle cx="32" cy="36" r="2" fill="#00e5a3"/>
-    </svg>`,
-  };
+  const TITLE = document.title;
 
   const ALIASES = {
     start: "install",
@@ -60,6 +53,7 @@
   };
 
   const SHOT_DIR = { s: "zh-CN", t: "zh-TW", e: "en" };
+  const SHOT_V = "2026122321";
   const GH = "https://github.com/Cd1s/EngineX-OS";
   const $ = (s, r = document) => r.querySelector(s);
   const $$ = (s, r = document) => [...r.querySelectorAll(s)];
@@ -88,7 +82,7 @@
   const plain = (o) => T(o).replace(/<[^>]+>/g, "");
   const hid = (sec, b) => sec.id + "-" + b.id;
   const heads = (sec) => sec.blocks.filter((b) => b.k === "h");
-  const shotSrc = (s) => (s.src ? (typeof s.src === "string" ? s.src : s.src[lang]) : `assets/screenshots/${SHOT_DIR[lang]}/${s.name.replace(/^zh:/, "")}`);
+  const shotSrc = (s) => (s.src ? (typeof s.src === "string" ? s.src : s.src[lang]) : `assets/screenshots/${SHOT_DIR[lang]}/${s.name.replace(/^zh:/, "")}?v=${SHOT_V}`);
 
   function renderShot(s) {
     const src = shotSrc(s);
@@ -120,6 +114,8 @@
       }
       case "shot":
         return renderShot(b);
+      case "rec": // a clip of docs/assets/videos, left out while it does not exist
+        return window.EXHome.clip(b.name, T(b.cap), plain(b.cap));
       case "shots":
         return `<div class="shot-grid blk">${b.items.map(renderShot).join("")}</div>`;
       case "table":
@@ -133,6 +129,8 @@
       }
       case "installers":
         return `<div class="insts blk">${D.installers.map((i) => `<a href="${i.url}"><b>${esc(i.name)}</b><small>${esc(i.file)}</small></a>`).join("")}</div>`;
+      case "support": // Ko-fi, WeChat and Binance in one line
+        return window.EXHome.supportLine(lang);
       case "faq":
         return b.items.map((i) => `<details class="qa blk"><summary>${T(i.q)}</summary><div class="a">${T(i.a)}</div></details>`).join("");
     }
@@ -140,37 +138,10 @@
   }
 
   function home() {
-    const H = D.home, u = UI[lang];
-    const tabLinks = `<a href="#" data-tab="home">${u.tHome}</a><a href="#install" data-tab="docs">${u.tDocs}</a><a href="#downloads" data-tab="dl">${u.tDl}</a><a href="#mods" data-tab="mods">${u.tMods}</a>`;
-    $("#tabs").innerHTML = tabLinks;
-    const cards = H.features.map((f) => {
-      const media = f.shot
-        ? `<div class="f-media"><img loading="lazy" src="${esc(shotSrc({ name: f.shot }))}" alt="${esc(plain(f.t))}"></div>`
-        : `<div class="f-media f-icon">${ICONS[f.icon] || ""}</div>`;
-      return `<a class="f-card" href="${f.href}">${media}<div class="f-body"><b>${T(f.t)}</b><span>${T(f.d)}</span></div></a>`;
-    }).join("");
-    $("#home").innerHTML = `<div class="home">
-      <section class="h-hero">
-        <h1>EngineX OS<span class="h-ver">${D.version}</span></h1>
-        <p class="h-lead">${T(H.lead)}</p>
-        <div class="ctas">
-          <a class="btn pri" href="#downloads">${T(H.cta.dl)}</a>
-          <a class="btn" href="#install">${T(H.cta.docs)}</a>
-        </div>
-        <figure class="h-visual"><img src="${esc(shotSrc(H.shot))}" alt="${esc(plain(H.shot.alt || H.lead))}" width="1280" height="800"></figure>
-      </section>
-      <section class="f-grid" aria-label="Features">${cards}</section>
-      <footer class="h-foot">
-        <span>EngineX OS · GPL-3.0-or-later</span>
-        <span>
-          <a href="#downloads">${u.tDl}</a>
-          <a href="#install">${u.tDocs}</a>
-          <a href="#mods">${u.tMods}</a>
-          <a href="${GH}/releases" target="_blank" rel="noopener">${u.releases}</a>
-          <a href="${GH}" target="_blank" rel="noopener">GitHub</a>
-        </span>
-      </footer>
-    </div>`;
+    const u = UI[lang];
+    $("#give").innerHTML = window.EXHome.supportTab(lang);
+    $("#tabs").innerHTML = `<a href="#" data-tab="home">${u.tHome}</a><a href="#install" data-tab="docs">${u.tDocs}</a><a href="#downloads" data-tab="dl">${u.tDl}</a><a href="#mods" data-tab="mods">${u.tMods}</a>`;
+    window.EXHome.render(lang);
   }
 
   function renderMain() {
@@ -250,7 +221,7 @@
     document.body.dataset.view = v;
     if (v !== "mods") $$("dialog[open]").forEach((d) => d.close());
     document.title =
-      v === "home" ? "EngineX OS — Custom OS for Denon DJ, Numark & Rane Standalone Units"
+      v === "home" ? TITLE
       : v === "mods" ? UI[lang].tMods + " · EngineX OS"
       : plain(D.sections.find((s) => s.id === activeSec)?.title || UI[lang].docsTitle) + " · EngineX OS";
     if (v === "mods" && window.EXMods) window.EXMods.render(lang, sub);
@@ -281,11 +252,13 @@
     $("#lang").value = lang;
     $("#ver").textContent = "v" + D.version;
     const tabLinks = `<a href="#" data-tab="home">${u.tHome}</a><a href="#install" data-tab="docs">${u.tDocs}</a><a href="#downloads" data-tab="dl">${u.tDl}</a><a href="#mods" data-tab="mods">${u.tMods}</a>`;
+    const give = window.EXHome.supportTab(lang);
+    window.EXGive.words(lang);
     $("#nav").innerHTML = `<div class="nav-tabs">${tabLinks}</div>` +
       D.sections.map((s) =>
         `<div class="grp" data-s="${s.id}"><a href="#${s.id}">${T(s.nav || s.title)}</a><div class="sub">${heads(s).map((b) => `<a href="#${hid(s, b)}" data-h="${hid(s, b)}">${T(b.nav || b.x)}</a>`).join("")}</div></div>`
       ).join("");
-    $("#mob-bar").innerHTML = `<div class="mob-tabs">${tabLinks}</div><div class="mob-doc-nav"><button type="button" class="mob-menu-btn" id="mob-open-nav"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg><span>${u.mMenu}</span></button><select id="mob-sec" aria-label="${u.mJump}">${D.sections.map((s) => `<optgroup label="${esc(plain(s.nav || s.title))}"><option value="${s.id}">${esc(plain(s.nav || s.title))}</option>${heads(s).map((b) => `<option value="${hid(s, b)}">  · ${esc(plain(b.nav || b.x))}</option>`).join("")}</optgroup>`).join("")}</select></div>`;
+    $("#mob-bar").innerHTML = `<div class="mob-tabs">${tabLinks}${give}</div><div class="mob-doc-nav"><button type="button" class="mob-menu-btn" id="mob-open-nav"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg><span>${u.mMenu}</span></button><select id="mob-sec" aria-label="${u.mJump}">${D.sections.map((s) => `<optgroup label="${esc(plain(s.nav || s.title))}"><option value="${s.id}">${esc(plain(s.nav || s.title))}</option>${heads(s).map((b) => `<option value="${hid(s, b)}">  · ${esc(plain(b.nav || b.x))}</option>`).join("")}</optgroup>`).join("")}</select></div>`;
     renderMain();
   }
 
@@ -302,6 +275,16 @@
     const raw = decodeURIComponent(location.hash.slice(1));
     if (!raw || raw === "home") {
       if (!query.trim()) setView("home");
+      return;
+    }
+    const give = /^support(?:\/(\w+))?$/.exec(raw); // the links on GitHub: the support section with its panel open, #support/wechat with the code for WeChat
+    if (raw.startsWith("h-") || give) { // a part of the home page
+      if (query) { query = ""; $("#q").value = ""; }
+      const here = document.body.dataset.view === "home"; // glide inside the page, jump when coming from elsewhere
+      setView("home");
+      const el = document.getElementById(give ? "h-support" : raw);
+      if (el) el.scrollIntoView({ behavior: here ? "auto" : "instant" });
+      if (give) window.EXGive.open(give[1]);
       return;
     }
     if (raw === "mods" || raw.startsWith("mods/")) {
@@ -346,20 +329,18 @@
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); $("#q").focus(); $("#q").select(); }
     else if (e.key === "/" && !typing) { e.preventDefault(); $("#q").focus(); }
     else if (e.key === "Escape") {
-      $("#lb").classList.remove("on");
+      closeBox();
       if (typing) { $("#q").value = ""; query = ""; $("#q").blur(); route(); }
     }
   });
   $("#main").addEventListener("click", (e) => {
     const g = e.target.closest("[data-gen]");
     if (g) { gen = g.dataset.gen; renderMain(); return; }
-    if (e.target.matches(".shot img")) { $("#lb img").src = e.target.src; $("#lb").classList.add("on"); }
-  });
-  $("#home").addEventListener("click", (e) => {
-    if (e.target.matches(".h-visual img")) { $("#lb img").src = e.target.src; $("#lb").classList.add("on"); }
+    if (e.target.matches(".shot img")) { $("#lb img").src = e.target.src; $("#lb").className = "on"; }
   });
   $("#main").addEventListener("error", (e) => { if (e.target.matches(".shot img")) e.target.closest(".shot").classList.add("broken"); }, true);
-  $("#lb").addEventListener("click", () => $("#lb").classList.remove("on"));
+  function closeBox() { $("#lb").className = ""; $("#lb video").pause(); }
+  $("#lb").addEventListener("click", (e) => { if (!e.target.matches("video")) closeBox(); });
   $(".brand").addEventListener("click", goHome);
   $("#tabs").addEventListener("click", (e) => { if (e.target.closest('[data-tab="home"]')) goHome(e); });
   $("#mob-bar").addEventListener("click", (e) => {

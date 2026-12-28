@@ -16,16 +16,16 @@
   // 离线 / registry.json 加载失败时的兜底；registry 里同 id 的字段会覆盖这里
   const OFFICIAL = [
     { id: "tailscale-remote", name: "Tailscale Remote", version: "1.104.5", author: "EngineX OS", category: "network", issues: [130],
-      description: L("Tailscale / Headscale 异地组网：在外地或跨网段安全打开碟机 `:8080` Web 控制台、SSH 与远程曲库。安装后在 Web 控制台 **Mod 中心 → Tailscale Remote** 一键开启并扫码登录。",
-        "Tailscale / Headscale 異地組網：在外地或跨網段安全開啟播放機 `:8080` Web 主控台、SSH 與遠端曲庫。安裝後在 Web 主控台 **Mod 中心 → Tailscale Remote** 一鍵開啟並掃碼登入。",
-        "Tailscale / Headscale mesh networking: reach the deck's `:8080` web console, SSH and remote libraries from anywhere. After installing, enable it in the web console under **Mod Hub → Tailscale Remote** and scan to log in."),
+      description: L("Tailscale / Headscale 异地组网：在外地或跨网段安全打开碟机 `:8080` Web 控制台、SSH 与远程曲库。安装后在网页控制台 **Mod** 中启用，再到 **直播 → 私有网络（Tailscale / Headscale）** 登录。",
+        "Tailscale / Headscale 異地組網：在外地或跨網段安全開啟播放機 `:8080` Web 主控台、SSH 與遠端曲庫。安裝後在網頁主控台 **Mod** 中啟用，再到 **直播 → 私有網路（Tailscale / Headscale）** 登入。",
+        "Tailscale / Headscale mesh networking: reach the deck's `:8080` web console, SSH and remote libraries from anywhere. After installing, enable it in the Web Console under **Mods** and sign in under **Live → Private network (Tailscale / Headscale)**."),
       models: L("全部 16 款：一代与二代 armhf 用 32 位包，PRIME 4 G2 / SYSTEM ONE 用 64 位 arm64 包", "全部 16 款：一代與二代 armhf 用 32 位元包，PRIME 4 G2 / SYSTEM ONE 用 64 位元 arm64 包", "All 16 models: 32-bit armhf package for gen-1 and armhf gen-2, 64-bit arm64 package for PRIME 4 G2 / SYSTEM ONE"),
       packages: [pkg("tailscale-remote", "1.104.5")] },
-    { id: "dmx-studio", name: "DMX Studio", version: "1.2.0", author: "EngineX OS", category: "lighting", issues: [134, 209],
+    { id: "dmx-studio", name: "DMX Studio", version: "1.2.1", author: "EngineX OS", category: "lighting", issues: [134, 209],
       description: L("免电脑的独立多域 DMX512 控灯台：支持 FTDI / uDMX USB 接口与 Art-Net/sACN，自动跟随 MASTER 碟机真实节拍相位（无需面板加载，支持乐句切场与可选 24 PPQN MIDI 时钟输出）、摇头灯 EFX 引擎、烟雾控制与 2D 监视器。",
         "免電腦的獨立多域 DMX512 控燈台：支援 FTDI / uDMX USB 介面與 Art-Net/sACN，自動跟隨 MASTER 播放機真實節拍相位（無須面板載入，支援樂句切場與可選 24 PPQN MIDI 時鐘輸出）、搖頭燈 EFX 引擎、煙霧控制與 2D 監視器。",
         "Computer-free multi-universe DMX512 console: FTDI / uDMX USB interfaces and Art-Net/sACN, automatic beat-phase sync from the MASTER deck via stream-sync (no deck panel required, optional phrase scenes and 24 PPQN MIDI clock out), moving-head EFX, fog controls and 2D stage preview."),
-      models: ALL16, packages: [pkg("dmx-studio", "1.2.0")] },
+      models: ALL16, packages: [pkg("dmx-studio", "1.2.1")] },
     { id: "jog-logo-studio", name: "Jog Logo Studio", version: "1.2.0", author: "EngineX OS", category: "ui", issues: [137],
       description: L("转盘中心屏自定义 Logo：上传图片后一键裁切、预览并同步到碟机转盘屏。", "轉盤中心屏自訂 Logo：上傳圖片後一鍵裁切、預覽並同步到播放機轉盤屏。", "Custom jog-wheel display logo: upload an image, crop and preview it, then sync it to the jog screen in one click."),
       models: L("带转盘中心屏的机型（SC6000 / SC6000M 等）", "帶轉盤中心屏的機型（SC6000 / SC6000M 等）", "Models with a jog-wheel display (SC6000 / SC6000M and others)"), packages: [pkg("jog-logo-studio", "1.2.0")] },
@@ -48,11 +48,11 @@
     { id: "cpu-ram-monitor", name: "CPU & RAM Load", version: "1.0.0", author: "EngineX OS", category: "system", issues: [296],
       description: L("在顶部状态栏时间旁实时显示 CPU 与内存占用。", "於頂部狀態列時間旁即時顯示 CPU 與記憶體佔用。", "Display live CPU and RAM load in the top status bar next to the clock."),
       models: ALL16, packages: [pkg("cpu-ram-monitor", "1.0.0")] },
-    { id: "usb-4ch-mixer", name: "USB 4-Channel Mixer (DJM-450)", version: "1.1.0", author: "EngineX OS", category: "audio", issues: [381],
+    { id: "usb-4ch-mixer", name: "USB 4-Channel Mixer (DJM-450)", version: "1.2.1", author: "EngineX OS", category: "audio", issues: [381],
       description: L("自动识别 DJM-450 插在左机或右机，导出双 SC5000 四层独立立体声（CH1 Left A · CH2 Right A · CH3 Left B · CH4 Right B）8 声道 48 kHz 24-bit USB 音频输出。",
         "自動辨識 DJM-450 插在左機或右機，匯出雙 SC5000 四層獨立立體聲（CH1 Left A · CH2 Right A · CH3 Left B · CH4 Right B）8 聲道 48 kHz 24-bit USB 音訊輸出。",
         "Auto-detects DJM-450 on either Left or Right SC5000 and streams 8-channel 48 kHz 24-bit PCM (CH1 Left A · CH2 Right A · CH3 Left B · CH4 Right B) over USB."),
-      models: ALL16, packages: [pkg("usb-4ch-mixer", "1.1.0")] },
+      models: ALL16, packages: [pkg("usb-4ch-mixer", "1.2.1")] },
   ].map((m) => ({ ...m, official: true }));
 
   const UI = {
@@ -116,6 +116,7 @@
   const MAX_ARCHIVE_ENTRIES = 4096;
   const MAX_QML_BYTES = 512 * 1024;
   const MAX_MANIFEST_BYTES = 64 * 1024; // pkg/mods maxManifestBytes
+  const MAX_MOD_FILES = 512, MAX_MOD_QML_BYTES = 8 * 1024 * 1024, MAX_MOD_ASSET_BYTES = 16 * 1024 * 1024; // pkg/mods checkModSize
   const dec = new TextDecoder(), utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }) /* keep a BOM so JSON.parse rejects it like Go */, enc = new TextEncoder();
   const pipe = async (buf, t) => new Uint8Array(await new Response(new Blob([buf]).stream().pipeThrough(t)).arrayBuffer());
   const gunzip = async (buf) => {
@@ -193,8 +194,11 @@
   // 与 pkg/mods.isSafeRelPath 一致：非空、非绝对、没有 .. 段
   const safeRel = (p) => typeof p === "string" && p !== "" && !/^[\\/]/.test(p) && !/^[a-zA-Z]:/.test(p) && !p.replace(/\\/g, "/").split("/").includes("..");
 
+  // A "/" after a value divides; after a sign or one of these words it begins a pattern, and the braces in that are only letters.
+  const BEFORE_PATTERN = /(?:^|[([{,;:=!&|?+*%~^<>-]|(?:^|[^\w$.])(?:return|typeof|case|in|of|delete|void|instanceof|new|else|do|throw|await|yield))$/;
   function validateQMLBrackets(data) {
     const stack = [];
+    let before = ""; // the last signs and words of the code, without comments and texts
     for (let i = 0; i < data.length;) {
       const b = data[i];
       if (b === 47 && data[i + 1] === 47) { i += 2; while (i < data.length && data[i] !== 10) i++; continue; }
@@ -208,8 +212,21 @@
         const quote = b; i++; let closed = false;
         while (i < data.length) { if (data[i] === 92 && i + 1 < data.length) { i += 2; continue; } if (data[i] === quote) { i++; closed = true; break; } i++; }
         if (!closed) return `unclosed string literal (${String.fromCharCode(quote)}) in QML`;
+        before = '"';
         continue;
       }
+      if (b === 47 && BEFORE_PATTERN.test(before.trimEnd())) {
+        let end = i + 1;
+        for (let set = false; end < data.length && data[end] !== 10 && (set || data[end] !== 47); end++) {
+          if (data[end] === 92) end++;
+          else if (data[end] === 91) set = true;
+          else if (data[end] === 93) set = false;
+        }
+        if (data[end] !== 47) return "unclosed pattern in QML";
+        i = end + 1; before = '"';
+        continue;
+      }
+      before = (before + String.fromCharCode(b)).slice(-16);
       if (b === 123 || b === 40) stack.push(b);
       else if (b === 125 || b === 41) {
         const want = b === 125 ? 123 : 40;
@@ -220,6 +237,110 @@
       i++;
     }
     return stack.length ? `unclosed '${String.fromCharCode(stack[stack.length - 1])}' in QML` : "";
+  }
+
+  // Control Center tiles of a Mod (#534): the same rules and words as pkg/mods/tiles.go. testdata/tile-parity.json holds the cases
+  // that both have to answer alike: a new rule gets one there.
+  const MAX_TILES = 4, MAX_TILE_BYTES = 64 * 1024;
+  // Everything QML or the browser takes for white space, by name: \s means one set in Go and another in JavaScript.
+  const QML_SPACES = "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
+  // QML of the same length with comments, what is in strings and every white space as spaces, so that a search finds code only.
+  function blankQML(s) {
+    let out = "";
+    for (let i = 0; i < s.length;) {
+      const b = s[i];
+      let end = i + 1;
+      if (s.startsWith("//", i)) {
+        while (end < s.length && !"\n\r\u2028\u2029".includes(s[end])) end++;
+        out += " ".repeat(end - i);
+      } else if (s.startsWith("/*", i)) {
+        end = s.indexOf("*/", i + 2) + 2;
+        if (end < 2) end = s.length;
+        out += " ".repeat(end - i);
+      } else if (b === '"' || b === "'" || b === "`") {
+        while (end < s.length && s[end] !== b) end += s[end] === "\\" ? 2 : 1;
+        end = Math.min(end, s.length);
+        out += b + " ".repeat(end - i - 1) + (s[end] ?? "");
+        end++;
+      } else out += QML_SPACES.includes(b) ? " " : b;
+      i = end;
+    }
+    return out;
+  }
+  function checkTileQML(text) {
+    const code = blankQML(text);
+    for (const m of code.matchAll(/\bimport *(["'])/g)) {
+      const from = m.index + m[0].length, to = code.indexOf(m[1], from);
+      if (to < 0 || !text.slice(from, to).startsWith("qrc:/")) return "may import a path only from qrc:/";
+    }
+    if (code.includes("\\u")) return "may use \\u only in a text";
+    if (/\bpragma +Singleton\b/.test(code)) return "cannot be a singleton";
+    if (/\b(?:Application)?Window *\{/.test(code)) return "cannot open a window: the screen has only one";
+    return "";
+  }
+  // The names in blanked QML, without those after a dot.
+  const tileWords = (code) => new Set([...code.matchAll(/(?:[\w$]|[^\x00-\x7f])+/g)].filter((m) => code[m.index - 1] !== ".").map((m) => m[0]));
+  // The deck reads keys as Go does, in any letters.
+  const foldKey = (k) => k.replace(/\u017f/g, "s").replace(/\u212a/g, "k").toLowerCase();
+  const otherLetters = (o, names) => {
+    for (const k of Object.keys(o)) for (const name of names) if (k !== name && foldKey(k) === foldKey(name)) return `write "${name}", not "${k}"`;
+    return "";
+  };
+  function validateTiles(m, qml, source, errors) {
+    const tiles = m.controlCenterTiles ?? [], say = (e) => errors.push("controlCenterTiles: " + e), other = otherLetters(m, ["controlCenterTiles"]);
+    if (other) return say(other);
+    if (!Array.isArray(tiles)) return say("expected a list");
+    if (tiles.length > MAX_TILES) return say(`at most ${MAX_TILES} tiles`);
+    const seen = new Set(), targets = Object.entries(qml).map(([src, to]) => [src, cleanMember(String(to))]), own = `EngineXMods/${m.id}/`;
+    for (const t of tiles) {
+      if (!t || typeof t !== "object" || Array.isArray(t)) { say('expected { "file": "Tile.qml" }'); continue; }
+      const letters = otherLetters(t, ["file", "order", "wide"]);
+      if (letters) { say(letters); continue; }
+      const order = t.order ?? 50, file = t.file ?? "";
+      if (typeof file !== "string" || !Object.hasOwn(qml, file)) { say(`file "${file}" is not in qmlFiles`); continue; }
+      if (seen.has(file)) { say(`file "${file}" is listed twice`); continue; }
+      seen.add(file);
+      const dst = String(qml[file]);
+      if (!dst.startsWith(own) || !/^[A-Za-z][A-Za-z0-9_-]{0,63}\.qml$/.test(dst.slice(own.length))) { say(`the target of "${file}" must be ${own}<Name>.qml`); continue; }
+      if (!Number.isInteger(order) || order < 0 || order > 99) say(`order of "${file}" must be 0 to 99`);
+      if (typeof (t.wide ?? false) !== "boolean") say(`wide of "${file}" must be true or false`);
+      const data = source(file)?.data;
+      if (!data) continue; // reported with qmlFiles
+      if (data.length > MAX_TILE_BYTES) { say(`"${file}" exceeds 64 KiB limit`); continue; }
+      const text = dec.decode(data), bad = checkTileQML(text);
+      if (bad) { say(`"${file}" ${bad}`); continue; }
+      const words = tileWords(blankQML(text));
+      for (const [src, other] of targets) {
+        if (src === file) continue;
+        const base = other.startsWith(own) ? other.slice(own.length).replace(/(?:\.ui)?\.qml$/i, "") : "";
+        if (other === dst) say(`"${file}" and "${src}" have the same target`);
+        else if (/^(?:[A-Z]|[^\x00-\x7f])[^/]*$/.test(base) && words.has(base)) say(`"${file}" uses ${base} of the file "${src}": a tile is one file (use an inline component)`);
+      }
+    }
+  }
+
+  // The headphones (#534): as parseHeadphoneSound in pkg/mods/sound.go.
+  function validateSound(m, errors) {
+    const other = otherLetters(m, ["headphoneSound"]);
+    if (other) errors.push("headphoneSound: " + other);
+    else if (m.headphoneSound !== undefined && typeof m.headphoneSound !== "boolean") errors.push("headphoneSound must be true or false");
+  }
+
+  // What pkg/mods.Manifest reads, and as what. The deck takes these keys in any letters.
+  const MANIFEST_KEYS = { id: "string", name: "string", version: "string", author: "string", description: "string", category: "string", homepage: "string",
+    official: "boolean", script: "string", qmlFiles: "object", assets: "object", minEngineVersion: "", maxEngineVersion: "", supportedBoards: "" };
+  const foldManifest = (m) => Object.fromEntries(Object.entries(m).map(([k, v]) => [Object.keys(MANIFEST_KEYS).find((name) => foldKey(name) === foldKey(k)) ?? k, v]));
+  // As validateAssetMapping of the deck: keyboard layouts are the only assets.
+  function validateAssets(assets, source, errors) {
+    for (const [src, dst] of Object.entries(assets)) {
+      if (!safeRel(src) || !safeRel(dst)) { errors.push(`insecure asset mapping "${src}" -> "${dst}"`); continue; }
+      if (!dst.startsWith("keyboard_layouts/")) errors.push(`asset destination "${dst}" must be under keyboard_layouts`);
+      else if (cleanMember(dst).split("/").pop().startsWith(".")) errors.push(`asset destination "${dst}" is hidden`);
+      else if (dst.startsWith("keyboard_layouts/en_US/")) errors.push("keyboard Mods cannot replace the stock English layout");
+      const size = source(src)?.size;
+      if (size === undefined) errors.push(`asset source missing from package: ${src}`);
+      else if (size === 0 || size > 4 * 1024 * 1024) errors.push(`asset source "${src}" has invalid size ${size}`);
+    }
   }
 
   // Canonical codes from internal/installer/proto/boards.go (covered by the parity test).
@@ -293,6 +414,11 @@
       errors.push(mj.name + L("：必须是 JSON 对象", "：必須是 JSON 物件", ": expected a JSON object")[locale]); m = null;
     }
     if (m) {
+      m = foldManifest(m);
+      const known = (v, type) => v == null || (type === "object" ? typeof v === "object" && !Array.isArray(v) : typeof v === type);
+      for (const [k, type] of Object.entries(MANIFEST_KEYS)) {
+        if (type && k !== "name" && k !== "version" && k !== "qmlFiles" && !known(m[k], type)) errors.push(`"${k}": expected ${{ string: "a string", boolean: "true or false", object: "an object" }[type]}`);
+      }
       if (!ID_RE.test(m.id || "")) errors.push(`invalid id "${m.id ?? ""}": must match ${ID_RE.source}`);
       for (const k of ["name", "version"]) {
         if (m[k] != null && typeof m[k] !== "string") errors.push(`"${k}": ` + L("需要字符串", "需要字串", "expected a string")[locale]);
@@ -301,8 +427,9 @@
       if (!m.author) warnings.push('"author" is empty');
       if (!m.description) warnings.push('"description" is empty');
       const qml = m.qmlFiles && typeof m.qmlFiles === "object" && !Array.isArray(m.qmlFiles) ? m.qmlFiles : {};
-      if (m.qmlFiles !== undefined && qml !== m.qmlFiles) errors.push('"qmlFiles" must be an object { "src.qml": "qrc/target.qml" }');
-      if (!Object.keys(qml).length && !m.script) errors.push('mod must define "qmlFiles" or "script"');
+      const assets = known(m.assets, "object") ? m.assets ?? {} : {};
+      if (m.qmlFiles != null && qml !== m.qmlFiles) errors.push('"qmlFiles" must be an object { "src.qml": "qrc/target.qml" }');
+      if (!Object.keys(qml).length && !Object.keys(assets).length && !m.script) errors.push('mod must define "qmlFiles" or "script"');
       validateCompat(m, errors, locale);
       const targets = new Set();
       for (const [src, dst] of Object.entries(qml)) {
@@ -324,6 +451,14 @@
           }
         }
       }
+      const count = Object.keys(qml).length + Object.keys(assets).length;
+      if (count > MAX_MOD_FILES) errors.push(`names too many files: ${count}, at most ${MAX_MOD_FILES}`);
+      const bytes = (map) => Object.keys(map).reduce((n, src) => n + ((safeRel(src) && byName.get(root + cleanMember(src))?.size) || 0), 0);
+      if (bytes(qml) > MAX_MOD_QML_BYTES) errors.push("QML files exceed 8 MiB in all");
+      if (bytes(assets) > MAX_MOD_ASSET_BYTES) errors.push("assets exceed 16 MiB in all");
+      validateAssets(assets, (src) => byName.get(root + cleanMember(src)), errors);
+      validateTiles(m, qml, (src) => (safeRel(src) ? byName.get(root + cleanMember(src)) : null), errors);
+      validateSound(m, errors);
       if (m.script) {
         if (!safeRel(m.script)) errors.push(`unsafe script path "${m.script}"`);
         else if (!byName.has(root + cleanMember(m.script))) errors.push(`script missing from package: ${m.script}`);
@@ -605,7 +740,7 @@
     return [`### ${packageTitle(m)}`, "", m.description || "", "",
       "| | |", "|---|---|", `| ID | \`${m.id}\` |`, `| Author | ${m.author || ""} |`, `| Category | ${m.category || ""} |`, `| Package | \`${fileName()}\` (${kb(r.size)}) |`, `| SHA-256 | \`${r.sha}\` |`, "",
       "### " + r.manifestName, "```json", man, "```", "", "### Files", ...r.files.slice(0, 40).map((f) => `- \`${f.name}\` (${kb(f.size)})`), "",
-      "### Install", "1. Web console `http://<deck IP>:8080` → **Mod Hub** → drop the `.tar.gz`.", `2. Or extract it into \`/mods/\` on a USB stick (\`/mods/${m.id}/${r.manifestName}\`).`, "",
+      "### Install", "1. Web Console `http://<deck IP>:8080` → **Mods** → drop the `.tar.gz`.", `2. Or extract it into \`/mods/\` on a USB stick (\`/mods/${m.id}/${r.manifestName}\`).`, "",
       `> ⬇ Attach \`${fileName()}\` to this Issue (drag & drop) so others can download it.`, "", "_Validated in the browser on enginexdj.com/#mods_"].join("\n");
   }
 

@@ -76,6 +76,19 @@ func (s *Server) samplesDir() string {
 	return filepath.Join(s.uiDir(), "samples")
 }
 
+func sampleDirWritable(dir string) bool {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return false
+	}
+	f, err := os.CreateTemp(dir, ".loop-probe-*")
+	if err != nil {
+		return false
+	}
+	defer os.Remove(f.Name())
+	_, err = f.WriteString("ok")
+	return f.Close() == nil && err == nil
+}
+
 // determineSampleOutputPath determines where the looped sample WAV should be written.
 // 1. If on an external volume under MediaRoot, tries "<Volume>/Samples from loops/Loop_Deck<D>_Pad<P>.wav".
 // 2. Otherwise tries "/data/enginex/samples/Loop_Deck<D>_Pad<P>.wav".
@@ -90,24 +103,16 @@ func (s *Server) determineSampleOutputPath(trackPath string, deck, pad int) stri
 		if len(parts) > 0 && parts[0] != "" {
 			volRoot := filepath.Join(mediaRoot, parts[0])
 			candDir := filepath.Join(volRoot, "Samples from loops")
-			if err := os.MkdirAll(candDir, 0o755); err == nil {
-				testFile := filepath.Join(candDir, ".writable_test")
-				if err := os.WriteFile(testFile, []byte("ok"), 0o644); err == nil {
-					_ = os.Remove(testFile)
-					return filepath.Join(candDir, filename)
-				}
+			if sampleDirWritable(candDir) {
+				return filepath.Join(candDir, filename)
 			}
 		}
 	}
 
 	// Candidate 2: standard EngineX samples directory
 	enginexDir := samplerDataDir
-	if err := os.MkdirAll(enginexDir, 0o755); err == nil {
-		testFile := filepath.Join(enginexDir, ".writable_test")
-		if err := os.WriteFile(testFile, []byte("ok"), 0o644); err == nil {
-			_ = os.Remove(testFile)
-			return filepath.Join(enginexDir, filename)
-		}
+	if sampleDirWritable(enginexDir) {
+		return filepath.Join(enginexDir, filename)
 	}
 
 	// Candidate 3: state samples directory
@@ -121,11 +126,50 @@ func (s *Server) determineSampleOutputPath(trackPath string, deck, pad int) stri
 var errEmptyLoop = errors.New("loop range contains no audio frames")
 
 func (s *Server) sliceLoop(ctx context.Context, trackPath, outPath string, inSample, outSample int64, sampleRate int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dir := filepath.Dir(outPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".loop-*.wav")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	// ffmpeg -y and os.WriteFile both truncate their destination. Never
+	// let a decoder touch a working pad until the new loop is complete.
+	if err := s.renderLoop(ctx, trackPath, name, inSample, outSample, sampleRate); err != nil {
+		return err
+	}
+	if err := chmodStreamPerm(name, 0o644); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(name, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return os.Rename(name, outPath)
+}
+
+func (s *Server) renderLoop(ctx context.Context, trackPath, outPath string, inSample, outSample int64, sampleRate int) error {
 	wav, err := sampler.ReadWAVRange(ctx, trackPath, inSample, outSample, sampleRate)
 	if err == nil {
-		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-			return err
-		}
 		return wav.Write(outPath)
 	}
 	if !errors.Is(err, sampler.ErrNotPCM) {
@@ -135,7 +179,6 @@ func (s *Server) sliceLoop(ctx context.Context, trackPath, outPath string, inSam
 	// Fallback to ffmpeg for MP3, FLAC, AIFF, or complex audio
 	runner := getSamplerRunner()
 
-	_ = os.MkdirAll(filepath.Dir(outPath), 0o755)
 	args := []string{
 		"-y",
 		"-i", trackPath,

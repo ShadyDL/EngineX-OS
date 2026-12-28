@@ -109,6 +109,12 @@ func parseBeats(blob []byte) (beatGrid, error) {
 		}
 		for i := uint64(0); i < count; i++ {
 			m := marker{leFloat(raw[offset : offset+8]), float64(int64(binary.LittleEndian.Uint64(raw[offset+8 : offset+16])))}
+			// A grid shifted on Engine 5.3.0 may have one final NaN
+			// after the zero-numBeats terminator. It is not a beat.
+			if i >= 2 && i+1 == count && math.IsNaN(m.sample) && binary.LittleEndian.Uint32(raw[offset-24+16:]) == 0 {
+				offset += 24
+				continue
+			}
 			offset += 24
 			if !finite(m.sample) || math.Abs(m.sample) > 1e12 || math.Abs(m.beat) > 1e9 {
 				return grid, fmt.Errorf("invalid marker")
@@ -306,6 +312,19 @@ func healPerformance(ctx context.Context, tx *sql.Tx, r *Report) error {
 				return err
 			}
 			last = p.id
+			if !r.history && p.analyzed {
+				back, err := giveBackOwnAnalysis(ctx, tx, p.id, p.track, p.beat, p.cues, p.loops)
+				if err != nil {
+					return err
+				}
+				if back {
+					r.OwnAnalyses++
+					if _, err := tx.ExecContext(ctx, "DELETE FROM GuardianReanalysis WHERE trackId=?", p.id); err != nil {
+						return err
+					}
+					continue
+				}
+			}
 			mark := func(field string, e error) error {
 				_, err := tx.ExecContext(ctx, "INSERT INTO GuardianReanalysis VALUES(?,?,?) ON CONFLICT(trackId,field) DO UPDATE SET reason=excluded.reason", p.id, field, e.Error())
 				return err
@@ -326,7 +345,9 @@ func healPerformance(ctx context.Context, tx *sql.Tx, r *Report) error {
 					}
 				}
 			}
-			if trackErr != nil {
+			if !p.analyzed && len(p.track) == 0 {
+				// Engine creates trackData on first analysis, not on import.
+			} else if trackErr != nil {
 				if err = mark("trackData", trackErr); err != nil {
 					return err
 				}
@@ -334,7 +355,9 @@ func healPerformance(ctx context.Context, tx *sql.Tx, r *Report) error {
 				return err
 			}
 			grid, beatErr := parseBeats(p.beat)
-			if beatErr != nil {
+			if !p.analyzed && len(p.beat) == 0 {
+				// No analysis means no beat grid yet, either.
+			} else if beatErr != nil {
 				if err = mark("beatData", beatErr); err != nil {
 					return err
 				}

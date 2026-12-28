@@ -24,7 +24,8 @@ func publishDrop(tmp, dir, name string, rename, link func(string, string) error)
 	for i := 1; i < 1000; i++ {
 		final := name
 		if i > 1 {
-			final = fmt.Sprintf("%s (%d)%s", stem, i, ext)
+			suffix := fmt.Sprintf(" (%d)%s", i, ext)
+			final = portableAudioStem(stem, 255-len(suffix)) + suffix
 		}
 		path := filepath.Join(dir, final)
 		err := rename(tmp, path)

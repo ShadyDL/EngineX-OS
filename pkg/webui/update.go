@@ -16,7 +16,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Cd1s/EngineX-OS/internal/release"
@@ -133,6 +135,13 @@ func hasValidAZ01Image(path string) bool {
 }
 
 func (s *Server) setUpdateProgress(p float64, errMsg string, done bool) {
+	// #451: an update that failed or rolled back was only on the screen; the log download
+	// (and the copy the next boot shows) now says so as well.
+	if errMsg != "" {
+		log.Printf("stream-sync: update: %s (at %.0f%%)", errMsg, p*100)
+	} else if done && p >= 1 {
+		log.Printf("stream-sync: update: installed")
+	}
 	s.updateMu.Lock()
 	defer s.updateMu.Unlock()
 	s.updateCache.Progress = p
@@ -391,6 +400,16 @@ func (s *Server) installedRelease() string {
 	return releasesig.InstalledRelease(s.installedVersion(), tags)
 }
 
+var reReleaseSuffix = regexp.MustCompile(`^r[1-9]\d?$`)
+
+// installedReRelease is the "r3" of an installed v5.4.0.5-r3, "" for the version's first release.
+func (s *Server) installedReRelease(version string) string {
+	if tail, ok := strings.CutPrefix(strings.TrimPrefix(s.installedRelease(), "v"), version+"-"); ok && reReleaseSuffix.MatchString(tail) {
+		return tail
+	}
+	return ""
+}
+
 func (s *Server) checkRelease(ctx context.Context, repo string) updateStatus {
 	current := s.installedVersion()
 	v := updateStatus{Repo: repo, Current: current, checked: time.Now()}
@@ -416,6 +435,13 @@ func (s *Server) checkRelease(ctx context.Context, repo string) updateStatus {
 			v.Error = "GitHub unreachable"
 		}
 		v.checked = time.Now().Add(time.Minute - updateCacheFor) // retry failures after a minute
+		return v
+	}
+	// A successful JSON response without a tag is not evidence that
+	// the installed version is current. Retry it like other failures.
+	if strings.TrimSpace(rel.Tag) == "" {
+		v.Error = "missing release tag"
+		v.checked = time.Now().Add(time.Minute - updateCacheFor)
 		return v
 	}
 	v.Latest, v.URL = rel.Tag, rel.URL
@@ -444,10 +470,33 @@ func (s *Server) checkRelease(ctx context.Context, repo string) updateStatus {
 }
 
 // deviceCompatiblePath lists the board's device-tree compatible strings.
-var deviceCompatiblePath = "/sys/firmware/devicetree/base/compatible"
+var deviceCompatiblePath = sysfsCompatiblePath
+
+const sysfsCompatiblePath = "/sys/firmware/devicetree/base/compatible"
+
+// The deck's own device tree does not change while it runs, and deviceCompatible has dozens of callers, several
+// in every answer to the UI pack's poll (about a sixth of its CPU): the sysfs file is read until it gives a
+// value, then that value is kept. A test that points deviceCompatiblePath elsewhere reads its file every time.
+var (
+	deviceCompatibleMu     sync.Mutex
+	deviceCompatibleCached []string
+	readDeviceCompatible   = os.ReadFile
+)
 
 func deviceCompatible() []string {
-	b, err := os.ReadFile(deviceCompatiblePath)
+	path := deviceCompatiblePath
+	if path != sysfsCompatiblePath {
+		return parseCompatible(readDeviceCompatible(path))
+	}
+	deviceCompatibleMu.Lock()
+	defer deviceCompatibleMu.Unlock()
+	if deviceCompatibleCached == nil {
+		deviceCompatibleCached = parseCompatible(readDeviceCompatible(path))
+	}
+	return slices.Clone(deviceCompatibleCached)
+}
+
+func parseCompatible(b []byte, err error) []string {
 	if err != nil {
 		return nil
 	}
@@ -506,8 +555,32 @@ var noTrackSkipKeyBoards = map[string]bool{
 	"MIXSTREAMPRO": true, "MIXSTREAMPROPLUS": true, "MIXSTREAMPROGO": true,
 }
 
+// sharedFXBoards have two effect units for all channels (Engine's sendEffectSlots) and no effect of a channel's own.
+var sharedFXBoards = map[string]bool{"PRIME4": true, "PRIME4PLUS": true, "PRIME4G2": true}
+
 // az04Boards run the 64-bit AZ04 Engine (Stems stays stock).
 var az04Boards = map[string]bool{"PRIME4G2": true, "SYSTEMONE": true}
+
+// dvsBoards have an input for a turntable that the software hears by itself (tools/ui-mod/dvs_rt.h has the same list).
+// PRIME GO, PRIME GO+ and PRIME 2 mix AUX in after Engine and capture only the finished mix; SC LIVE 2 and the Mixstreams
+// have no such input; the players have none at all.
+var dvsBoards = map[string]bool{"PRIME4": true, "PRIME4PLUS": true, "PRIME4G2": true, "SCLIVE4": true, "SYSTEMONE": true}
+
+// dvsMicBoards take Deck 2's turntable on their two microphone inputs, MIC 1 left and MIC 2 right (dvs_rt_mic_pair): both are silent
+// for as long as Deck 2 has DVS on.
+var dvsMicBoards = map[string]bool{"SYSTEMONE": true, "SCLIVE4": true}
+
+// dvsDecks is how many decks, from Deck 1 on, a turntable can play on a board: SC LIVE 4 and SYSTEM ONE have one line input for it
+// (AUX), and that is Deck 1's (dvs_rt_capture_pair_for_board); Deck 2's goes to their microphones.
+func dvsDecks(board string) int {
+	switch {
+	case !dvsBoards[board]:
+		return 0
+	case dvsMicBoards[board]:
+		return 2
+	}
+	return 4
+}
 
 // motorizedBoards use motorized platters (HighSpeedMotorAssignment / timecode) rather
 // than capacitive jog wheels with HighSpeedJogWheelAssignment.invert (#213).

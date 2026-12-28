@@ -139,6 +139,7 @@ func (s *Server) ownerSoundCloudProvider() *providers.SoundCloud {
 			owner.Token = keys.SoundCloudToken
 		}
 	}
+	owner.Token = providers.NormalizeSoundCloudToken(owner.Token)
 	return s.soundCloud(&providers.SoundCloud{ClientID: owner.ClientID, Secret: owner.Secret, Token: owner.Token, Auth: s.soundCloudAuth, UserID: owner.UserID, Username: owner.Username})
 }
 
@@ -189,23 +190,35 @@ func (s *Server) linkSoundCloud(ctx context.Context, session *Session, user, cli
 	if secret != "" {
 		check.Secret = secret
 	}
+	token = providers.NormalizeSoundCloudToken(token)
 	if token != "" {
+		if providers.SoundCloudTokenExpired(token, time.Now()) {
+			return providers.ErrSoundCloudTokenExpired
+		}
 		check.Token, check.UserID, check.Username = token, 0, ""
+		// Always validate a pasted oauth_token against /me even when a username is
+		// also provided (#484): public /resolve alone does not verify the token.
+		if err := check.Identify(ctx); err != nil {
+			return err
+		}
 	}
 	if user != "" {
 		if err := check.ResolveUser(ctx, user); err != nil {
 			return err
 		}
-	} else if err := check.Identify(ctx); err != nil {
-		return err
-	} else if check.UserID == 0 {
-		if _, err := check.Search(ctx, "test"); err != nil {
+	} else if token == "" {
+		if err := check.Identify(ctx); err != nil {
 			return err
+		} else if check.UserID == 0 {
+			if _, err := check.Search(ctx, "test"); err != nil {
+				return err
+			}
 		}
 	}
 	if err := providers.SaveJSON(s.soundCloudOwnerPath(), soundCloudOwner{check.UserID, check.Username, check.ClientID, check.Secret, check.Token}); err != nil {
 		return err
 	}
+	s.signOuts.Add(1) // as in forgetOwner: this ends an account login too
 	if err := s.soundCloudAuth.SetUser("", "", time.Time{}); err != nil {
 		return err
 	}
@@ -249,7 +262,7 @@ func (s *Server) linkBeatport(ctx context.Context, p *providers.Beatport, user, 
 		err = check.Login(ctx, user, password)
 	}
 	if err == nil {
-		_, err = check.Playlists(ctx)
+		err = check.Verify(ctx)
 	}
 	if err != nil {
 		return err
@@ -455,12 +468,9 @@ func (s *Server) loginStart(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		flow.key, flow.Target = q.Key, q.URL
-	} else if base, _ := s.relaySettings(); base != "" && provider != "applemusic" {
+	} else if base, _ := s.relaySettings(); base != "" && provider != "applemusic" && s.relayRegister(r.Context(), flow) {
 		// The relay has no Apple Music page; that login stays on the deck's own page.
-		// The relay opens a session by itself when a phone arrives first, so a
-		// failed registration here does not stop the QR code from working.
 		flow.viaRelay = true
-		s.relayRegister(r.Context(), flow)
 		flow.Target = s.relayPage(flow)
 	} else {
 		s.uiMu.Lock()
@@ -966,8 +976,12 @@ func (s *Server) phonePost(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.linkSoundCloud(r.Context(), session, user, clientID, secret, token); err != nil {
-			log.Printf("stream-sync: SoundCloud link failed: %v", err)
-			refuse("scFailed", tr(lang, "scFailedHint"))
+			log.Printf("stream-sync: SoundCloud link failed: %s", providers.SanitizeSoundCloudLog(err.Error()))
+			hintKey := "scFailedHint"
+			if errors.Is(err, providers.ErrSoundCloudTokenExpired) || errors.Is(err, providers.StatusError(http.StatusUnauthorized)) {
+				hintKey = "scExpiredHint"
+			}
+			refuse("scFailed", tr(lang, hintKey))
 			return
 		}
 		s.finishPhoneLogin(w, r, flow)

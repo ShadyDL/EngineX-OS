@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -54,7 +55,11 @@ func (r *batchRecord) restore(ctx context.Context, lib *analyzer.Library, path s
 var errBatchCorrupt = errors.New("invalid pending analysis")
 
 func batchKey(path string) string  { return fmt.Sprintf("%x.batch", sha256.Sum256([]byte(path))) }
-func (s *Server) batchDir() string { return filepath.Join(s.cfg.StateDir, "batch-analysis-v1") }
+func (s *Server) batchDir() string { return filepath.Join(s.cfg.StateDir, "batch-analysis-v2") }
+
+// batchDirOld holds what earlier versions left to be saved, grids of our own analyzer among them (the player's
+// Analyze Playlist made them even with Engine selected). None of it is taken up again.
+const batchDirOld = "batch-analysis-v1"
 
 func (s *Server) indexBatchLocked() error {
 	q := &s.libraryAnalysis.queue
@@ -264,6 +269,9 @@ func (s *Server) startBatchReplay() {
 		return
 	}
 	m.replayStarted = true
+	if err := os.RemoveAll(filepath.Join(s.cfg.StateDir, batchDirOld)); err != nil {
+		log.Printf("stream-sync: old pending analyses: %v", err)
+	}
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
@@ -304,7 +312,9 @@ func (s *Server) replayBatch() {
 		}
 		path := ""
 		saved := false
-		if err == nil {
+		// Engine was selected since: the player analyzes the track itself.
+		drop := err == nil && libraryJobNeedsBeatGridX && !(s.jobs != nil && s.jobs.beatGridXSelected())
+		if err == nil && !drop {
 			path, root = rec.Audio.Path, rec.Root
 			q.roots[key] = root
 			if blocked[root] || s.batchPlaying(path) {

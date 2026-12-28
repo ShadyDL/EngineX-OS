@@ -50,8 +50,8 @@ class BandFeedbackTest(unittest.TestCase):
     def test_base_colours_are_the_ones_the_style_patch_writes(self):
         patch = bp.band_feedback_waveform()
         for band in bp.BAND_COLORS:
-            self.assertIn(f'scBandHeight{band}: rgbMode ? "{bp.RGB_COLORS[band]}" : ' + bp.three_band(f"waveform{band}FadeColor", band, bp.BAND_FADE) + "\n", patch)
-            self.assertIn(f"scBandColor{band}: " + bp.three_band(f"waveform{band}Color", band) + "\n", patch)
+            self.assertIn(f'scBandHeight{band}: rgbMode ? "{bp.RGB_COLORS[band]}" : ' + bp.band_style(f"waveform{band}FadeColor", band, bp.BAND_FADE, bp.BLUE_FADE) + "\n", patch)
+            self.assertIn(f"scBandColor{band}: " + bp.band_style(f"waveform{band}Color", band) + "\n", patch)
 
     def test_switch_is_off_by_default_and_sits_under_cue_countdown(self):
         self.assertEqual(SOURCE.count("\tproperty bool scBandFeedback: false\n"), 1)
@@ -118,7 +118,7 @@ console.log(JSON.stringify(out));
             self.assertEqual(wave.count("Binding { target: waveformView;"), 6)
             # the style patch's own six colour lines are still there
             for band in bp.BAND_COLORS:
-                self.assertEqual(wave.count(f"    color{band}Color: " + bp.three_band(f"waveform{band}Color", band) + "\n"), 1)
+                self.assertEqual(wave.count(f"    color{band}Color: " + bp.band_style(f"waveform{band}Color", band) + "\n"), 1)
             main = (out / "en" / "Skins/Embedded/EmbeddedMain.qml").read_text(encoding="utf-8")
             self.assertEqual(main.count("\tfunction scBandGain(d, i) {"), 1)
             self.assertEqual(main.count("id: scBandLog"), 1)

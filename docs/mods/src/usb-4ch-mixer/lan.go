@@ -237,15 +237,24 @@ func EncodeLANPacket(seq uint32, frames4 []float32, dst []byte) (int, error) {
 	return EncodeLANPacketWithFlags(seq, 0, frames4, dst)
 }
 
+// Preallocated codec errors: the audio loops encode and decode packets without allocating.
+var (
+	errLANFrameCount  = errors.New("invalid frame count")
+	errLANBufferSmall = errors.New("packet buffer too small")
+	errLANMagic       = errors.New("bad packet magic")
+	errLANHeader      = errors.New("unsupported packet header")
+	errLANTruncated   = errors.New("truncated packet")
+)
+
 // EncodeLANPacketWithFlags packs up to 256 frames of 4-channel float32 audio with transport flags.
 func EncodeLANPacketWithFlags(seq uint32, flags uint16, frames4 []float32, dst []byte) (int, error) {
 	frames := len(frames4) / 4
 	if frames <= 0 || frames > 256 {
-		return 0, errors.New("invalid frame count")
+		return 0, errLANFrameCount
 	}
 	need := lanHeaderBytes + frames*4*3
 	if len(dst) < need {
-		return 0, errors.New("packet buffer too small")
+		return 0, errLANBufferSmall
 	}
 	copy(dst[0:4], lanPacketMagic)
 	binary.LittleEndian.PutUint16(dst[4:6], lanPacketVersion)
@@ -266,19 +275,21 @@ func DecodeLANPacket(pkt []byte, dst []float32) (uint32, int, error) {
 
 // DecodeLANPacketWithFlags validates a UDP PCM packet and returns (seq, frames, flags, err).
 func DecodeLANPacketWithFlags(pkt []byte, dst []float32) (uint32, int, uint16, error) {
-	if len(pkt) < lanHeaderBytes || string(pkt[0:4]) != lanPacketMagic {
-		return 0, 0, 0, errors.New("bad packet magic")
+	// Byte compare, so the real-time receiver's static check sees no string conversion.
+	if len(pkt) < lanHeaderBytes || pkt[0] != lanPacketMagic[0] || pkt[1] != lanPacketMagic[1] ||
+		pkt[2] != lanPacketMagic[2] || pkt[3] != lanPacketMagic[3] {
+		return 0, 0, 0, errLANMagic
 	}
 	ver := binary.LittleEndian.Uint16(pkt[4:6])
 	ch := binary.LittleEndian.Uint16(pkt[6:8])
 	frames := int(binary.LittleEndian.Uint16(pkt[8:10]))
 	flags := binary.LittleEndian.Uint16(pkt[10:12])
 	if ver != lanPacketVersion || ch != 4 || frames <= 0 || frames > 256 {
-		return 0, 0, 0, errors.New("unsupported packet header")
+		return 0, 0, 0, errLANHeader
 	}
 	need := lanHeaderBytes + frames*4*3
 	if len(pkt) < need || len(dst) < frames*4 {
-		return 0, 0, 0, errors.New("truncated packet")
+		return 0, 0, 0, errLANTruncated
 	}
 	seq := binary.LittleEndian.Uint32(pkt[12:16])
 	S24_3LEToFloat32(pkt[lanHeaderBytes:need], dst[:frames*4])
@@ -288,6 +299,8 @@ func DecodeLANPacketWithFlags(pkt []byte, dst []float32) (uint32, int, uint16, e
 // runLANReceiver listens on UDP :17842 for 4-channel S24_3LE packets from Right SC5000
 // and broadcasts 1 Hz per-interface discovery beacons on :17843 (Ethernet prioritized over Wi-Fi).
 func (f *mixerMod) runLANReceiver(stop <-chan struct{}) {
+	// Socket setup and the classifier run at normal priority; only lanRx.run (rtloops.go) receives
+	// on a real-time thread, waiting in poll(2) and reading with recvfrom(2) directly.
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: LANAudioPort})
 	if err != nil {
 		f.setRightErr("LAN UDP bind failed: " + err.Error())
@@ -296,127 +309,82 @@ func (f *mixerMod) runLANReceiver(stop <-chan struct{}) {
 	defer conn.Close()
 	_ = conn.SetReadBuffer(524288)
 	setUDPAudioQoS(conn)
+	src := &sockSource{fd: -1}
+	if rc, err := conn.SyscallConn(); err == nil {
+		_ = rc.Control(func(fd uintptr) { src.fd = int(fd) })
+	}
+	if src.fd < 0 {
+		f.setRightErr("LAN UDP socket unavailable")
+		return
+	}
 
 	// Start 1 Hz per-interface LAN beacon so Right Sender discovers Left Host automatically.
 	go f.runLANBeaconSender(stop)
 
-	pkt := make([]byte, lanHeaderBytes+lanMaxPayload)
-	floats := make([]float32, 256*4)
-	var lastSeq uint32
-	var haveSeq bool
-	var prevTail [4]float32
-	var haveTail bool
-	var lastPeerAddr netip.Addr
-	var lastFlags uint16
-	var lastClassifyAt time.Time
-	var deadlineAt time.Time
+	f.rightPeer.Store(0)
+	ctrlStop := make(chan struct{})
+	ctrlDone := make(chan struct{})
+	go func() {
+		defer close(ctrlDone)
+		f.classifyLANPeer(ctrlStop)
+	}()
+	rxStop, releaseStop := stopFlag(stop)
+	defer releaseStop()
+	newLANRx(f, src, rxStop).run()
+	close(ctrlStop)
+	<-ctrlDone
+}
 
+// classifyLANPeer follows the sender and flags the receive loop publishes in rightPeer and does
+// the work that needs interfaces, strings and f.mu: transport, queue target and status.
+func (f *mixerMod) classifyLANPeer(stop <-chan struct{}) {
+	var last uint64
+	var lastPeerAddr netip.Addr
+	var lastClassifyAt time.Time
+	t := time.NewTicker(100 * time.Millisecond)
+	defer t.Stop()
 	for {
 		select {
 		case <-stop:
 			return
-		default:
-		}
-		now := time.Now()
-		if now.After(deadlineAt) {
-			_ = conn.SetReadDeadline(now.Add(200 * time.Millisecond))
-			deadlineAt = now.Add(100 * time.Millisecond)
-		}
-		n, addrPort, err := conn.ReadFromUDPAddrPort(pkt)
-		if err != nil {
-			deadlineAt = time.Time{}
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		case now := <-t.C:
+			v := f.rightPeer.Load()
+			if v&rightPeerValid == 0 || (v == last && now.Sub(lastClassifyAt) < 2*time.Second) {
 				continue
 			}
-			select {
-			case <-stop:
-				return
-			default:
-				continue
+			last, lastClassifyAt = v, now
+			ip4 := uint32(v >> 16)
+			flags := uint16(v)
+			peerAddr := netip.AddrFrom4([4]byte{byte(ip4 >> 24), byte(ip4 >> 16), byte(ip4 >> 8), byte(ip4)})
+			peerIP := net.IP(peerAddr.AsSlice())
+			senderWired := flags&lanFlagSenderWired != 0
+			senderWiFi := flags&lanFlagSenderWiFi != 0
+			_, localTrans, localWired := matchLocalIface(peerIP, !senderWiFi)
+			endToEndWired := localWired && !senderWiFi
+			if flags != 0 && !senderWired {
+				endToEndWired = false
 			}
-		}
-		seq, frames, flags, err := DecodeLANPacketWithFlags(pkt[:n], floats)
-		if err != nil {
-			continue
-		}
-
-		gap := false
-		if haveSeq {
-			diff := seq - lastSeq
-			if diff > 1 && diff < 1000 {
-				f.rightLost.Add(uint64(diff - 1))
-				gap = true
-			}
-		}
-		lastSeq = seq
-		haveSeq = true
-
-		// Short 16-frame (0.33 ms) boundary crossfade across packet loss so drops never produce hard clicks.
-		if gap && haveTail {
-			blend := 16
-			if frames < blend {
-				blend = frames
-			}
-			for i := 0; i < blend; i++ {
-				a := float32(i+1) / float32(blend+1)
-				inv := 1.0 - a
-				o := i * 4
-				floats[o+0] = prevTail[0]*inv + floats[o+0]*a
-				floats[o+1] = prevTail[1]*inv + floats[o+1]*a
-				floats[o+2] = prevTail[2]*inv + floats[o+2]*a
-				floats[o+3] = prevTail[3]*inv + floats[o+3]*a
-			}
-		}
-		tailOff := (frames - 1) * 4
-		prevTail[0] = floats[tailOff+0]
-		prevTail[1] = floats[tailOff+1]
-		prevTail[2] = floats[tailOff+2]
-		prevTail[3] = floats[tailOff+3]
-		haveTail = true
-
-		now = time.Now()
-		peerAddr := addrPort.Addr().Unmap()
-		if peerAddr.IsValid() {
-			if peerAddr != lastPeerAddr || flags != lastFlags || now.Sub(lastClassifyAt) >= 2*time.Second {
-				peerStr := peerAddr.String()
-				peerIP := net.IP(peerAddr.AsSlice())
-				senderWired := flags&lanFlagSenderWired != 0
-				senderWiFi := flags&lanFlagSenderWiFi != 0
-				_, localTrans, localWired := matchLocalIface(peerIP, !senderWiFi)
-				endToEndWired := localWired && !senderWiFi
-				if flags != 0 && !senderWired {
-					endToEndWired = false
+			transport := localTrans
+			if !endToEndWired {
+				transport = "wifi"
+				f.rightQueue.SetTargetFill(driftTargetFillWiFi)
+			} else {
+				if transport == "lan" || transport == "" {
+					transport = "ethernet"
 				}
-				transport := localTrans
-				if !endToEndWired {
-					transport = "wifi"
-					f.rightQueue.SetTargetFill(driftTargetFillWiFi)
-				} else {
-					if transport == "lan" || transport == "" {
-						transport = "ethernet"
-					}
-					f.rightQueue.SetTargetFill(f.currentWiredTarget())
-				}
-				if peerAddr != lastPeerAddr && lastPeerAddr.IsValid() {
-					// Peer switched link (e.g., Wi-Fi -> direct Ethernet): reset queue cleanly.
-					f.rightQueue.Reset()
-				}
-				lastPeerAddr = peerAddr
-				lastFlags = flags
-				lastClassifyAt = now
-				f.mu.Lock()
-				f.rightPeerAddr = peerStr
-				f.rightTransport = transport
-				f.rightErr = ""
-				f.mu.Unlock()
+				f.rightQueue.SetTargetFill(f.currentWiredTarget())
 			}
+			if peerAddr != lastPeerAddr && lastPeerAddr.IsValid() {
+				// Peer switched link (e.g., Wi-Fi -> direct Ethernet): reset queue cleanly.
+				f.rightQueue.Reset()
+			}
+			lastPeerAddr = peerAddr
+			f.mu.Lock()
+			f.rightPeerAddr = peerAddr.String()
+			f.rightTransport = transport
+			f.rightErr = ""
+			f.mu.Unlock()
 		}
-
-		if f.mixerActive.Load() {
-			f.rightQueue.Push(floats[:frames*4])
-		}
-		f.rightPackets.Add(1)
-		f.rightLastRxNs.Store(now.UnixNano())
 	}
 }
 

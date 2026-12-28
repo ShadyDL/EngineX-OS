@@ -81,6 +81,8 @@ struct sc_pioneer_fx {
     /* Zero preserves the legacy AZ04 master effect exactly. */
     int controlled;
     float time, parameter;
+    /* #518: this bank plays for a Beat FX unit (the PX selector), whose Wet/Dry decides the balance. 0 = Color FX knob and master. */
+    int beat_fx;
     /* The same two, one coefficient block (SC_PFX_COEF_BLOCK samples) ahead on the path the smoother is taking to the knob:
      * the Filter evaluates its law there, so its interpolated coefficients are exactly the law's at every block boundary
      * and do not trail the knob by a block. Equal to time / parameter when nothing moves. */
@@ -145,7 +147,9 @@ struct sc_pioneer_fx {
     uint32_t ap3_pos_l, ap3_pos_r;
     float space_lp_l, space_lp_r;
 
-    /* Jet Flanger: sweep phase 0..1 and the low-pass that keeps bass out of the comb */
+    /* Jet Flanger: sweep phase 0..1 and the low-pass that keeps bass out of the comb. fl_step: the phase per sample of a sweep
+     * that lasts the deck's beat division (#342); 0 = the sweep time of `time`. */
+    float fl_step;
     float fl_phase;
     float fl_lp_l, fl_lp_r;
 
@@ -565,6 +569,14 @@ static inline float sc_pfx_filter_chain(float x, float *ic1, float *ic2, const f
     return hp ? (s1 - k2 * v1 - v2) : v2;
 }
 
+/* #342: Space on a Beat FX unit has the deck's Feedback control: a short room at 0, the Color FX value at the deck's 80 %, a
+ * long tail at 1. Not inlined: a product shared with the Color FX formula changes that one's rounding (test_px_off_golden.c). */
+static __attribute__((noinline)) float sc_pfx_space_feedback(float param, float amt)
+{
+    float fb = 0.20f + param * 0.585f + amt * 0.12f;
+    return fb > 0.80f ? 0.80f : fb;
+}
+
 static inline void sc_pioneer_fx_planar(struct sc_pioneer_fx *s, float *l, float *r, unsigned frames, int mode)
 {
     if (!s || !l || frames == 0)
@@ -871,12 +883,24 @@ static inline void sc_pioneer_fx_planar(struct sc_pioneer_fx *s, float *l, float
             float fb = 0.62f + amt * 0.12f + (param - 0.5f) * 0.16f;
             if (fb < 0.25f) fb = 0.25f;
             if (fb > 0.78f) fb = 0.78f;
+            if (s->beat_fx) fb = sc_pfx_space_feedback(param, amt);
             s->buf_l[wpos] = sc_pfx_state(dl * 0.78f + sc_pfx_soft_clip(s->space_lp_l) * fb);
             s->buf_r[wpos] = sc_pfx_state(dr * 0.78f + sc_pfx_soft_clip(s->space_lp_r) * fb);
 
             /* Cross-coupled stereo width + bold Pioneer DJM Space wash (whole signal; see sc_pfx_replaces_dry) */
             float wet_l = 0.80f * s->space_lp_l + 0.36f * s->space_lp_r;
             float wet_r = 0.80f * s->space_lp_r + 0.36f * s->space_lp_l;
+            if (s->beat_fx) {
+                /* #518: a Beat FX unit gets the wash alone (dry + wet here, sc_pfx_process strips the dry), so Wet/Dry goes from
+                 * the track to the reverb like Spiral, Pitch Echo and stock's reverbs. The mix below is voiced for a Color FX knob
+                 * that leaves the track in place around its centre: there (Rate 1 beat, the default) the wash stayed 11 dB
+                 * under the track at full Wet and 17 dB at half, so Space seemed to do nothing. The make-up holds the wash
+                 * within a few dB of the track over the whole Rate travel (the tilt takes the lows away clockwise). */
+                float g = 2.5f + cw * 2.4f;
+                out_l = in_l + sc_pfx_soft_clip(wet_l * g);
+                out_r = in_r + sc_pfx_soft_clip(wet_r * g);
+                break;
+            }
             float sp_out = 0.72f + ccw * 0.28f + cw * 0.42f;
             float sp_dry = 1.0f - 0.30f * amt;
             out_l = sc_pfx_soft_clip(in_l * sp_dry + sc_pfx_soft_clip(wet_l * 1.10f) * sp_out);
@@ -890,7 +914,7 @@ static inline void sc_pioneer_fx_planar(struct sc_pioneer_fx *s, float *l, float
             const float at = (float)wpos - sc_pfx_flanger_delay(s->fl_phase);
             float dl = sc_pfx_read_ring(s->buf_l, rlen, at);
             float dr = sc_pfx_read_ring(s->buf_r, rlen, at);
-            s->fl_phase += sc_pfx_flanger_step(time);
+            s->fl_phase += s->fl_step > 0.0f ? s->fl_step : sc_pfx_flanger_step(time);
             if (s->fl_phase >= 1.0f) s->fl_phase -= 1.0f;
 
             /* one pole at about 120 Hz at 48 kHz: what is below it stays out of the comb */
@@ -953,13 +977,17 @@ static inline void sc_pioneer_fx_planar(struct sc_pioneer_fx *s, float *l, float
  * Legacy master DSP above deliberately keeps its original reset behavior. */
 enum { SC_PFX_DIRTY, SC_PFX_PREPARING, SC_PFX_READY, SC_PFX_LIVE };
 struct sc_pfx_instance {
-    struct sc_pioneer_fx bank[2];
+    struct sc_pioneer_fx *bank; /* two, 2 MB together; NULL until sc_pfx_instance_prepare. Read only through a bank that is LIVE */
     unsigned bank_state[2];
     int mode, current; /* current is bank index + 1; zero means no live bank */
+    int beat_fx;       /* #518: set by the PX selector's caller, kept across resets; see struct sc_pioneer_fx */
     unsigned fade;
     float last_l, last_r, from_l, from_r;
     float wet, time, parameter;
     unsigned time_ms;
+    /* #342: what the unit's own effect plays, set by the PX selector's caller before each block: the deck's beat division as a time
+     * at the channel's BPM, and the sample rate the unit runs at (44.1 kHz on the all-in-ones). 0: not known, `time` decides. */
+    float beat_ms, unit_rate;
     unsigned rate; /* render rate in Hz wanted for the banks; 0 = 48000 (see struct sc_pioneer_fx) */
     /* The rate the banks run at. It follows `rate` only through a fade: the wet path is faded out over ~10 ms, the banks are
      * given the new rate while it is silent (delay lengths, windows and corners change unheard), then it fades back in.
@@ -971,6 +999,12 @@ struct sc_pfx_instance {
     float k_smooth;         /* per-sample smoothing of time / parameter / wet: 1/256 at 48 kHz, the same 5.3 ms at any rate */
     float k_ahead;          /* how far the smoother gets in SC_PFX_COEF_BLOCK samples: 1 - (1 - k_smooth)^SC_PFX_COEF_BLOCK */
     unsigned fade_n;        /* style-change crossfade length: 256 samples at 48 kHz, the same 5.3 ms at any rate; 0 = not set up */
+    /* #342: FX Bands (Frequency / FilterCutoff) wet-path 2-pole Butterworth SVF. */
+    float bands;            /* 0 = LPF ~60 Hz, 0.5 = All Bands (bypass), 1 = HPF ~18.2 kHz */
+    float band_ic1_l, band_ic2_l, band_ic1_r, band_ic2_r;
+    float band_last, band_a1, band_a2, band_a3, band_k;
+    int band_mode;          /* 0 = bypass, 1 = LPF, 2 = HPF */
+    unsigned band_rate;
     struct sc_pfx_ms ms;
 };
 
@@ -978,8 +1012,15 @@ static inline float sc_pfx_unit(float x) {
     return !(x >= 0.0f) ? 0.0f : (x > 1.0f ? 1.0f : x);
 }
 
-/* Ordinary polling worker only. This also faults in every delay-buffer page. */
-static inline void sc_pfx_instance_prepare(struct sc_pfx_instance *s) {
+/* Ordinary polling worker only. The first call takes the two banks; every page of them is faulted in here. The audio thread
+ * reads `bank` only after it took a READY bank (acquire), which is published below. 0: no memory, no bank becomes READY. */
+static inline int sc_pfx_instance_prepare(struct sc_pfx_instance *s) {
+    static int said;
+    if (!s->bank) {
+        struct sc_pioneer_fx *banks = sc_mem_take(2u * sizeof *banks, "a PX or Color FX effect", &said);
+        if (!banks) return 0;
+        s->bank = banks;
+    }
     for (unsigned i = 0; i < 2; ++i) {
         unsigned expected = SC_PFX_DIRTY;
         if (!__atomic_compare_exchange_n(&s->bank_state[i], &expected, SC_PFX_PREPARING,
@@ -987,6 +1028,7 @@ static inline void sc_pfx_instance_prepare(struct sc_pfx_instance *s) {
         memset(&s->bank[i], 0, sizeof s->bank[i]);
         __atomic_store_n(&s->bank_state[i], SC_PFX_READY, __ATOMIC_RELEASE);
     }
+    return 1;
 }
 
 /* Audio owner only: invalidate live banks without touching their buffers. */
@@ -998,6 +1040,10 @@ static inline void sc_pfx_instance_reset(struct sc_pfx_instance *s) {
     s->mode = SC_PFX_OFF; s->current = 0; s->fade = 0; s->clearing = 0;
     s->last_l = s->last_r = s->from_l = s->from_r = 0;
     s->wet = s->time = s->parameter = 0;
+    s->bands = 0.5f;
+    s->band_ic1_l = s->band_ic2_l = s->band_ic1_r = s->band_ic2_r = 0.0f;
+    s->band_last = -1.0f; s->band_mode = 0; s->band_rate = 0;
+    sc_ms_roll_reset(&s->ms);
 }
 
 /* Slip Roll, Jet Flanger, Dub Echo, Space and Filter put out the whole signal (dry+wet);
@@ -1006,6 +1052,11 @@ static inline int sc_pfx_replaces_dry(int mode) {
     return mode == SC_PFX_SLIP_ROLL || mode == SC_PFX_FLANGER ||
            mode == SC_PFX_DUB_ECHO || mode == SC_PFX_SPACE ||
            mode == SC_PFX_FILTER;
+}
+
+/* On a Beat FX unit Space returns dry + wet like Spiral and Pitch Echo (#518). */
+static inline int sc_pfx_inst_replaces_dry(const struct sc_pfx_instance *s, int mode) {
+    return sc_pfx_replaces_dry(mode) && !(s->beat_fx && mode == SC_PFX_SPACE);
 }
 
 /* Smoothing and fade lengths for the rate the banks run at (rate_use). */
@@ -1094,11 +1145,64 @@ static inline int sc_pfx_rate_clear(struct sc_pfx_instance *s, uint32_t *budget)
     return 1;
 }
 
+static inline void sc_pfx_band_update(struct sc_pfx_instance *s, float bands)
+{
+    if (bands >= 0.495f && bands <= 0.505f) {
+        if (s->band_mode != 0) {
+            s->band_ic1_l = s->band_ic2_l = s->band_ic1_r = s->band_ic2_r = 0.0f;
+            s->band_mode = 0;
+        }
+        s->band_last = bands;
+        return;
+    }
+    unsigned rate = s->rate_use ? s->rate_use : s->unit_rate >= 8000.0f && s->unit_rate <= 192000.0f ? (unsigned)s->unit_rate : 48000u;
+    int next_mode = bands < 0.495f ? 1 : 2;
+    if (next_mode == s->band_mode && bands == s->band_last && rate == s->band_rate)
+        return;
+    if (next_mode != s->band_mode)
+        s->band_ic1_l = s->band_ic2_l = s->band_ic1_r = s->band_ic2_r = 0.0f;
+    s->band_mode = next_mode;
+    s->band_last = bands;
+    s->band_rate = rate;
+    float fc;
+    if (next_mode == 1) {
+        float t = bands * (1.0f / 0.495f);
+        if (t < 0.0f) t = 0.0f;
+        if (t > 1.0f) t = 1.0f;
+        fc = 60.0f * sc_pfx_exp2(t * 8.2288187f); /* 60 Hz .. 18 kHz */
+    } else {
+        float t = (bands - 0.505f) * (1.0f / 0.495f);
+        if (t < 0.0f) t = 0.0f;
+        if (t > 1.0f) t = 1.0f;
+        fc = 60.0f * sc_pfx_exp2(t * 8.2465f); /* 60 Hz .. 18.2 kHz, as the deck shows it (> 1.8 kHz at 0.8) */
+    }
+    float max_fc = 0.42f * (float)rate;
+    if (fc > max_fc) fc = max_fc;
+    const float k = 1.41421356f;
+    float g = sc_pfx_tan_wide(3.14159265f * fc / (float)rate);
+    float a1 = 1.0f / (1.0f + g * (g + k));
+    s->band_k = k;
+    s->band_a1 = a1;
+    s->band_a2 = g * a1;
+    s->band_a3 = g * s->band_a2;
+}
+
+static inline float sc_pfx_band_tick(const struct sc_pfx_instance *s, float x, float *ic1, float *ic2)
+{
+    float s1 = *ic1, s2 = *ic2;
+    float v3 = x - s2;
+    float v1 = s->band_a1 * s1 + s->band_a2 * v3;
+    float v2 = s2 + s->band_a2 * s1 + s->band_a3 * v3;
+    *ic1 = sc_pfx_state(2.0f * v1 - s1);
+    *ic2 = sc_pfx_state(2.0f * v2 - s2);
+    return s->band_mode == 1 ? v2 : (x - s->band_k * v1 - v2);
+}
+
 /* Zero means no prepared bank: input is unchanged; override callers keep it dry. */
-static inline int sc_pfx_process(struct sc_pfx_instance *s, float *l, float *r,
-                                unsigned frames, int mode, float time, float param, float wet) {
+static inline int sc_pfx_process_bands(struct sc_pfx_instance *s, float *l, float *r,
+                                      unsigned frames, int mode, float time, float param, float bands, float wet) {
     if (!s || !l || !r) return 0;
-    time = sc_pfx_unit(time); param = sc_pfx_unit(param); wet = sc_pfx_unit(wet);
+    time = sc_pfx_unit(time); param = sc_pfx_unit(param); bands = sc_pfx_unit(bands); wet = sc_pfx_unit(wet);
     if (mode < SC_PFX_OFF || mode > SC_PFX_FILTER) mode = SC_PFX_OFF;
     if (mode == SC_PFX_OFF) wet = 0.0f;
     if (!s->fade_n) { s->rate_use = s->rate; sc_pfx_inst_rate_cfg(s); }
@@ -1112,8 +1216,13 @@ static inline int sc_pfx_process(struct sc_pfx_instance *s, float *l, float *r,
             s->bank[i].active_mode = mode; /* all other state was cleared by worker */
             s->bank[i].controlled = 1;
             s->current = (int)i + 1; s->mode = mode; s->fade = s->fade_n;
-            if (fresh) { s->time = time; s->parameter = param; }
+            if (fresh) {
+                s->time = time; s->parameter = param; s->bands = bands;
+                s->band_ic1_l = s->band_ic2_l = s->band_ic1_r = s->band_ic2_r = 0.0f;
+                s->band_last = -1.0f; s->band_mode = 0;
+            }
             s->from_l = s->last_l; s->from_r = s->last_r;
+            sc_ms_roll_reset(&s->ms); /* it records into the echo's buffer: always from the start */
             break;
         }
     }
@@ -1121,6 +1230,23 @@ static inline int sc_pfx_process(struct sc_pfx_instance *s, float *l, float *r,
     /* A pending selection must not reset the current bank in planar(). */
     mode = s->mode;
     uint32_t budget = SC_PFX_CLEAR_BUDGET; /* floats this callback may clear for a rate change */
+    /* #342: the number under Beats is the time one hears: the echo time of Spiral, Pitch Echo and Dub Echo (10 ms .. 4 s), the
+     * piece Slip Roll repeats (up to 4 s) and one sweep of the Jet Flanger. Space has no time; Beats stays its tone. */
+    const float per_ms = s->unit_rate >= 8000.0f && s->unit_rate <= 192000.0f ? s->unit_rate * 0.001f : 0.0f;
+    const int beat = per_ms > 0.0f && s->beat_ms > 0.0f;
+    const int ms_ready = __atomic_load_n(&s->ms.ready, __ATOMIC_ACQUIRE) == 2;
+    float fl_step = 0.0f;
+    unsigned echo_ms = s->time_ms;
+    s->ms.samples = 0.0f; s->ms.beats = 0;
+    if (beat) {
+        float t = s->beat_ms < 10.0f ? 10.0f : (s->beat_ms > 4000.0f ? 4000.0f : s->beat_ms);
+        s->ms.samples = t * per_ms;
+        fl_step = 1.0f / (s->beat_ms * per_ms);
+        if (fl_step > 0.05f) fl_step = 0.05f;
+        if (!echo_ms) { s->ms.beats = 1; echo_ms = 1; }
+        if (mode != SC_PFX_SPACE) time = 0.5f;
+    }
+    if (s->time_ms && per_ms > 0.0f && sc_ms_effect(mode)) s->ms.samples = (float)sc_ms_clamp(s->time_ms) * per_ms;
     for (unsigned i = 0; i < frames; ++i) {
         float dl = l[i], dr = r[i], nl = dl, nr = dr, ol = dl, or_ = dr;
         /* A new render rate: fade the wet path to dry, hand the banks the new rate while it is silent, fade it back. */
@@ -1134,6 +1260,7 @@ static inline int sc_pfx_process(struct sc_pfx_instance *s, float *l, float *r,
                      * dry input (the wet weight is 0 at duck 1). */
                     s->time = sc_pfx_state(s->time + (time - s->time) * s->k_smooth);
                     s->parameter = sc_pfx_state(s->parameter + (param - s->parameter) * s->k_smooth);
+                    s->bands = sc_pfx_state(s->bands + (bands - s->bands) * s->k_smooth);
                     s->wet = sc_pfx_state(s->wet + (wet - s->wet) * s->k_smooth);
                     if (wet == 0.0f && s->wet < 1.0e-6f) { s->wet = 0.0f; continue; }
                     l[i] = sc_pfx_clamp_out(dl); r[i] = sc_pfx_clamp_out(dr);
@@ -1146,32 +1273,49 @@ static inline int sc_pfx_process(struct sc_pfx_instance *s, float *l, float *r,
         }
         s->time = sc_pfx_state(s->time + (time - s->time) * s->k_smooth);
         s->parameter = sc_pfx_state(s->parameter + (param - s->parameter) * s->k_smooth);
+        s->bands = sc_pfx_state(s->bands + (bands - s->bands) * s->k_smooth);
         s->wet = sc_pfx_state(s->wet + (wet - s->wet) * s->k_smooth);
         unsigned current = (unsigned)s->current - 1, previous = current ^ 1;
         struct sc_pioneer_fx *n = &s->bank[current], *o = &s->bank[previous];
-        n->time = s->time; n->parameter = s->parameter; n->rate = s->rate_use; n->duck = s->duck;
+        n->time = s->time; n->parameter = s->parameter; n->rate = s->rate_use; n->duck = s->duck; n->beat_fx = s->beat_fx;
+        n->fl_step = fl_step;
         n->time_ahead = s->time + (time - s->time) * s->k_ahead;
         n->param_ahead = s->parameter + (param - s->parameter) * s->k_ahead;
         sc_pioneer_fx_planar(n, &nl, &nr, 1, mode);
-        if (!sc_pfx_replaces_dry(mode)) { nl -= dl; nr -= dr; }
+        if (!sc_pfx_inst_replaces_dry(s, mode)) { nl -= dl; nr -= dr; }
         if (!mode) nl = nr = 0.0f;
-        if (sc_pfx_replaces_dry(mode)) {
-            if (__atomic_load_n(&s->ms.ready, __ATOMIC_ACQUIRE) == 2 &&
-                ((s->time_ms && sc_ms_effect(mode)) || s->ms.blend > 0.0f)) {
+        if (sc_pfx_inst_replaces_dry(s, mode)) {
+            if (ms_ready && ((echo_ms && sc_ms_effect(mode)) || s->ms.blend > 0.0f)) {
                 float sdl = sc_ms_clean(dl), sdr = sc_ms_clean(dr);
                 float wl = nl - sdl, wr = nr - sdr;
-                sc_ms_mix(&s->ms, sdl, sdr, &wl, &wr, mode, s->time_ms, s->parameter, 0);
+                sc_ms_mix(&s->ms, sdl, sdr, &wl, &wr, mode, echo_ms, s->parameter, 0);
                 nl = sdl + wl; nr = sdr + wr;
+            } else if (beat && ms_ready && mode == SC_PFX_SLIP_ROLL) {
+                sc_ms_roll(&s->ms, dl, dr, &nl, &nr);
             }
         } else {
-            sc_ms_mix(&s->ms, dl, dr, &nl, &nr, mode, s->time_ms, s->parameter, 0);
+            sc_ms_mix(&s->ms, dl, dr, &nl, &nr, mode, echo_ms, s->parameter, 0);
+        }
+        if (mode) {
+            sc_pfx_band_update(s, s->bands);
+            if (s->band_mode != 0) {
+                if (sc_pfx_inst_replaces_dry(s, mode)) {
+                    float wl = nl - dl, wr = nr - dr;
+                    wl = sc_pfx_band_tick(s, wl, &s->band_ic1_l, &s->band_ic2_l);
+                    wr = sc_pfx_band_tick(s, wr, &s->band_ic1_r, &s->band_ic2_r);
+                    nl = dl + wl; nr = dr + wr;
+                } else {
+                    nl = sc_pfx_band_tick(s, nl, &s->band_ic1_l, &s->band_ic2_l);
+                    nr = sc_pfx_band_tick(s, nr, &s->band_ic1_r, &s->band_ic2_r);
+                }
+            }
         }
         if (s->fade) {
             int old_mode = __atomic_load_n(&s->bank_state[previous], __ATOMIC_RELAXED) == SC_PFX_LIVE ? o->active_mode : 0;
             if (old_mode) {
-                o->rate = s->rate_use; o->duck = s->duck;
+                o->rate = s->rate_use; o->duck = s->duck; o->beat_fx = s->beat_fx;
                 sc_pioneer_fx_planar(o, &ol, &or_, 1, old_mode);
-                if (!sc_pfx_replaces_dry(old_mode)) { ol -= dl; or_ -= dr; }
+                if (!sc_pfx_inst_replaces_dry(s, old_mode)) { ol -= dl; or_ -= dr; }
             } else ol = or_ = 0.0f;
             float a = ((float)s->fade_n - (float)s->fade) / (float)s->fade_n;
             if (a < 0.0f) a = 0.0f; /* the rate changed during the fade */
@@ -1188,6 +1332,11 @@ static inline int sc_pfx_process(struct sc_pfx_instance *s, float *l, float *r,
         r[i] = sc_pfx_clamp_out(dr * (1.0f - wm) + s->last_r * wm);
     }
     return 1;
+}
+
+static inline int sc_pfx_process(struct sc_pfx_instance *s, float *l, float *r,
+                                unsigned frames, int mode, float time, float param, float wet) {
+    return sc_pfx_process_bands(s, l, r, frames, mode, time, param, 0.5f, wet);
 }
 
 #endif

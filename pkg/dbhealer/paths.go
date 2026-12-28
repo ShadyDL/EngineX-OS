@@ -79,13 +79,13 @@ func statNlink(info os.FileInfo) uint64 {
 	return uint64(st.Nlink)
 }
 
-const (
-	// cleanPathProbeCap bounds how long mount-time path healing spends probing
-	// healthy/clean Track.path rows when the caller provided a deadline (e.g.
-	// the 20 s edisksd mount hook), so healthy large libraries never stall
-	// insert or starve base heal.
-	cleanPathProbeCap = 500 * time.Millisecond
+// cleanPathProbeCap bounds how long mount-time path healing spends probing
+// healthy/clean Track.path rows when the caller provided a deadline (e.g.
+// the 20 s edisksd mount hook), so healthy large libraries never stall
+// insert or starve base heal. A var only for the tests with a smaller library.
+var cleanPathProbeCap = 500 * time.Millisecond
 
+const (
 	pathScanPageSize       = 2048
 	ownerScanPageSize      = 2048
 	ownerFullIndexMaxRows  = 50000
@@ -1547,7 +1547,7 @@ func normalizeTrackPathsCore(
 	libUUID string,
 	r *Report,
 ) (remaining int, stoppedEarly bool, err error) {
-	start := time.Now()
+	began := time.Now()
 	db, _ := q.(*sql.DB)
 	var cursor pathProbeCursor
 	if outerTx == nil {
@@ -1605,6 +1605,9 @@ func normalizeTrackPathsCore(
 	}
 
 	fixedBefore := r.PathsNormalized
+	// The idle cap counts from here. What came before (the bridge's notes of a large rekordbox stick, above all) can take longer than
+	// the cap on a slow stick; counted in, the sweep would stop before its first row at every insert.
+	start := time.Now()
 	rem, lastSafeID, nextOwner, completed, err := runTrackPathSweep(
 		ctx, probeCtx, q, db, outerTx, mount, cache, bridgeManaged, ensureOwnerIdx,
 		cursor.lastID, 0, cursor.owner, hasDeadline && outerTx == nil, start, r,
@@ -1630,7 +1633,7 @@ func normalizeTrackPathsCore(
 		if outerTx == nil {
 			removeCleanProbeCursor(mount)
 		}
-		slow := outerTx == nil && r.PathsNormalized != fixedBefore && time.Since(start) >= time.Second
+		slow := outerTx == nil && r.PathsNormalized != fixedBefore && time.Since(began) >= time.Second
 		return 0, slow, nil
 	}
 	if outerTx == nil {
@@ -1685,8 +1688,9 @@ func runTrackPathSweep(
 		return d
 	}
 
+	seen := 0 // rows looked at; the first 64 always are, so that every insert gets further than the one before
 	idleCapExceeded := func() bool {
-		if !enforceIdleCap {
+		if !enforceIdleCap || seen == 0 {
 			return false
 		}
 		now := time.Now()
@@ -1954,6 +1958,7 @@ func runTrackPathSweep(
 				}
 				return remainingInChunkOrDB(outerCtx, q, chunk, i, eof && safe >= prevPageMaxID, safe, maxID), safe, nil, false, ferr
 			}
+			seen++
 			if bridgeManaged[sr.id] {
 				if len(batch) == 0 {
 					lastSafeID = sr.id

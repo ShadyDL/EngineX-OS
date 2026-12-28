@@ -39,6 +39,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -226,6 +227,8 @@ static void se_reply(const char *msg) {
 }
 
 static void se_drop_state(void) {
+    /* ctx is read outside se_mu; never clear it with the rest of st. */
+    __atomic_store_n(&st.ctx, NULL, __ATOMIC_RELEASE);
     for (int i = 0; i < st.nfr; i++) se.av_frame_free(&st.fr[i].f);
     for (int i = st.headpk; i < st.npk; i++) free(st.pk[i].data);
     for (int i = 0; i < st.nout; i++) se.av_packet_free(&st.out[i]);
@@ -233,7 +236,8 @@ static void se_drop_state(void) {
     free(st.pk);
     free(st.win);
     if (st.conn_fd >= 0) close(st.conn_fd);
-    memset(&st, 0, sizeof st);
+    size_t start = offsetof(struct se_state, mode);
+    memset((char *)&st + start, 0, sizeof st - start);
     st.conn_fd = -1;
 }
 
@@ -574,10 +578,19 @@ done:
     return rc;
 }
 
+/* The fast check avoids blocking unrelated codecs. A new render may have
+ * replaced an unfreed encoder while we waited; keep se_mu only for its owner. */
+static int se_lock_owner(void *ctx) {
+    if (!ctx || ctx != __atomic_load_n(&st.ctx, __ATOMIC_ACQUIRE)) return 0;
+    pthread_mutex_lock(&se_mu);
+    if (ctx == st.ctx) return 1;
+    pthread_mutex_unlock(&se_mu);
+    return 0;
+}
+
 static int se_send_frame(void *ctx, const void *frame, void *rs) {
     int (*real)(void *, const void *) = (int (*)(void *, const void *))rs;
-    if (!ctx || ctx != __atomic_load_n(&st.ctx, __ATOMIC_ACQUIRE)) return real(ctx, frame);
-    pthread_mutex_lock(&se_mu);
+    if (!se_lock_owner(ctx)) return real(ctx, frame);
     int rc = 0;
     if (st.mode == SE_PASS) {
         se_refuse_pending();
@@ -640,8 +653,7 @@ done:
 
 static int se_receive_packet(void *ctx, void *pkt, void *rr) {
     int (*real)(void *, void *) = (int (*)(void *, void *))rr;
-    if (!ctx || ctx != __atomic_load_n(&st.ctx, __ATOMIC_ACQUIRE)) return real(ctx, pkt);
-    pthread_mutex_lock(&se_mu);
+    if (!se_lock_owner(ctx)) return real(ctx, pkt);
     int rc = 0;
     if (se_pop_out(pkt)) goto done;
     if (st.mode != SE_SUB) {
@@ -689,12 +701,10 @@ done:
 }
 
 static void se_free_context(void **pctx, void *rf) {
-    if (pctx && *pctx && *pctx == __atomic_load_n(&st.ctx, __ATOMIC_ACQUIRE)) {
-        pthread_mutex_lock(&se_mu);
+    if (pctx && se_lock_owner(*pctx)) {
         if (st.mode == SE_SUB)
             se_log("Engine wrote %lld renderer packets for %lld frames", (long long)st.handed, (long long)st.sent);
         se_drop_state();
-        __atomic_store_n(&st.ctx, NULL, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&se_mu);
     }
     ((void (*)(void **))rf)(pctx);

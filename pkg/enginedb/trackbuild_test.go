@@ -98,8 +98,19 @@ func positionsOf(t *testing.T, p rbstate.Perf) stagedPositions {
 	var out stagedPositions
 	out.rate = math.Float64frombits(binary.BigEndian.Uint64(trackRaw))
 	out.count = binary.BigEndian.Uint64(trackRaw[8:])
-	out.beat0 = math.Float64frombits(binary.LittleEndian.Uint64(beatRaw[25:]))
-	out.beat1 = math.Float64frombits(binary.LittleEndian.Uint64(beatRaw[25+24:]))
+	first := 17
+	if len(beatRaw) < first+8+48 {
+		t.Fatal("short beat grid")
+	}
+	next := binary.LittleEndian.Uint32(beatRaw[first+8+16:])
+	p0 := math.Float64frombits(binary.LittleEndian.Uint64(beatRaw[first+8:]))
+	p1 := math.Float64frombits(binary.LittleEndian.Uint64(beatRaw[first+8+24:]))
+	out.beat0 = p0
+	if next > 0 {
+		out.beat1 = p0 + (p1-p0)/float64(next)
+	} else {
+		out.beat1 = p1
+	}
 	r := bytes.NewReader(cueRaw[8:])
 	var hot [8]float64
 	for i := range hot {

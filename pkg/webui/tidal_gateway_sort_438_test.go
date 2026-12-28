@@ -173,6 +173,7 @@ func TestMenuPostAcceptsEveryRoleAndItsAliases(t *testing.T) {
 		"song": "song", "bpm": "bpm", "artist": "artist", "key": "key", "rating": "rating", "length": "length",
 		"dateImported": "dateImported", "default": "default", "playOrder": "default",
 		"title": "song", "duration": "length", "dateAdded": "dateImported", "BPM": "bpm", "Key": "key",
+		"genre": "genre", "comment": "comment", "year": "year", // a linked player's lists sort by these (#579)
 	} {
 		if code := post(`{"streamSortRole":"` + role + `","streamSortOrder":"desc"}`); code != 200 {
 			t.Fatalf("role %q: HTTP %d", role, code)
@@ -184,7 +185,7 @@ func TestMenuPostAcceptsEveryRoleAndItsAliases(t *testing.T) {
 			t.Fatalf("role %q stored as %q/%q, want %q/desc", role, got.StreamSortRole, got.StreamSortOrder, stored)
 		}
 	}
-	if code := post(`{"streamSortRole":"year"}`); code != 400 {
+	if code := post(`{"streamSortRole":"mood"}`); code != 400 {
 		t.Fatalf("an unknown role was accepted: HTTP %d", code)
 	}
 	if code := post(`{"streamSortOrder":"sideways"}`); code != 400 {
@@ -201,8 +202,8 @@ func TestMenuPostAcceptsEveryRoleAndItsAliases(t *testing.T) {
 	if r, ok := canonicalStreamSortRole(" Title "); !ok || r != "song" {
 		t.Fatalf("%q %v", r, ok)
 	}
-	if _, ok := canonicalStreamSortRole("genre"); ok {
-		t.Fatal("genre is not a streaming sort")
+	if _, ok := canonicalStreamSortRole("mood"); ok {
+		t.Fatal("mood is not a streaming sort")
 	}
 }
 

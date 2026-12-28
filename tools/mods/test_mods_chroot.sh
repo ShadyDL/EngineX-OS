@@ -86,6 +86,15 @@ if [ "$ID" = splash-manager ]; then
         done
     done
     echo "stop OK"
+elif [ "$ID" = dual-os-switch ]; then
+    run sh /data/mods/$ID/start.sh start
+    read -r pid _ <"$R/data/enginex/mods-state/$ID/helper.pid"
+    grep -q "dual-os-helper-$helper" "$R/proc/$pid/cmdline" 2>/dev/null || { tr '\0' ' ' <"$R/proc/$pid/cmdline"; exit 1; }
+    run /data/mods/$ID/bin/dual-os-helper-$helper health-once && echo "health OK ($helper, pid $pid)"
+    run sh /data/mods/$ID/start.sh stop
+    [ ! -e "$R/data/enginex/mods-state/$ID/helper.pid" ] || { echo "FAIL pid file left"; exit 1; }
+    [ ! -d "$R/proc/$pid" ] || grep -q '^State:.*Z' "$R/proc/$pid/status" || { echo "FAIL dual-os-helper still running"; exit 1; }
+    echo "stop OK"
 else
     run sh /data/mods/$ID/start.sh start
     pid=$(cat "$R/data/enginex/mods-state/$ID/helper.pid")

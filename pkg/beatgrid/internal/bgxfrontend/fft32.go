@@ -12,17 +12,18 @@ type fft32StageTwiddle struct {
 // For N = 1024 (M = 512), the 512-point complex transform executes 1 radix-2 stage followed
 // by 4 radix-4 stages (with 4-wide NEON SIMD butterflies on stages q = 8, 32, 128).
 type RealFFT32Plan struct {
-	N       int
-	half    int
-	oddBits bool
-	bitRev  []int
-	cTwCos  []float32
-	cTwSin  []float32
-	stages  []fft32StageTwiddle
-	rCos    []float32
-	rSin    []float32
-	zRe     []float32
-	zIm     []float32
+	N         int
+	half      int
+	oddBits   bool
+	bitRev    []int
+	invBitRev []int
+	cTwCos    []float32
+	cTwSin    []float32
+	stages    []fft32StageTwiddle
+	rCos      []float32
+	rSin      []float32
+	zRe       []float32
+	zIm       []float32
 }
 
 // NewRealFFT32Plan constructs a reusable float32 real-input FFT plan for power-of-2 length n >= 4.
@@ -50,6 +51,10 @@ func NewRealFFT32Plan(n int) *RealFFT32Plan {
 			rev = (rev << 1) | (x & 1)
 		}
 		bitRev[i] = rev
+	}
+	invBitRev := make([]int, half)
+	for i, j := range bitRev {
+		invBitRev[j] = i << 1
 	}
 	cTwCos := make([]float32, half)
 	cTwSin := make([]float32, half)
@@ -103,17 +108,18 @@ func NewRealFFT32Plan(n int) *RealFFT32Plan {
 		rSin[k] = float32(math.Sin(ang))
 	}
 	return &RealFFT32Plan{
-		N:       n,
-		half:    half,
-		oddBits: bits&1 == 1,
-		bitRev:  bitRev,
-		cTwCos:  cTwCos,
-		cTwSin:  cTwSin,
-		stages:  stages,
-		rCos:    rCos,
-		rSin:    rSin,
-		zRe:     make([]float32, half),
-		zIm:     make([]float32, half),
+		N:         n,
+		half:      half,
+		oddBits:   bits&1 == 1,
+		bitRev:    bitRev,
+		invBitRev: invBitRev,
+		cTwCos:    cTwCos,
+		cTwSin:    cTwSin,
+		stages:    stages,
+		rCos:      rCos,
+		rSin:      rSin,
+		zRe:       make([]float32, half),
+		zIm:       make([]float32, half),
 	}
 }
 
@@ -124,13 +130,81 @@ func (p *RealFFT32Plan) ForwardWindowed(x, win, outRe, outIm []float32) {
 	half := p.half
 	zRe := p.zRe
 	zIm := p.zIm
-	bitRev := p.bitRev
 	_ = x[p.N-1]
 	_ = win[p.N-1]
 	_ = zRe[half-1]
 	_ = zIm[half-1]
-	_ = bitRev[half-1]
 
+	if p.oddBits && len(p.stages) > 0 && p.stages[0].q == 2 {
+		// Fuse window + bit-reversal + Stage 0 (radix-2) + Stage 1 (radix-4, q=2)
+		// into one sequential register pass per 8 complex elements, avoiding 1024
+		// scattered stores and 1024 reloads per frame across all LogMel and Onset FFTs.
+		inv := p.invBitRev
+		_ = inv[half-1]
+		const invSqrt2 = float32(0.7071067811865475)
+		for s := 0; s < half; s += 8 {
+			k0 := inv[s+0]
+			k1 := inv[s+1]
+			k2 := inv[s+2]
+			k3 := inv[s+3]
+			k4 := inv[s+4]
+			k5 := inv[s+5]
+			k6 := inv[s+6]
+			k7 := inv[s+7]
+
+			a0r, a0i := x[k0]*win[k0], x[k0+1]*win[k0+1]
+			a1r, a1i := x[k1]*win[k1], x[k1+1]*win[k1+1]
+			a2r, a2i := x[k2]*win[k2], x[k2+1]*win[k2+1]
+			a3r, a3i := x[k3]*win[k3], x[k3+1]*win[k3+1]
+			a4r, a4i := x[k4]*win[k4], x[k4+1]*win[k4+1]
+			a5r, a5i := x[k5]*win[k5], x[k5+1]*win[k5+1]
+			a6r, a6i := x[k6]*win[k6], x[k6+1]*win[k6+1]
+			a7r, a7i := x[k7]*win[k7], x[k7+1]*win[k7+1]
+
+			// Stage 0 (radix-2)
+			r0, i0 := a0r+a1r, a0i+a1i
+			r1, i1 := a0r-a1r, a0i-a1i
+			r2, i2 := a2r+a3r, a2i+a3i
+			r3, i3 := a2r-a3r, a2i-a3i
+			r4, i4 := a4r+a5r, a4i+a5i
+			r5, i5 := a4r-a5r, a4i-a5i
+			r6, i6 := a6r+a7r, a6i+a7i
+			r7, i7 := a6r-a7r, a6i-a7i
+
+			// Stage 1, j=0 (twiddles = 1) on (0, 2, 4, 6)
+			t0r, t0i := r0+r4, i0+i4
+			t1r, t1i := r0-r4, i0-i4
+			t2r, t2i := r2+r6, i2+i6
+			t3r, t3i := i2-i6, r6-r2
+			zRe[s+0], zIm[s+0] = t0r+t2r, t0i+t2i
+			zRe[s+2], zIm[s+2] = t1r+t3r, t1i+t3i
+			zRe[s+4], zIm[s+4] = t0r-t2r, t0i-t2i
+			zRe[s+6], zIm[s+6] = t1r-t3r, t1i-t3i
+
+			// Stage 1, j=1 (w1=(c,-c), w2=(0,-1), w3=(-c,-c), c=sqrt(2)/2) on (1, 3, 5, 7)
+			u1r := invSqrt2 * (r3 + i3)
+			u1i := invSqrt2 * (i3 - r3)
+			u2r := i5
+			u2i := -r5
+			u3r := invSqrt2 * (i7 - r7)
+			u3i := -invSqrt2 * (r7 + i7)
+
+			v0r, v0i := r1+u2r, i1+u2i
+			v1r, v1i := r1-u2r, i1-u2i
+			v2r, v2i := u1r+u3r, u1i+u3i
+			v3r, v3i := u1i-u3i, u3r-u1r
+			zRe[s+1], zIm[s+1] = v0r+v2r, v0i+v2i
+			zRe[s+3], zIm[s+3] = v1r+v3r, v1i+v3i
+			zRe[s+5], zIm[s+5] = v0r-v2r, v0i-v2i
+			zRe[s+7], zIm[s+7] = v1r-v3r, v1i-v3i
+		}
+		p.complexForwardStages(zRe, zIm, 1)
+		p.unpackReal(zRe, zIm, outRe, outIm)
+		return
+	}
+
+	bitRev := p.bitRev
+	_ = bitRev[half-1]
 	for i := 0; i < half; i++ {
 		j := bitRev[i]
 		i2 := i << 1
@@ -164,8 +238,6 @@ func (p *RealFFT32Plan) Forward(x, outRe, outIm []float32) {
 
 func (p *RealFFT32Plan) complexForwardBitReversed(re, im []float32) {
 	n := p.half
-	cosTab := p.cTwCos
-	sinTab := p.cTwSin
 	_ = re[n-1]
 	_ = im[n-1]
 
@@ -234,6 +306,15 @@ func (p *RealFFT32Plan) complexForwardBitReversed(re, im []float32) {
 	}
 
 	// Remaining Radix-4 stages
+	p.complexForwardStages(re, im, startStage)
+}
+
+func (p *RealFFT32Plan) complexForwardStages(re, im []float32, startStage int) {
+	n := p.half
+	cosTab := p.cTwCos
+	sinTab := p.cTwSin
+	_ = re[n-1]
+	_ = im[n-1]
 	for _, st := range p.stages[startStage:] {
 		q := st.q
 		if q >= 4 && fft32Radix4StageFast(re, im, st.packed, n, q) {

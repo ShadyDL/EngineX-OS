@@ -504,7 +504,9 @@ static void test_isolation_hermite_and_safety_guards(void)
     }
     const float *pin[4] = {m_in[0], m_in[1], m_in[2], m_in[3]};
     float *pout[4] = {m_out[0], m_out[1], m_out[2], m_out[3]};
+    free(live_tap.l);
     memset(&live_tap, 0, sizeof live_tap);
+    assert(sc_tap_memory(&live_tap));
     live_tap.on = 1;
     bt_send_orig = mock_bt_sender;
     stream_rate = 48000u;
@@ -544,7 +546,9 @@ static void test_isolation_hermite_and_safety_guards(void)
         fputs("phono_a=2mv\nphono_b=line\n", f); fclose(f);
     }
     lim_poll_once();
+    free(live_tap.l);
     memset(&live_tap, 0, sizeof live_tap);
+    assert(sc_tap_memory(&live_tap));
     live_tap.on = 1;
     for (int n = 0; n < 512; n++) {
         float x = 0.5f * sinf(2.0f * (float)M_PI * 1000.0f * (float)n / 48000.0f);
@@ -1203,7 +1207,9 @@ static void test_non_primary_waitfree_under_churn_tsan(void)
     assert(pthread_create(&t_prim, NULL, churn_prim_reader_fn, &ctx) == 0);
 
     const unsigned rates[4] = {96000u, 48000u, 32000u, 192000u};
-    for (int i = 0; i < 600; i++) {
+    // On a busy host 600 rounds can be over before both writers have begun: on until they have.
+    const time_t end = time(NULL) + 30;
+    for (int i = 0; i < 600 || ((!__atomic_load_n(&ctx.bt_writes, __ATOMIC_ACQUIRE) || !__atomic_load_n(&ctx.sec_writes, __ATOMIC_ACQUIRE)) && time(NULL) < end); i++) {
         alsa_pcm_record_dac(&p1, "hw:0", rates[i & 3], 4u, SC_PHONO_FMT_S32_LE, 32u, 3, 1);
         alsa_pcm_record_dac(&b_pcm, "bluealsa:DEV=11:22:33", 48000u, 2u, SC_PHONO_FMT_S16_LE, 16u, 3, 1);
         alsa_pcm_record_dac(&s_pcm, "hw:1,0", 96000u, 4u, SC_PHONO_FMT_S32_LE, 32u, 3, 1);
@@ -1339,6 +1345,152 @@ static void test_jp07_card2_dac_binding(void)
     printf("SC5000 card2 (JP07) internal DAC binding & 5mV attenuation (%.2f dB): PASS\n", db);
 }
 
+static void test_flat_line_output_levels(void)
+{
+    /* #476: 0.316 V (-16.02 dB, -10 dBV) and 1.228 V (-4.24 dB, +4 dBu) flat Line
+     * levels relative to 2.0 Vrms full-scale, with ZERO RIAA pre-emphasis. */
+    const struct {
+        int mode;
+        const char *name;
+        double want_db;
+        double want_vrms;
+    } cases[2] = {
+        {SC_PHONO_316MV,  "0.316v", -16.0206, 0.3162},
+        {SC_PHONO_1228MV, "1.228v", -4.2366,  1.2280},
+    };
+    const double test_freqs[6] = {20.0, 100.0, 1000.0, 5000.0, 10000.0, 20000.0};
+    const int N = 16384;
+    const int warmup = 4096;
+    const int total = warmup + N;
+    int32_t *in_buf = calloc((size_t)total * 4u, sizeof(int32_t));
+    int32_t *out_buf = calloc((size_t)total * 4u, sizeof(int32_t));
+    assert(in_buf && out_buf);
+
+    for (int ci = 0; ci < 2; ci++) {
+        double min_db = 1e9, max_db = -1e9, max_thdn = 0.0;
+        for (int fi = 0; fi < 6; fi++) {
+            int k_bin = (int)llround(test_freqs[fi] * (double)N / 96000.0);
+            if (k_bin < 1) k_bin = 1;
+            double f_exact = (double)k_bin * 96000.0 / (double)N;
+            for (int n = 0; n < total; n++) {
+                double s = 0.9 * sin(2.0 * M_PI * f_exact * (double)n / 96000.0);
+                int32_t v = ((int32_t)(s * 2147483647.5)) | 1;
+                in_buf[n * 4 + 0] = in_buf[n * 4 + 1] = v;
+                in_buf[n * 4 + 2] = in_buf[n * 4 + 3] = v;
+            }
+            struct sc_phono_state st = {0};
+            sc_phono_arm_startup(&st, 0, cases[ci].mode);
+            sc_phono_arm_startup(&st, 1, SC_PHONO_LINE);
+            assert(sc_phono_process_interleaved(&st, in_buf, out_buf, (unsigned long)total, 4u,
+                                                SC_PHONO_FMT_S32_LE, 96000u,
+                                                cases[ci].mode, SC_PHONO_LINE, 0) == 0);
+            /* Frame 0 startup arming silence on attenuated Layer A, bit-exact Line on Layer B. */
+            assert(out_buf[0] == 1 && out_buf[1] == 1);
+            assert(out_buf[2] == in_buf[2] && out_buf[3] == in_buf[3]);
+            assert(st.layer[0].phase == SC_PHONO_ST_FLAT);
+            assert(st.layer[1].phase == SC_PHONO_ST_LINE);
+
+            double mean = 0.0, sum_sq = 0.0, re = 0.0, im = 0.0;
+            for (int n = 0; n < N; n++) {
+                int32_t raw = out_buf[(warmup + n) * 4 + 0];
+                assert((raw & 1) == 1); /* AKM bit-0 guard preserved */
+                assert(out_buf[(warmup + n) * 4 + 2] == in_buf[(warmup + n) * 4 + 2]); /* Layer B untouched */
+                mean += (double)raw / 2147483648.0;
+            }
+            mean /= (double)N;
+            for (int n = 0; n < N; n++) {
+                double y = (double)out_buf[(warmup + n) * 4 + 0] / 2147483648.0 - mean;
+                sum_sq += y * y;
+                double ang = 2.0 * M_PI * (double)k_bin * (double)n / (double)N;
+                re += y * cos(ang);
+                im -= y * sin(ang);
+            }
+            double fund = 2.0 * (re * re + im * im) / ((double)N * (double)N);
+            double noise = sum_sq / (double)N - fund;
+            if (noise < 0.0) noise = 0.0;
+            double thdn = 100.0 * sqrt(noise / fund);
+            double meas_db = 10.0 * log10(fund / (0.5 * 0.9 * 0.9));
+            if (meas_db < min_db) min_db = meas_db;
+            if (meas_db > max_db) max_db = meas_db;
+            if (thdn > max_thdn) max_thdn = thdn;
+            assert(fabs(meas_db - cases[ci].want_db) <= 0.02);
+            assert(thdn < 0.005);
+        }
+        double ripple = max_db - min_db;
+        /* Flat response across 20 Hz-20 kHz proves ZERO RIAA filter applied! */
+        assert(ripple <= 0.01);
+        double meas_v = 2.0 * pow(10.0, (0.5 * (min_db + max_db)) / 20.0);
+        printf("#476 flat %s: level=%.4f dB (%.4f Vrms rel 2V), 20Hz-20kHz ripple=%.5f dB, max THD+N=%.5f%%: PASS\n",
+               cases[ci].name, 0.5 * (min_db + max_db), meas_v, ripple, max_thdn);
+    }
+
+    /* Smooth click-free flat transitions: Line (2V) -> 1.228V -> 0.316V -> Line (2V) with NO 100ms mute. */
+    struct sc_phono_state st = {0};
+    sc_phono_arm_startup(&st, 0, SC_PHONO_LINE);
+    sc_phono_arm_startup(&st, 1, SC_PHONO_LINE);
+    const int blk = 450;
+    int32_t dc_in[450 * 4], sw_out[450 * 4];
+    for (int n = 0; n < blk; n++) {
+        int32_t v = ((int32_t)(0.5 * 2147483647.5)) | 1;
+        dc_in[n * 4 + 0] = dc_in[n * 4 + 1] = dc_in[n * 4 + 2] = dc_in[n * 4 + 3] = v;
+    }
+    const int seq[3] = {SC_PHONO_1228MV, SC_PHONO_316MV, SC_PHONO_LINE};
+    double prev_y = 0.5;
+    for (int si = 0; si < 3; si++) {
+        int silent = 0;
+        double max_step = 0.0;
+        for (int b = 0; b < 6; b++) {
+            assert(sc_phono_process_interleaved(&st, dc_in, sw_out, (unsigned long)blk, 4u,
+                                                SC_PHONO_FMT_S32_LE, 96000u,
+                                                seq[si], SC_PHONO_LINE, 0) == 0);
+            for (int n = 0; n < blk; n++) {
+                double y = (double)sw_out[n * 4 + 0] / 2147483648.0;
+                double d = fabs(y - prev_y);
+                if (d > max_step) max_step = d;
+                prev_y = y;
+                if (sw_out[n * 4 + 0] == 1) silent++;
+            }
+        }
+        assert(silent == 0);        /* Flat Line <-> Line never inserts a 100 ms mute */
+        assert(max_step < 0.002);   /* Smooth 20 ms ramp, zero discontinuity/click */
+    }
+    assert(st.layer[0].phase == SC_PHONO_ST_LINE); /* Returns to bit-exact LINE passthrough */
+
+    /* Safety: Phono 5 mV -> 0.316 V MUST keep 100 ms silence mute AND never overshoot above 0.316 V gain! */
+    memset(&st, 0, sizeof st);
+    sc_phono_arm_startup(&st, 0, SC_PHONO_5MV);
+    for (int b = 0; b < 10; b++)
+        assert(sc_phono_process_interleaved(&st, dc_in, sw_out, (unsigned long)blk, 4u,
+                                            SC_PHONO_FMT_S32_LE, 96000u,
+                                            SC_PHONO_5MV, SC_PHONO_LINE, 0) == 0);
+    assert(st.layer[0].phase == SC_PHONO_ST_PHONO);
+    int silent_phono_to_316 = 0;
+    double peak_after = 0.0;
+    for (int b = 0; b < 35; b++) {
+        assert(sc_phono_process_interleaved(&st, dc_in, sw_out, (unsigned long)blk, 4u,
+                                            SC_PHONO_FMT_S32_LE, 96000u,
+                                            SC_PHONO_316MV, SC_PHONO_LINE, 0) == 0);
+        for (int n = 0; n < blk; n++) {
+            if (sw_out[n * 4 + 0] == 1) silent_phono_to_316++;
+            double y = fabs((double)sw_out[n * 4 + 0] / 2147483648.0);
+            if (y > peak_after) peak_after = y;
+        }
+    }
+    assert(silent_phono_to_316 >= 9500); /* 100 ms safety mute preserved */
+    assert(st.layer[0].phase == SC_PHONO_ST_FLAT);
+    /* Input DC = 0.5, target 0.316 V gain = 0.15811 -> expected settled level ~0.07906, NEVER 0.5! */
+    assert(peak_after > 0.075 && peak_after < 0.082);
+
+    /* Exit mute silences attenuated Line (0.316 V) so shutdown never jumps +16 dB to 2 Vrms. */
+    assert(sc_phono_process_interleaved(&st, dc_in, sw_out, 16u, 4u, SC_PHONO_FMT_S32_LE, 96000u,
+                                        SC_PHONO_316MV, SC_PHONO_LINE, 1) == 0);
+    for (int n = 0; n < 16; n++) assert(sw_out[n * 4 + 0] == 1 && sw_out[n * 4 + 1] == 1);
+
+    free(in_buf);
+    free(out_buf);
+    printf("#476 flat Line transitions, PHONO->0.316V 100ms safety mute & exit mute: PASS\n");
+}
+
 int main(void)
 {
     /* The DAC check reads /sys/class/sound/card<N>/id. Point it at a directory that does not exist, so "hw:0" takes
@@ -1350,9 +1502,14 @@ int main(void)
     assert(sc_phono_parse_mode("5mV") == SC_PHONO_5MV);
     assert(sc_phono_parse_mode("10MV") == SC_PHONO_10MV);
     assert(sc_phono_parse_mode("20mv") == SC_PHONO_20MV);
+    assert(sc_phono_parse_mode("0.316v") == SC_PHONO_316MV);
+    assert(sc_phono_parse_mode("0.316V\n") == SC_PHONO_316MV);
+    assert(sc_phono_parse_mode("1.228v") == SC_PHONO_1228MV);
+    assert(sc_phono_parse_mode("1.228V ") == SC_PHONO_1228MV);
     assert(sc_phono_parse_mode("bogus") == SC_PHONO_LINE);
 
     test_poles_and_frequency_response();
+    test_flat_line_output_levels();
     test_oxide_hifiberry_cascade_and_e2e_time();
     test_calibration_thdn_and_headroom();
     test_streaming_short_writes_and_retries();

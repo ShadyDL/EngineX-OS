@@ -216,7 +216,7 @@ Deck powered on, same router as the computer, and root SSH is available (or Engi
 
 1. 模式 B 通过 `fastboot getvar product` 读出板号对照型号表（如 `jp21` → SC LIVE 4）；`PRIME 4 G2`（JP24）与 `SYSTEM ONE`（RMZ2）无 fastboot，走模式 C（`1cc5:2027` `usbupdate`）。**未知板号一律不刷**。
 2. 下载并校验对应型号的 `<PREFIX>-<VERSION>-EngineX-OS-<Model>-Update.img`（校验 128 字节 `ENGINEX_DATA_BUNDLE_IMG_V1` SHA-256 头部与包内 `SHA256SUMS`）。
-3. 依次展示并完成 **`[1/2] Unlocking 2nd-gen .img update chain`** 与 **`[2/2] Flashing *-Update.img`**：查询分区大小（优先 `data`，否则 `userdata`；模式 C 为 64 MiB `data` 镜像，碟机第一次开机时把它扩到整个分区，#244），并用 `host-install-userdata.py`（经 `debugfs`）将 `*-Update.img` 载荷、`gen2-unlocked` 解锁标记与 ALSA 启动钩子写进去：
+3. 依次展示并完成 **`[1/2] Unlocking 2nd-gen .img update chain`** 与 **`[2/2] Flashing *-Update.img`**：查询分区大小（优先 `data`，否则 `userdata`；模式 C 为全新、按载荷计算且至少 96 MiB 的 `data` 镜像，碟机第一次开机时把它扩到整个分区，#244），并用 `host-install-userdata.py`（经 `debugfs`）将 `*-Update.img` 载荷、`gen2-unlocked` 解锁标记与 ALSA 启动钩子写进去：
    - **推荐（模式 B）**：加 `--userdata-backup 你自己这台碟机的data备份.img`，在备份的**副本**上注入，**保留你的音乐和设置**；
    - 不加该参数：程序会新建一个**全新的空 `/data` 镜像**，刷入后**碟机上的音乐、曲库、设置全部清空**。此时程序会特别警告并要求你输入 `yes`。
    > 注：碟机原厂 U-Boot 的 fastboot 协议不支持导出分区（`fastboot fetch` 未实现），因此在未获得 shell 权限的原厂机上无法直接通过 fastboot 备份 `/data`。首次通过模式 B / C 刷机若无预先提取的备份，将刷入全新分区（机身 `/data` 里的音乐、曲库与设置清空，外接 U 盘/SD 卡不受影响）。**完成首次解锁后，后续所有升级均可直接插 U 盘刷 `*-Update.img` 或在屏幕一键 OTA，不再覆盖 `/data` 分区！** 二代机回退原厂并不依赖预先备份：EngineX 仅改动 `/data` 分区，刷机后可通过本地脚本（`/data/enginex/bundle/uninstall.sh`）、Web 控制台回退按钮或网络运行安装器 `--uninstall` 参数一键恢复原厂启动（保留用户曲库、设置与 SSH 密钥，重启后进入原厂 Engine OS）。
@@ -229,7 +229,7 @@ Deck powered on, same router as the computer, and root SSH is available (or Engi
 
 1. Mode B reads the board code via `fastboot getvar product` (for example `jp21` → SC LIVE 4), while `PRIME 4 G2` (JP24) and `SYSTEM ONE` (RMZ2) use Mode C (`1cc5:2027` `usbupdate`). **An unknown board is never flashed.**
 2. It downloads and verifies the model's `<PREFIX>-<VERSION>-EngineX-OS-<Model>-Update.img` (checking both the 128-byte `ENGINEX_DATA_BUNDLE_IMG_V1` SHA-256 header and the payload's `SHA256SUMS`).
-3. It runs **`[1/2] Unlocking 2nd-gen .img update chain`** → **`[2/2] Flashing *-Update.img`**: reads the target partition size (`data` if reported, else `userdata`; 64 MiB `data` image in Mode C, which the deck grows to the whole partition on its first boot, #244) and injects the `*-Update.img` payload, `gen2-unlocked` flag, and ALSA boot hook via `host-install-userdata.py` (`debugfs`):
+3. It runs **`[1/2] Unlocking 2nd-gen .img update chain`** → **`[2/2] Flashing *-Update.img`**: reads the target partition size (`data` if reported, else `userdata`; a fresh payload-sized `data` image in Mode C (at least 96 MiB; the deck grows it to the whole partition on its first boot, #244)) and injects the `*-Update.img` payload, `gen2-unlocked` flag, and ALSA boot hook via `host-install-userdata.py` (`debugfs`):
    - **Recommended (Mode B)**: pass `--userdata-backup <a backup image of this deck's own data>`; it injects into a **copy** and **keeps your music and settings**;
    - without it the installer makes a **brand-new empty `/data` image**, and **all music, library and settings on the deck are erased**. It warns loudly and asks you to type `yes`.
    > Note: Stock inMusic U-Boot fastboot does not implement partition dumping (`fastboot fetch` is not implemented). On a locked stock deck without previous shell access, `/data` cannot be pulled over fastboot. The first Mode B / C install without an existing backup initializes a fresh partition (music, library and settings on the deck's `/data` are erased; external USB/SD content is untouched). **Once unlocked, every future update installs straight from a USB stick (`*-Update.img`) or on-screen OTA without wiping `/data`!** Reverting to stock on Gen 2 does not require a pre-install backup: because EngineX OS only touches `/data` while system partitions remain untouched, you can revert anytime via `/data/enginex/bundle/uninstall.sh`, the Web Console "Revert to Stock" button, or `EngineX-Installer --uninstall` over the network.
@@ -242,7 +242,7 @@ Deck powered on, same router as the computer, and root SSH is available (or Engi
 
 1. 模式 B 透過 `fastboot getvar product` 讀出板號並對照機型表（如 `jp21` → SC LIVE 4）；`PRIME 4 G2`（JP24）與 `SYSTEM ONE`（RMZ2）無 fastboot，走模式 C（`1cc5:2027` `usbupdate`）。**未知板號一律不刷**。
 2. 下載並校驗對應機型的 `<PREFIX>-<VERSION>-EngineX-OS-<Model>-Update.img`（校驗 128 位元組 `ENGINEX_DATA_BUNDLE_IMG_V1` SHA-256 標頭與包內 `SHA256SUMS`）。
-3. 依序展示並完成 **`[1/2] Unlocking 2nd-gen .img update chain`** 與 **`[2/2] Flashing *-Update.img`**：查詢分割區大小（有回報大小用 `data`，否則用 `userdata`；模式 C 為 64 MiB `data` 映像，碟機第一次開機時把它擴到整個分割區，#244），並用 `host-install-userdata.py`（經 `debugfs`）寫入 `*-Update.img` 載荷、`gen2-unlocked` 解鎖標記與 ALSA 啟動 hook：
+3. 依序展示並完成 **`[1/2] Unlocking 2nd-gen .img update chain`** 與 **`[2/2] Flashing *-Update.img`**：查詢分割區大小（有回報大小用 `data`，否則用 `userdata`；模式 C 為全新、按載荷計算且至少 96 MiB 的 `data` 映像，碟機第一次開機時把它擴到整個分割區，#244），並用 `host-install-userdata.py`（經 `debugfs`）寫入 `*-Update.img` 載荷、`gen2-unlocked` 解鎖標記與 ALSA 啟動 hook：
    - **建議（模式 B）**：加上 `--userdata-backup <這台碟機自己的 data 備份映像>`，在備份的**副本**上注入，**保留音樂與設定**；
    - 不加此參數：程式會建立**全新的空 `/data` 映像**，刷入後**碟機上的音樂、曲庫、設定全部清空**；程式會明確警告並要求輸入 `yes`。
    > 註：播放機原廠 U-Boot 的 fastboot 協定不支援匯出分割區（未實作 `fastboot fetch`），因此在未取得 shell 權限的原廠機上無法直接透過 fastboot 備份 `/data`。首次透過模式 B / C 刷機若無預先提取的備份，將刷入全新分割區（機身 `/data` 裡的音樂、曲庫與設定清空，外接隨身碟/SD 卡不受影響）。**完成首次解鎖後，後續所有升級皆可直接插隨身碟刷 `*-Update.img` 或於螢幕一鍵 OTA，不再覆寫 `/data` 分割區！** 二代機回退原廠並不依賴預先備份：EngineX 僅改動 `/data` 分割區，刷機後可透過本機指令稿（`/data/enginex/bundle/uninstall.sh`）、Web 控制台回退按鈕或網路執行安裝器 `--uninstall` 參數一鍵還原原廠開機。
@@ -482,21 +482,21 @@ You can do the same from the web console at `http://<deck IP>:8080` on the same 
 **简体中文**
 
 - **第二代（已解锁 U 盘刷 `*-Update.img`、屏幕 OTA、模式 A）**：只更新 `/data/enginex` 和一个 ALSA 配置文件，音乐、曲库、设置完整保留。
-- **第二代（原厂首次模式 B / 模式 C）**：整个 `/data` 分区会被替换。模式 B 推荐用 `--userdata-backup` 指向你自己这台碟机的 `/data` 完整备份；不加则会写入全新的空 `/data` 分区，请务必先备份音乐与曲库。
+- **第二代（原厂首次模式 B / 模式 C）**：整个 `/data` 分区会被替换。模式 B 可用 `--userdata-backup` 指向这台碟机自己的备份；模式 C 始终写入全新的、按载荷计算且至少 96 MiB 的镜像，不接受该参数。请务必先备份音乐与曲库。
 - **第一代（U 盘 / OTA）**：刷的是系统镜像。仍请先自行备份重要的音乐与曲库（USB/SD 上的内容不受影响）。
 - 刷机前请先拔掉 U 盘和 SD 卡，避免误操作。
 
 **English**
 
 - **2nd gen (unlocked USB-stick `*-Update.img`, on-screen OTA, Mode A)**: only `/data/enginex` and one ALSA config file are written; music, library and settings stay intact.
-- **2nd gen (first-time stock Mode B / Mode C)**: the whole `/data` partition is replaced. In Mode B, pass `--userdata-backup` pointing at a full backup of this deck's own `/data` if available; otherwise a fresh `/data` image is written and internal `/data` storage is erased, so back up first.
+- **2nd gen (first-time stock Mode B / Mode C)**: the whole `/data` partition is replaced. Mode B accepts `--userdata-backup` for this deck's own backup; Mode C always writes a fresh payload-sized image (at least 96 MiB) and does not accept that flag. Internal `/data` storage is erased, so back up first.
 - **1st gen (USB stick / OTA)**: you flash the system image. Still back up important music and library first (content on USB/SD is unaffected).
 - Unplug USB sticks and SD cards before USB cable flashing.
 
 **繁體中文**
 
 - **第二代（已解鎖隨身碟刷 `*-Update.img`、螢幕 OTA、模式 A）**：只更新 `/data/enginex` 與一個 ALSA 設定檔，音樂、曲庫、設定完整保留。
-- **第二代（原廠首次模式 B / 模式 C）**：整個 `/data` 分割區會被取代。模式 B 建議以 `--userdata-backup` 指向這台碟機自己的 `/data` 完整備份；不加則會寫入全新的空 `/data` 分割區，請務必先備份音樂與曲庫。
+- **第二代（原廠首次模式 B / 模式 C）**：整個 `/data` 分割區會被取代。模式 B 可用 `--userdata-backup` 指向這台碟機自己的備份；模式 C 始終寫入全新的、按載荷計算且至少 96 MiB 的映像，不接受該參數。請務必先備份音樂與曲庫。
 - **第一代（USB 隨身碟 / OTA）**：刷入的是系統映像。仍請先備份重要音樂與曲庫（USB/SD 上的內容不受影響）。
 - 線刷前請先拔除 USB 隨身碟與 SD 卡。
 

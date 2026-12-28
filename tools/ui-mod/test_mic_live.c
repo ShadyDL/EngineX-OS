@@ -33,10 +33,13 @@ static long fake_readi(void *pcm, void *buffer, unsigned long frames) {
 
 static int fake_close(void *pcm) { (void)pcm; return 0; }
 static int fake_hw_params(void *pcm, void *params) { (void)pcm; (void)params; return 0; }
-static int fake_stream(void *pcm) { (void)pcm; return 1; }
-static const char *fake_name(void *pcm) { (void)pcm; return "hw:JC11"; }
+static int fake_is_input = 1;
+static const char *fake_pcm_name = "hw:JC11";
+static unsigned fake_rate = 48000u;
+static int fake_stream(void *pcm) { (void)pcm; return fake_is_input; }
+static const char *fake_name(void *pcm) { (void)pcm; return fake_pcm_name; }
 static int fake_get_rate(const void *params, unsigned *rate, int *dir) {
-    (void)params; *rate = 48000u; *dir = 0; return 0;
+    (void)params; *rate = fake_rate; *dir = 0; return 0;
 }
 static int fake_get_fmt(const void *params, int *fmt) { (void)params; *fmt = SC_PHONO_FMT_S32_LE; return 0; }
 static int fake_get_ch(const void *params, unsigned *ch) { (void)params; *ch = 2u; return 0; }
@@ -81,8 +84,10 @@ static void set_product(const char *path, const char *code) {
 }
 
 static void reset_tap(void) {
+    free(live_tap.l);
     memset(&live_tap, 0, sizeof live_tap);
     live_tap.fd = -1;
+    assert(sc_tap_memory(&live_tap));
     live_tap.on = 1;
     __atomic_store_n(&live_capture_active, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&live_capture_silent_blocks, 0u, __ATOMIC_RELEASE);
@@ -140,7 +145,7 @@ static void test_hw_params_and_board_gate(const char *product) {
     product_code_path = product;
     set_product(product, "JC11\n");
     static const char *const allowed[] = {
-        "JC11", "JC16", "JP11", "JP20", "JC11S", "JP11S", "NH08", "NH08S", "NH10", "JP24", "RMZ2"
+        "JC11", "JC16", "JP11", "JC11S", "JP11S"
     };
     for (size_t i = 0; i < sizeof allowed / sizeof *allowed; i++) {
         char code[16];
@@ -148,7 +153,8 @@ static void test_hw_params_and_board_gate(const char *product) {
         set_product(product, code);
         assert(alsa_pcm_is_capture_name("hw:0"));
     }
-    static const char *const rejected[] = {"JP07", "JP08", "JP13", "JP14", "JP21", "UNKNOWN", ""};
+    /* From JP20 on, Engine mixes the inputs itself: the stream is a microphone or a line input, never the mix (#390). */
+    static const char *const rejected[] = {"JP07", "JP08", "JP13", "JP14", "JP20", "JP21", "NH08", "NH08S", "NH10", "JP24", "RMZ2", "UNKNOWN", ""};
     for (size_t i = 0; i < sizeof rejected / sizeof *rejected; i++) {
         char code[16];
         snprintf(code, sizeof code, "%s\n", rejected[i]);
@@ -257,6 +263,56 @@ static void test_stale_master_fallback(void) {
     assert(live_tap.head == before + 8u);
 }
 
+/* The rate of the sound is that of Engine's own output, whatever kind of card it is (#506). */
+static void test_rate_of_the_output(const char *product) {
+    static int pcm;
+    static const struct { const char *board, *id, *kind, *name; int input; unsigned rate, want; } cases[] = {
+        {"JC11", "Audio", "../../../1-1.1:1.0", "hw:0", 0, 44100, 44100},           /* PRIME 4: "PRIME 4 Audio", a USB card inside */
+        {"JC11S", "Audio", "../../../1-1.1:1.0", "hw:0", 0, 44100, 44100},          /* PRIME 4+ */
+        {"JC11", "Audio", "../../../1-1.1:1.0", "hw:0,0", 0, 44100, 44100},
+        {"JP21", "JP21", "../../../sound", "hw:0", 0, 44100, 44100},
+        {"JC11", "Audio", "../../../1-1.1:1.0", "hw:0", 1, 44100, 0},               /* what comes in says nothing about it */
+        {"JC11", "Audio", "../../../1-1.1:1.0", "hw:1", 0, 48000, 0},               /* a sound card at the USB socket */
+        {"JC11", "Audio", "../../../1-1.1:1.0", "hw:UAC2Gadget", 0, 48000, 0},      /* towards a computer */
+        {"JP07", "Controller", "../../../1-1.1:1.0", "hw:0", 0, 44100, 0},          /* a player's panel is card 0 there */
+        {"JP07", "JP07", "../../../sound", "hw:0", 0, 96000, 48000},                /* and its DAC runs at twice the sound's rate */
+    };
+    char dir[] = "/tmp/enginex-test-cards-XXXXXX", path[96], code[16];
+    assert(mkdtemp(dir));
+    const char *old_root = alsa_sysfs_sound_root;
+    const unsigned old_rate = master_rate;
+    alsa_sysfs_sound_root = dir;
+    snprintf(path, sizeof path, "%s/card0", dir);
+    assert(!mkdir(path, 0700));
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        snprintf(code, sizeof code, "%s\n", cases[i].board);
+        set_product(product, code);
+        snprintf(path, sizeof path, "%s/card0/id", dir);
+        set_product(path, cases[i].id);
+        snprintf(path, sizeof path, "%s/card0/device", dir);
+        (void)unlink(path);
+        assert(!symlink(cases[i].kind, path));
+        fake_is_input = cases[i].input;
+        fake_pcm_name = cases[i].name;
+        fake_rate = cases[i].rate;
+        master_rate = 12345u;
+        assert(snd_pcm_hw_params(&pcm, NULL) == 0);
+        if (master_rate != (cases[i].want ? cases[i].want : 12345u)) printf("case %zu (%s %s): %u\n", i, cases[i].board, cases[i].name, master_rate);
+        assert(master_rate == (cases[i].want ? cases[i].want : 12345u));
+        assert(snd_pcm_close(&pcm) == 0);
+    }
+    (void)unlink(path);
+    snprintf(path, sizeof path, "%s/card0/id", dir); (void)unlink(path);
+    snprintf(path, sizeof path, "%s/card0", dir); (void)rmdir(path);
+    (void)rmdir(dir);
+    alsa_sysfs_sound_root = old_root;
+    master_rate = old_rate;
+    fake_is_input = 1;
+    fake_pcm_name = "hw:JC11";
+    fake_rate = 48000u;
+    set_product(product, "JC11\n");
+}
+
 int main(void) {
     static char product[] = "/tmp/enginex-test-product-390";
     hook_test_engine = 1;
@@ -276,8 +332,9 @@ int main(void) {
     reset_tap();
     test_close_race();
     test_stale_master_fallback();
+    test_rate_of_the_output(product);
     alsa_pcm_forget_capture(NULL);
     remove(product);
-    puts("mic live capture, formats, races, board gate and fallback: PASS");
+    puts("mic live capture, formats, races, board gate, fallback and the output's rate: PASS");
     return 0;
 }

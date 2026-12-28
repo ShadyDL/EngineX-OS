@@ -489,3 +489,68 @@ func (o *overviewAcc) progress(totalHint int64) ([]byte, bool) {
 	o.progressMax = maxima
 	return out.Bytes(), true
 }
+
+// finishProgress flushes any remaining overview bins at EOF when the container's
+// TotalFramesHint slightly exceeded the actual decoded sample count (for example,
+// an MP3 whose header includes padding frames). Calling this once at EOF completes
+// all 1024/1024 streamed bins so the deck hook takes the fast streamed path without
+// altering the final overview computed by apply().
+func (o *overviewAcc) finishProgress(totalHint int64) ([]byte, bool) {
+	if totalHint <= 0 || o.total <= 0 || o.progressStopped || o.progressBins == 0 || o.progressBins >= OverviewEntries {
+		return nil, false
+	}
+	if o.total > totalHint {
+		o.progressStopped = true
+		return nil, false
+	}
+	total := float64(totalHint)
+	if o.progressSeenEpoch != o.progressEpoch {
+		o.progressCellIndex = 0
+		o.progressStart = 0
+		o.progressPrev = [2]float64{}
+		o.progressSums = [OverviewEntries][3]float64{}
+		o.progressSeenEpoch = o.progressEpoch
+	}
+	for _, c := range o.cells[o.progressCellIndex:] {
+		o.integrateCell(c, total, &o.progressPrev, &o.progressStart, &o.progressSums)
+	}
+	o.progressCellIndex = len(o.cells)
+	sums := &o.progressSums
+	tail := o.grp
+	if o.cur.n > 0 {
+		for b := 0; b < 3; b++ {
+			tail.sq[b] += o.cur.sq[b]
+		}
+		tail.abs += o.cur.abs
+		tail.n += o.cur.n
+	}
+	if tail.n > 0 {
+		prev, start := o.progressPrev, o.progressStart
+		local := o.progressSums
+		o.integrateCell(tail, total, &prev, &start, &local)
+		sums = &local
+	}
+	maxima := o.progressMax
+	span := total / OverviewEntries
+	var bins [OverviewEntries][3]uint8
+	for i := o.progressBins; i < OverviewEntries; i++ {
+		bins[i][0] = overviewByte(math.Sqrt(sums[i][0]/span), 0)
+		bins[i][1] = overviewByte(math.Sqrt(sums[i][1]/span), 1)
+		bins[i][2] = overviewByte(sums[i][2]/span, 2)
+		maxima[0] = max(maxima[0], bins[i][0])
+		maxima[1] = max(maxima[1], bins[i][1])
+		maxima[2] = max(maxima[2], bins[i][2])
+	}
+	count := OverviewEntries - o.progressBins
+	var out bytes.Buffer
+	binary.Write(&out, binary.BigEndian, uint64(count))
+	binary.Write(&out, binary.BigEndian, uint64(OverviewEntries))
+	binary.Write(&out, binary.BigEndian, span)
+	for i := o.progressBins; i < OverviewEntries; i++ {
+		out.Write(bins[i][:])
+	}
+	out.Write(maxima[:])
+	o.progressBins = OverviewEntries
+	o.progressMax = maxima
+	return out.Bytes(), true
+}

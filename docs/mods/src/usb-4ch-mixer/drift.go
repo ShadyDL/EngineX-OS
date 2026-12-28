@@ -2,7 +2,7 @@ package usb4ch
 
 import (
 	"math"
-	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -21,15 +21,19 @@ const (
 	driftFadeFrames     = 64
 )
 
-// DriftQueue is a thread-safe 4-channel float32 audio ring with EMA-filtered
-// PI-controlled Catmull-Rom fractional resampling to lock an asynchronous
-// producer (Engine SHM 225f bursts, USB capture, or LAN UDP packets)
-// cleanly to the DJM-450 48 kHz implicit-feedback USB clock.
+// DriftQueue is a lock-free single-producer single-consumer 4-channel float32 audio ring with
+// EMA-filtered PI-controlled Catmull-Rom fractional resampling to lock an asynchronous producer
+// (Engine SHM 225f bursts, USB capture, or LAN UDP packets) cleanly to the DJM-450 48 kHz
+// implicit-feedback USB clock. Push runs on the producer's audio thread, Pop on the ALSA writer's;
+// both are allocation-free and never wait. The producer only advances writePos and never touches
+// the read side; trimming a backlog, priming and Reset all happen in Pop on the consumer. Control
+// goroutines change the target fill and ask for a reset through atomics only.
 type DriftQueue struct {
-	mu         sync.Mutex
-	buf        [driftRingFrames * 4]float32
-	writePos   uint64
-	readPos    uint64
+	buf      [driftRingFrames * 4]float32
+	writePos atomic.Uint64 // producer
+	readPos  atomic.Uint64 // consumer
+
+	// Consumer-owned (Pop only).
 	frac       float64
 	ratio      float64
 	integ      float64
@@ -38,9 +42,12 @@ type DriftQueue struct {
 	fadeGain   float32
 	fadeTarget float32
 	lastOut    [4]float32
-	overruns   uint64
-	underruns  uint64
-	targetFill float64
+	seenTarget float64
+
+	targetBits atomic.Uint64 // float64 bits of the target fill
+	resetReq   atomic.Bool
+	overruns   atomic.Uint64
+	underruns  atomic.Uint64
 }
 
 // NewDriftQueue returns a 4-channel drift-compensated queue with the given target fill (frames).
@@ -48,150 +55,146 @@ func NewDriftQueue(targetFill float64) *DriftQueue {
 	if targetFill < driftMinTargetFill || targetFill > driftMaxTargetFill {
 		targetFill = driftTargetFill
 	}
-	return &DriftQueue{
-		ratio:      1.0,
-		smoothFill: targetFill,
-		targetFill: targetFill,
-	}
+	q := &DriftQueue{ratio: 1.0, smoothFill: targetFill, seenTarget: targetFill}
+	q.targetBits.Store(math.Float64bits(targetFill))
+	return q
 }
 
-// SetTargetFill updates the target buffer depth (e.g., 448f for Ethernet/SHM, 1440f for Wi-Fi).
+// SetTargetFill updates the target buffer depth (e.g., 768f for SHM, 1920f for Wi-Fi).
 func (q *DriftQueue) SetTargetFill(targetFill float64) {
 	if targetFill < driftMinTargetFill {
 		targetFill = driftMinTargetFill
 	} else if targetFill > driftMaxTargetFill {
 		targetFill = driftMaxTargetFill
 	}
-	q.mu.Lock()
-	if math.Abs(q.targetFill-targetFill) >= 1.0 {
-		if math.Abs(q.targetFill-targetFill) > 128.0 {
-			q.integ = 0
-		}
-		q.targetFill = targetFill
-	}
-	q.mu.Unlock()
+	q.targetBits.Store(math.Float64bits(targetFill))
 }
 
 // TargetFill returns the current target buffer fill in frames.
 func (q *DriftQueue) TargetFill() float64 {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return q.targetFill
+	return math.Float64frombits(q.targetBits.Load())
 }
 
-// Reset clears queued audio and resets the PI controller.
+// Reset asks the consumer to drop queued audio and reset the PI controller at its next Pop.
 func (q *DriftQueue) Reset() {
-	q.mu.Lock()
-	q.writePos = 0
-	q.readPos = 0
-	q.frac = 0
-	q.ratio = 1.0
-	q.integ = 0
-	q.smoothFill = q.targetFill
-	q.primed = false
-	q.fadeGain = 0
-	q.fadeTarget = 0
-	q.lastOut = [4]float32{}
-	q.mu.Unlock()
+	q.resetReq.Store(true)
 }
 
-// Push appends 4-channel interleaved float32 frames into the ring.
+// Push appends 4-channel interleaved float32 frames into the ring (producer side). Frames that do
+// not fit (the consumer stalled for most of the ring's 170 ms) are dropped and counted.
 func (q *DriftQueue) Push(frames4 []float32) {
 	n := len(frames4) / 4
 	if n <= 0 {
 		return
 	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-
-	if n >= driftRingFrames-64 {
-		frames4 = frames4[(n-(driftRingFrames-64))*4:]
-		n = driftRingFrames - 64
+	w := q.writePos.Load()
+	r := q.readPos.Load()
+	// Keep 64 frames clear behind the reader for its interpolation stencil.
+	free := driftRingFrames - 64 - int(w-r)
+	if free <= 0 {
+		q.overruns.Add(1)
+		return
 	}
-
-	// Trim excessive burst/reconnect backlog back to targetFill with a soft fade
-	// instead of letting latency sit thousands of frames high for tens of seconds.
-	maxLead := q.targetFill * 2.5
-	if q.targetFill+1536.0 > maxLead {
-		maxLead = q.targetFill + 1536.0
+	if n > free {
+		q.overruns.Add(1)
+		n = free
 	}
-	if maxLead > float64(driftRingFrames-256) {
-		maxLead = float64(driftRingFrames - 256)
-	}
-
-	avail := int64(q.writePos - q.readPos)
-	if avail+int64(n) > int64(maxLead) {
-		q.overruns++
-		// Trim to targetFill + half an Engine 225f burst so the trough stays safely above 0.
-		keep := uint64(q.targetFill) + 112
-		q.readPos = q.writePos + uint64(n) - keep
-		q.frac = 0
-		q.ratio = 1.0
-		q.integ = 0
-		q.smoothFill = q.targetFill
-		q.fadeGain = 0
-	}
-	wp := q.writePos
 	for f := 0; f < n; f++ {
-		dst := int((wp+uint64(f))&driftRingMask) * 4
+		dst := int((w+uint64(f))&driftRingMask) * 4
 		src := f * 4
 		q.buf[dst+0] = frames4[src+0]
 		q.buf[dst+1] = frames4[src+1]
 		q.buf[dst+2] = frames4[src+2]
 		q.buf[dst+3] = frames4[src+3]
 	}
-	q.writePos = wp + uint64(n)
-	peakTarget := q.targetFill + 112.0
-	if !q.primed && float64(q.writePos-q.readPos) >= peakTarget {
-		// Prime at targetFill + half an Engine 225f burst so the mean fill before Pop sits right on targetFill.
-		cur := q.writePos - q.readPos
-		if float64(cur) > peakTarget+64.0 {
-			q.readPos = q.writePos - uint64(peakTarget)
-			q.frac = 0
-		}
-		q.primed = true
-		q.ratio = 1.0
-		q.integ = 0
-		q.smoothFill = q.targetFill
-		q.fadeGain = 0
-		q.fadeTarget = 1.0
-	}
+	q.writePos.Store(w + uint64(n))
 }
 
-// Pop reads `frames` 4-channel interleaved float32 frames resampled to the consumer clock.
-// Returns (active, smoothFillFrames, driftPPM).
-func (q *DriftQueue) Pop(dst []float32, frames int) (bool, float64, float64) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
+// silence ramps from lastOut to 0 over up to 32 frames and fills the rest with zeros.
+func (q *DriftQueue) silence(dst []float32, from, frames int) {
+	rem := frames - from
+	ramp := rem
+	if ramp > 32 {
+		ramp = 32
+	}
+	for k := 0; k < ramp; k++ {
+		g := float32(ramp-1-k) / float32(ramp)
+		o := (from + k) * 4
+		dst[o+0] = q.lastOut[0] * g
+		dst[o+1] = q.lastOut[1] * g
+		dst[o+2] = q.lastOut[2] * g
+		dst[o+3] = q.lastOut[3] * g
+	}
+	for i := (from + ramp) * 4; i < frames*4; i++ {
+		dst[i] = 0
+	}
+	q.lastOut = [4]float32{}
+	q.fadeGain = 0
+}
 
+// Pop reads `frames` 4-channel interleaved float32 frames resampled to the consumer clock
+// (consumer side). Returns (active, smoothFillFrames, driftPPM).
+func (q *DriftQueue) Pop(dst []float32, frames int) (bool, float64, float64) {
 	if len(dst) < frames*4 {
 		frames = len(dst) / 4
 	}
-	avail := float64(q.writePos-q.readPos) - q.frac
+	target := math.Float64frombits(q.targetBits.Load())
+	w := q.writePos.Load()
+	rp := q.readPos.Load()
+	if q.resetReq.Swap(false) {
+		rp = w
+		q.frac, q.ratio, q.integ = 0, 1.0, 0
+		q.smoothFill = target
+		q.primed = false
+		q.fadeGain, q.fadeTarget = 0, 0
+		q.lastOut = [4]float32{}
+	}
+	if math.Abs(target-q.seenTarget) >= 1.0 {
+		if math.Abs(target-q.seenTarget) > 128.0 {
+			q.integ = 0
+		}
+		q.seenTarget = target
+	}
+
+	// Trim an excessive burst/reconnect backlog back to targetFill with a soft fade instead of
+	// letting latency sit thousands of frames high for tens of seconds.
+	maxLead := target * 2.5
+	if target+1536.0 > maxLead {
+		maxLead = target + 1536.0
+	}
+	if maxLead > float64(driftRingFrames-256) {
+		maxLead = float64(driftRingFrames - 256)
+	}
+	peakTarget := target + 112.0
+	if float64(w-rp) > maxLead {
+		q.overruns.Add(1)
+		// Trim to targetFill + half an Engine 225f burst so the trough stays safely above 0.
+		rp = w - uint64(peakTarget)
+		q.frac, q.ratio, q.integ = 0, 1.0, 0
+		q.smoothFill = target
+		q.fadeGain = 0
+	}
+	if !q.primed && float64(w-rp) >= peakTarget {
+		// Prime at targetFill + half an Engine 225f burst so the mean fill sits right on targetFill.
+		if float64(w-rp) > peakTarget+64.0 {
+			rp = w - uint64(peakTarget)
+			q.frac = 0
+		}
+		q.primed = true
+		q.ratio, q.integ = 1.0, 0
+		q.smoothFill = target
+		q.fadeGain, q.fadeTarget = 0, 1.0
+	}
+
+	avail := float64(w-rp) - q.frac
 	if !q.primed || avail < float64(frames)+4.0 {
 		if q.primed {
-			q.underruns++
+			q.underruns.Add(1)
 			q.primed = false
 			q.fadeTarget = 0
 		}
-		// Click-free soft ramp from lastOut to 0 over up to 32 frames instead of a hard step to silence.
-		ramp := frames
-		if ramp > 32 {
-			ramp = 32
-		}
-		for f := 0; f < ramp; f++ {
-			g := float32(ramp-1-f) / float32(ramp)
-			o := f * 4
-			dst[o+0] = q.lastOut[0] * g
-			dst[o+1] = q.lastOut[1] * g
-			dst[o+2] = q.lastOut[2] * g
-			dst[o+3] = q.lastOut[3] * g
-		}
-		for i := ramp * 4; i < frames*4; i++ {
-			dst[i] = 0
-		}
-		q.lastOut = [4]float32{}
-		q.fadeGain = 0
+		q.silence(dst, 0, frames)
+		q.readPos.Store(rp)
 		return false, math.Max(0, avail), (q.ratio - 1.0) * 1e6
 	}
 
@@ -203,7 +206,7 @@ func (q *DriftQueue) Pop(dst []float32, frames int) (bool, float64, float64) {
 		emaAlpha = 0.12
 	}
 	q.smoothFill += emaAlpha * (avail - q.smoothFill)
-	err := q.smoothFill - q.targetFill
+	err := q.smoothFill - target
 
 	// Overdamped PLL (omega_n = 0.164 rad/s, zeta = 1.17 -> Kp = 8 ppm/frame, Ki = 1.5e-9 * dtScale):
 	// locks crystal offsets (<100 ppm) monotonically with zero overshoot and negligible jitter swing.
@@ -229,30 +232,13 @@ func (q *DriftQueue) Pop(dst []float32, frames int) (bool, float64, float64) {
 	fadeStep := float32(1.0 / driftFadeFrames)
 	for f := 0; f < frames; f++ {
 		// Ensure 4-point Catmull-Rom stencil [rp-1, rp, rp+1, rp+2] stays valid.
-		if q.writePos-q.readPos < 4 {
-			q.underruns++
+		if w-rp < 4 {
+			q.underruns.Add(1)
 			q.primed = false
-			rem := frames - f
-			ramp := rem
-			if ramp > 32 {
-				ramp = 32
-			}
-			for k := 0; k < ramp; k++ {
-				g := float32(ramp-1-k) / float32(ramp)
-				o := (f + k) * 4
-				dst[o+0] = q.lastOut[0] * g
-				dst[o+1] = q.lastOut[1] * g
-				dst[o+2] = q.lastOut[2] * g
-				dst[o+3] = q.lastOut[3] * g
-			}
-			for rest := (f + ramp) * 4; rest < frames*4; rest++ {
-				dst[rest] = 0
-			}
-			q.lastOut = [4]float32{}
-			q.fadeGain = 0
+			q.silence(dst, f, frames)
+			q.readPos.Store(rp)
 			return false, 0, (q.ratio - 1.0) * 1e6
 		}
-		rp := q.readPos
 		t := float32(q.frac)
 		i0 := int((rp-1)&driftRingMask) * 4
 		i1 := int(rp&driftRingMask) * 4
@@ -292,17 +278,15 @@ func (q *DriftQueue) Pop(dst []float32, frames int) (bool, float64, float64) {
 		q.frac += r
 		adv := uint64(q.frac)
 		if adv > 0 {
-			q.readPos += adv
+			rp += adv
 			q.frac -= float64(adv)
 		}
 	}
-
+	q.readPos.Store(rp)
 	return true, q.smoothFill, (q.ratio - 1.0) * 1e6
 }
 
 // Stats returns overrun and underrun counters.
 func (q *DriftQueue) Stats() (overruns, underruns uint64) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return q.overruns, q.underruns
+	return q.overruns.Load(), q.underruns.Load()
 }

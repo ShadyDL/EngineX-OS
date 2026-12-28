@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -83,6 +84,9 @@ type OnDemandRequest struct {
 	EngineKey  int     // Track.key (0..23) in m.db, or -1 if NULL/unknown
 	EngineBPM  float64 // Track.bpm (or bpmAnalyzed) in m.db, 0 if unknown
 	EngineLen  int     // Track.length (seconds) in m.db, 0 if unknown
+	// FromExport: the file need not be a row the bridge made. A row Engine made itself, or a library the bridge has not
+	// read yet or cannot write, still has rekordbox's analysis: the track is then looked up in the export by its path.
+	FromExport bool
 }
 
 // OnDemandTiming breaks down single-track direct-read latency in milliseconds.
@@ -108,6 +112,9 @@ type OnDemandResult struct {
 	RowHash       string         // rbstate.Track.Row
 	ActiveLoops   uint32         // activeOnLoadLoops bitmask
 	Rules         int            // rbstate.Rules
+	CuesToOwe     bool           // rekordbox has cues or loops that the row does not have from the insert (cues_owed.go)
+	Missing       error          // the files that could not be read and were done without, nil when none
+	CuesUnread    error          // one of them can hold cues: a row filled from this would lack some of rekordbox's
 	Timing        OnDemandTiming // per-stage latency breakdown
 }
 
@@ -182,6 +189,7 @@ type OnDemandBuilderConfig struct {
 type OnDemandBuilder struct {
 	cfg        OnDemandBuilderConfig
 	globalSem  chan struct{}
+	waveSem    chan struct{} // as globalSem, for the detail waveforms
 	volSemMu   sync.Mutex
 	volSems    map[string]chan struct{}
 	snapMu     sync.Mutex
@@ -205,6 +213,7 @@ func NewOnDemandBuilderWithConfig(cfg OnDemandBuilderConfig) *OnDemandBuilder {
 	return &OnDemandBuilder{
 		cfg:        cfg,
 		globalSem:  make(chan struct{}, onDemandGlobalConcurrency),
+		waveSem:    make(chan struct{}, onDemandGlobalConcurrency),
 		volSems:    map[string]chan struct{}{},
 		snaps:      map[pinnedMountKey]*cachedOnDemandSnapshot{},
 		inflight:   map[string]*onDemandCall{},
@@ -243,10 +252,9 @@ func cleanEnginePath(p string) (string, error) {
 	return compat.CleanRelative(p)
 }
 
-func isVolumeEjecting(mount string) bool {
-	_, err := os.Lstat(prolink.EjectingMark(mount))
-	return err == nil
-}
+// isVolumeEjecting: an Eject goes on in this moment. After one that failed the DJ plays on from the drive, and the songs loaded then
+// have to come with their cues and grid as before.
+func isVolumeEjecting(mount string) bool { return prolink.EjectingNow(mount) }
 
 func fdMntID(fd int) (uint64, bool) {
 	b, err := os.ReadFile(fmt.Sprintf("/proc/self/fdinfo/%d", fd))
@@ -504,20 +512,29 @@ func (b *OnDemandBuilder) volSemFor(mount string) chan struct{} {
 }
 
 func (b *OnDemandBuilder) acquireBuildSlots(ctx context.Context, mount string) (func(), error) {
-	vsem := b.volSemFor(mount)
+	return acquireSlots(ctx, b.volSemFor(mount), b.globalSem)
+}
+
+// acquireWaveSlots bounds the reads of detail waveforms, apart from Build: with two linked players and their shadow decks up
+// to eight of them are asked of one stick at a time, and a load's row, with the cues, has under a second.
+func (b *OnDemandBuilder) acquireWaveSlots(ctx context.Context, mount string) (func(), error) {
+	return acquireSlots(ctx, b.volSemFor(mount+"\x00wave"), b.waveSem)
+}
+
+func acquireSlots(ctx context.Context, vsem, global chan struct{}) (func(), error) {
 	select {
 	case vsem <- struct{}{}:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 	select {
-	case b.globalSem <- struct{}{}:
+	case global <- struct{}{}:
 	case <-ctx.Done():
 		<-vsem
 		return nil, ctx.Err()
 	}
 	return func() {
-		<-b.globalSem
+		<-global
 		<-vsem
 	}, nil
 }
@@ -549,9 +566,9 @@ func (b *OnDemandBuilder) Build(ctx context.Context, req OnDemandRequest) (*OnDe
 		}
 		return nil, dirErr
 	}
-	sfKey := fmt.Sprintf("%s\x00%d:%d:%d\x00%s\x00%s\x00%d\x00%d\x00%x\x00%d",
+	sfKey := fmt.Sprintf("%s\x00%d:%d:%d\x00%s\x00%s\x00%d\x00%d\x00%x\x00%d\x00%t",
 		mount, dirID.dev, dirID.mntID, dirID.ino, req.UUID, rbstate.FoldPath(cleanRel),
-		req.EngineID, req.EngineKey, math.Float64bits(req.EngineBPM), req.EngineLen)
+		req.EngineID, req.EngineKey, math.Float64bits(req.EngineBPM), req.EngineLen, req.FromExport)
 
 	b.flightMu.Lock()
 	if call, ok := b.inflight[sfKey]; ok {
@@ -817,17 +834,17 @@ func (b *OnDemandBuilder) InspectIdentity(ctx context.Context, req OnDemandReque
 	if !audioID.Present {
 		return OnDemandStickIdentity{}, ErrOnDemandDegraded
 	}
-	datRel, extRel, ex2Rel := anlzCandidates(tr, "")
 	var anlzIDs [3]OnDemandFileID
-	for i, rel := range []string{datRel, extRel, ex2Rel} {
-		if rel == "" {
-			continue
+	for i, choices := range anlzChoices(tr, "") {
+		for _, rel := range choices {
+			aid, aerr := statRootRegularFileID(ctx, root, res, rel)
+			if ctx.Err() != nil {
+				return OnDemandStickIdentity{}, ctx.Err()
+			}
+			if anlzIDs[i] = aid; aerr == nil && aid.Present { // one that cannot be opened is done without, as in the build
+				break
+			}
 		}
-		aid, aerr := statRootRegularFileID(ctx, root, res, rel)
-		if aerr != nil {
-			return OnDemandStickIdentity{}, aerr
-		}
-		anlzIDs[i] = aid
 	}
 	if err := verifyMountPinned(pinnedKey); err != nil {
 		return OnDemandStickIdentity{}, err
@@ -971,6 +988,39 @@ func anlzCandidates(tr *rbstate.Track, fallbackAnalysisPath string) (datRel, ext
 	return base + ".DAT", base + ".EXT", base + ".2EX"
 }
 
+// anlzChoices lists where each of the track's .DAT, .EXT and .2EX can be: as it was named when its row was built, then
+// beside the analysis path the export names now. A file that a new export put somewhere else, or added, is found.
+func anlzChoices(tr *rbstate.Track, fallbackAnalysisPath string) [3][]string {
+	datRel, extRel, ex2Rel := anlzCandidates(tr, fallbackAnalysisPath)
+	now := tr.AnalysisPath
+	if now == "" {
+		now = fallbackAnalysisPath
+	}
+	var out [3][]string
+	for i, rel := range []string{datRel, extRel, ex2Rel} {
+		if rel != "" {
+			out[i] = append(out[i], rel)
+		}
+		if now != "" {
+			if beside := strings.TrimSuffix(now, path.Ext(now)) + anlzExts[i]; beside != rel {
+				out[i] = append(out[i], beside)
+			}
+		}
+	}
+	return out
+}
+
+// openANLZ opens the first of a file's choices that is there. os.ErrNotExist: none is.
+func openANLZ(ctx context.Context, root *os.Root, res *compat.Resolver, choices []string) (*os.File, error) {
+	for _, rel := range choices {
+		f, err := openRootRegular(ctx, root, res, rel)
+		if err == nil || !errors.Is(err, os.ErrNotExist) {
+			return f, err
+		}
+	}
+	return nil, os.ErrNotExist
+}
+
 func hasPWV7Waveform(a *rekordbox.Analysis) bool {
 	if a == nil {
 		return false
@@ -995,6 +1045,40 @@ func hasPWV6Waveform(a *rekordbox.Analysis) bool {
 	return false
 }
 
+// findTrack is the bridge's note of the track a request names. With FromExport a file the bridge has no note of gets an
+// empty one, which the callers fill from the export's track table.
+func (b *OnDemandBuilder) findTrack(ctx context.Context, key pinnedMountKey, root *os.Root, req OnDemandRequest) (*rbstate.Track, *compat.Resolver, error) {
+	snap, res, err := b.loadSnapshot(ctx, key, root)
+	if req.FromExport && (err == nil || errors.Is(err, ErrOnDemandNotFound)) {
+		if err == nil {
+			if tr, ok := snap.TrackAt(req.EnginePath); ok && tr != nil {
+				return tr, res, nil
+			}
+		} else if res, err = compat.NewResolver(key.mount); err != nil {
+			return nil, nil, err
+		}
+		rel, cerr := cleanEnginePath(req.EnginePath)
+		if cerr != nil {
+			return nil, nil, ErrOnDemandNotFound
+		}
+		return &rbstate.Track{Key: rbstate.FoldPath(rel), Rel: rel}, res, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if req.UUID != "" && snap.LibraryUUID != req.UUID {
+		return nil, nil, ErrOnDemandUUIDMismatch
+	}
+	tr, ok := snap.TrackAt(req.EnginePath)
+	if !ok || tr == nil || tr.Native {
+		return nil, nil, ErrOnDemandNotFound
+	}
+	if req.EngineID > 0 && tr.EngineID > 0 && tr.EngineID != req.EngineID {
+		return nil, nil, ErrOnDemandNotFound
+	}
+	return tr, res, nil
+}
+
 func (b *OnDemandBuilder) buildOnce(ctx context.Context, req OnDemandRequest) (*OnDemandResult, error) {
 	tStart := time.Now()
 	var timing OnDemandTiming
@@ -1009,20 +1093,10 @@ func (b *OnDemandBuilder) buildOnce(ctx context.Context, req OnDemandRequest) (*
 	}
 
 	t0 := time.Now()
-	snap, res, err := b.loadSnapshot(ctx, pinnedKey, root)
+	tr, res, err := b.findTrack(ctx, pinnedKey, root, req)
 	timing.SnapshotMS = float64(time.Since(t0).Microseconds()) / 1000.0
 	if err != nil {
 		return nil, err
-	}
-	if req.UUID != "" && snap.LibraryUUID != req.UUID {
-		return nil, ErrOnDemandUUIDMismatch
-	}
-	tr, ok := snap.TrackAt(req.EnginePath)
-	if !ok || tr == nil || tr.Native {
-		return nil, ErrOnDemandNotFound
-	}
-	if req.EngineID > 0 && tr.EngineID > 0 && tr.EngineID != req.EngineID {
-		return nil, ErrOnDemandNotFound
 	}
 
 	var expTrack rekordbox.Track
@@ -1061,18 +1135,19 @@ func (b *OnDemandBuilder) buildOnce(ctx context.Context, req OnDemandRequest) (*
 	defer audioFile.Close()
 
 	// Determine ANLZ sibling paths; fall back to rooted export DB only when snapshot lacks AnalysisPath.
-	datRel, extRel, ex2Rel := anlzCandidates(tr, "")
-	if datRel == "" && extRel == "" && ex2Rel == "" {
+	choices := anlzChoices(tr, "")
+	named := func() bool { return len(choices[0])+len(choices[1])+len(choices[2]) > 0 }
+	if !named() {
 		if eerr := ensureExport(); eerr != nil {
 			if errors.Is(eerr, ErrOnDemandUnavailable) || errors.Is(eerr, context.Canceled) || errors.Is(eerr, context.DeadlineExceeded) {
 				return nil, eerr
 			}
 		}
 		if hasExpTrack && expTrack.AnalysisPath != "" {
-			datRel, extRel, ex2Rel = anlzCandidates(tr, expTrack.AnalysisPath)
+			choices = anlzChoices(tr, expTrack.AnalysisPath)
 		}
 	}
-	if datRel == "" && extRel == "" && ex2Rel == "" {
+	if !named() {
 		return nil, fmt.Errorf("%w: no analysis path for %s", ErrOnDemandDegraded, tr.Key)
 	}
 
@@ -1087,24 +1162,46 @@ func (b *OnDemandBuilder) buildOnce(ctx context.Context, req OnDemandRequest) (*
 	tANLZ := time.Now()
 	var a2ex, aext, adat *rekordbox.Analysis
 	readCount := 0
-	readOne := func(rel string, skip func(string) bool) (*rekordbox.Analysis, error) {
-		if rel == "" {
+	// A file that cannot be read or is damaged is left out, and the others are used: the grid is in one file, the
+	// waveforms are in another. Only what ends the whole load (cancelled, the drive is going) ends it here.
+	var missing []error
+	var cuesUnread error
+	leaveOut := func(ext string, err error) (*rekordbox.Analysis, error) {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrOnDemandUnavailable) {
+			return nil, err
+		}
+		missing = append(missing, fmt.Errorf("%s: %w", ext, err))
+		if ext != ".2EX" {
+			kind := ErrOnDemandDegraded
+			if pe := (*os.PathError)(nil); errors.As(err, &pe) { // the drive did not answer: it can the next time
+				kind = ErrOnDemandUnavailable
+			}
+			cuesUnread = fmt.Errorf("%w: cues in %s: %w", kind, ext, err)
+		}
+		return nil, nil
+	}
+	readOne := func(kind int, skip func(string) bool) (*rekordbox.Analysis, error) {
+		ext := anlzExts[kind]
+		if len(choices[kind]) == 0 {
 			return nil, nil
 		}
-		f, err := openRootRegular(ctx, root, res, rel)
+		f, err := openANLZ(ctx, root, res, choices[kind])
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil, nil
 			}
-			return nil, err
+			return leaveOut(ext, err)
 		}
 		defer f.Close()
 		st, serr := f.Stat()
 		if serr != nil {
-			return nil, serr
+			return leaveOut(ext, serr)
 		}
 		if st.Size() > onDemandMaxANLZBytes {
-			return nil, fmt.Errorf("%w: anlz %s exceeds %d bytes", ErrOnDemandLimit, rel, onDemandMaxANLZBytes)
+			return leaveOut(ext, fmt.Errorf("%w: more than %d bytes", ErrOnDemandLimit, onDemandMaxANLZBytes))
 		}
 		a, n, err := rekordbox.ReadAnalysisFilePaced(f, skip, 64<<10, func(int, time.Duration) error {
 			if isVolumeEjecting(req.Mount) {
@@ -1114,20 +1211,13 @@ func (b *OnDemandBuilder) buildOnce(ctx context.Context, req OnDemandRequest) (*
 		})
 		timing.ANLZBytes += n
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrOnDemandUnavailable) {
-				return nil, err
-			}
-			var pe *os.PathError
-			if errors.As(err, &pe) {
-				return nil, err
-			}
-			return nil, fmt.Errorf("%w: anlz %s: %v", ErrOnDemandDegraded, rel, err)
+			return leaveOut(ext, err)
 		}
 		readCount++
 		return a, nil
 	}
 
-	if a2ex, err = readOne(ex2Rel, func(tag string) bool { return tag != "PWV7" && tag != "PWV6" }); err != nil {
+	if a2ex, err = readOne(2, func(tag string) bool { return tag != "PWV7" && tag != "PWV6" }); err != nil {
 		return nil, err
 	}
 	var otherSkip func(string) bool
@@ -1136,15 +1226,15 @@ func (b *OnDemandBuilder) buildOnce(ctx context.Context, req OnDemandRequest) (*
 	} else if hasPWV7Waveform(a2ex) {
 		otherSkip = func(tag string) bool { return tag != "PWV4" }
 	}
-	if adat, err = readOne(datRel, otherSkip); err != nil {
+	if adat, err = readOne(0, otherSkip); err != nil {
 		return nil, err
 	}
-	if aext, err = readOne(extRel, otherSkip); err != nil {
+	if aext, err = readOne(1, otherSkip); err != nil {
 		return nil, err
 	}
 	timing.ANLZReadMS = float64(time.Since(tANLZ).Microseconds()) / 1000.0
 	if readCount == 0 {
-		return nil, fmt.Errorf("%w: no ANLZ files found for %s", ErrOnDemandDegraded, tr.Key)
+		return nil, giveUp(missing, "no ANLZ files found for "+tr.Key)
 	}
 
 	// Merge in the exact same order as enginedb.BuildTrack: .DAT -> .EXT -> .2EX.
@@ -1164,7 +1254,17 @@ func (b *OnDemandBuilder) buildOnce(ctx context.Context, req OnDemandRequest) (*
 		if errors.As(err, &pe) && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
-		return nil, fmt.Errorf("%w: audio header: %v", ErrOnDemandDegraded, err)
+		if tr.SampleRate <= 0 || tr.Duration <= 0 {
+			if eerr := ensureExport(); eerr != nil && (errors.Is(eerr, ErrOnDemandUnavailable) || ctx.Err() != nil) {
+				return nil, eerr
+			}
+		}
+		if (tr.SampleRate <= 0 || tr.Duration <= 0) && (!hasExpTrack || expTrack.SampleRate <= 0 || expTrack.Duration <= 0) {
+			return nil, giveUp(append(missing, fmt.Errorf("audio header: %w", err)), "no length and sample rate for "+tr.Key)
+		}
+		// The export says how long the track is and at what rate. Only the encoder's delay (at most 50 ms) is unknown.
+		missing = append(missing, fmt.Errorf("audio header: %w", err))
+		audio = compat.AudioInfo{}
 	}
 
 	rt := rekordbox.Track{
@@ -1172,6 +1272,17 @@ func (b *OnDemandBuilder) buildOnce(ctx context.Context, req OnDemandRequest) (*
 		Path:     "/" + audioRel,
 		Duration: float64(req.EngineLen),
 		BPM:      req.EngineBPM,
+	}
+	// Engine may report an unknown length on first load. A finite export
+	// duration beats a truncated estimate from the last ANLZ marker.
+	if req.EngineLen <= 0 {
+		rt.Duration = 0
+		if tr.Duration > 0 && !math.IsInf(tr.Duration, 0) {
+			rt.Duration = tr.Duration
+		}
+	}
+	if rt.BPM < 0 || math.IsNaN(rt.BPM) || math.IsInf(rt.BPM, 0) {
+		rt.BPM = 0
 	}
 	if req.EngineKey >= 0 && req.EngineKey < len(engineKeyToCamelot) {
 		rt.Key = engineKeyToCamelot[req.EngineKey]
@@ -1228,7 +1339,11 @@ func (b *OnDemandBuilder) buildOnce(ctx context.Context, req OnDemandRequest) (*
 	if audio.Format == "aac" && rt.SampleRate > 0 && rt.SampleRate != audio.SampleRate {
 		// Implicit SBR: keep export sample rate/duration; priming tag is in decoded samples.
 		rt.StartOffsetSamples = offsetengine.RekordboxOffset(audio)
-	} else if audio.SampleRate > 0 {
+	} else if audio.SampleRate <= 0 {
+		if rt.SampleRate == 0 {
+			rt.SampleRate = tr.SampleRate // the export's; rt has its length already
+		}
+	} else {
 		rt.SampleRate = audio.SampleRate
 		if audio.Samples > 0 {
 			rt.SampleCount = audio.Samples
@@ -1256,12 +1371,18 @@ func (b *OnDemandBuilder) buildOnce(ctx context.Context, req OnDemandRequest) (*
 	}
 
 	tEnc := time.Now()
-	perf, err := enginedb.EncodePerformance(rt, merged)
+	// This request is on the deck's direct-read path: the source grid, a steady one in whole
+	// milliseconds on its line. Rules 9's fits never make a QML track request wait.
+	perf, err := enginedb.EncodePerformanceOnDemand(rt, merged)
 	if err != nil {
-		return nil, fmt.Errorf("%w: encode performance: %v", ErrOnDemandDegraded, err)
+		return nil, giveUp(append(missing, fmt.Errorf("encode: %w", err)), "no performance data for "+tr.Key)
 	}
 	if !perf.Complete || len(perf.TrackData) == 0 || len(perf.Beats) == 0 {
-		return nil, fmt.Errorf("%w: incomplete performance data for %s", ErrOnDemandDegraded, tr.Key)
+		what := "no beat grid"
+		if len(perf.Beats) > 0 {
+			what = "no waveform"
+		}
+		return nil, giveUp(missing, what+" in rekordbox's files for "+tr.Key)
 	}
 	var rgb []byte
 	if compressedRGB, rerr := enginedb.EncodeRGBOverview(rt, merged, perf.Overview); rerr == nil {
@@ -1269,6 +1390,8 @@ func (b *OnDemandBuilder) buildOnce(ctx context.Context, req OnDemandRequest) (*
 			rgb = rawRGB
 		}
 	}
+	stub, has := enginedb.SyncedDigest(nil, tr.FastCues, tr.FastLoops, int64(tr.FastActive), "", "", ""), enginedb.SyncedDigest(nil, perf.QuickCues, perf.Loops, int64(perf.ActiveLoops), "", "", "")
+	cuesToOwe := cuesUnread != nil || !bytes.Equal(stub, has) && !enginedb.ImportRow{QuickCues: perf.QuickCues, Loops: perf.Loops, ActiveLoops: int64(perf.ActiveLoops)}.LeftWithoutCues()
 	written := enginedb.WrittenDigest(perf.Beats, perf.QuickCues, perf.Loops)
 	writtenNoMain := writtenDigestIgnoringMainCueTail(perf.Beats, perf.QuickCues, perf.Loops)
 	rbxa1 := rbstate.EncodePerf(rbstate.Perf{
@@ -1298,8 +1421,25 @@ func (b *OnDemandBuilder) buildOnce(ctx context.Context, req OnDemandRequest) (*
 		RowHash:       tr.Row,
 		ActiveLoops:   perf.ActiveLoops,
 		Rules:         rbstate.Rules,
+		CuesToOwe:     cuesToOwe,
+		Missing:       errors.Join(missing...),
+		CuesUnread:    cuesUnread,
 		Timing:        timing,
 	}, nil
+}
+
+// giveUp is the error of a track that rekordbox's readable files are not enough for: Engine has to analyse it. It names
+// the files that were left out.
+func giveUp(missing []error, why string) error {
+	kind := ErrOnDemandDegraded
+	parts := []string{why}
+	for _, err := range missing {
+		if errors.Is(err, ErrOnDemandLimit) {
+			kind = ErrOnDemandLimit
+		}
+		parts = append(parts, err.Error())
+	}
+	return fmt.Errorf("%w: %s", kind, strings.Join(parts, "; "))
 }
 
 // mergeFastCues recovers OneLibrary-only cues from the snapshot's FastCues/FastLoops blobs when
@@ -1345,25 +1485,36 @@ func mergeFastCues(a *rekordbox.Analysis, tr *rbstate.Track, sr int, sampleCount
 	for slot := 0; slot < 8; slot++ {
 		hc := deck.HotCues[slot]
 		lp := deck.Loops[slot]
-		pairedLoop := hc != nil && lp != nil && math.Abs(lp.StartSamples-hc.Samples) <= float64(fastSR)/200
+		// Millisecond rounding can collapse a very short loop. A valid loop
+		// can also end before the Hot Cue within the 5 ms pairing window.
+		var hotMS, startMS, endMS uint32
+		if hc != nil {
+			hotMS = uint32(math.Round(hc.Samples * 1000 / float64(fastSR)))
+		}
+		if lp != nil {
+			startMS = uint32(math.Round(lp.StartSamples * 1000 / float64(fastSR)))
+			endMS = uint32(math.Round(lp.EndSamples * 1000 / float64(fastSR)))
+			if endMS <= startMS {
+				lp = nil
+			}
+		}
+		pairedLoop := hc != nil && lp != nil && endMS > hotMS && math.Abs(lp.StartSamples-hc.Samples) <= float64(fastSR)/200
 		if !hasHot[slot+1] && hc != nil {
 			cue := rekordbox.Cue{
 				HotCue:   uint32(slot + 1),
-				TimeMS:   uint32(math.Round(hc.Samples * 1000 / float64(fastSR))),
+				TimeMS:   hotMS,
 				Name:     hc.Name,
 				Color:    hc.Color,
 				Extended: true,
 			}
 			if pairedLoop {
 				cue.Loop = true
-				cue.EndMS = uint32(math.Round(lp.EndSamples * 1000 / float64(fastSR)))
+				cue.EndMS = endMS
 				cue.Active = lp.Active
 			}
 			extra = append(extra, cue)
 		}
 		if lp != nil && !pairedLoop {
-			startMS := uint32(math.Round(lp.StartSamples * 1000 / float64(fastSR)))
-			endMS := uint32(math.Round(lp.EndSamples * 1000 / float64(fastSR)))
 			if !hasMemLoop[[2]uint32{startMS, endMS}] {
 				hasMemLoop[[2]uint32{startMS, endMS}] = true
 				hasMemLoopStart[startMS] = true

@@ -19,12 +19,13 @@ import (
 // A mapping is never resized or re-used for another track. The writer owns
 // one scheduler mutex; readers in the audio process never take it.
 const (
-	liveMagic       = 0x534c5845
-	liveHeaderLen   = 64
-	liveSlotLen     = 40
-	liveMaxSlots    = 16
-	liveCacheBudget = 48 << 20
-	livePlanes      = 4
+	liveMagic                 = 0x534c5845
+	liveHeaderLen             = 64
+	liveSlotLen               = 40
+	liveMaxSlots              = 16
+	liveDefaultSegmentSeconds = 4
+	liveCacheBudget           = 48 << 20
+	livePlanes                = 4
 )
 
 type liveHeader struct {
@@ -71,12 +72,12 @@ func liveLayout(rate, channels, seconds, slots int) (frames, stride, size int, e
 }
 
 // LiveSlotsForDecks is the largest ring that still lets that many decks hold a
-// stereo track at once inside the shared budget, at any sample rate (a slot is
-// capped at 192000 frames): sixteen slots for one deck, eight for two, four
-// for four.
+// stereo track at once inside the shared budget, at any sample rate using the
+// scheduler's default segment duration (a slot is capped at 192000 frames):
+// sixteen slots for one deck, eight for two, four for four.
 func LiveSlotsForDecks(decks int) int {
 	for slots := liveMaxSlots; slots > 1; slots-- {
-		if _, _, size, err := liveLayout(192000, 2, 1, slots); err == nil && size <= liveCacheBudget/max(decks, 1) {
+		if _, _, size, err := liveLayout(192000, 2, liveDefaultSegmentSeconds, slots); err == nil && size <= liveCacheBudget/max(decks, 1) {
 			return slots
 		}
 	}

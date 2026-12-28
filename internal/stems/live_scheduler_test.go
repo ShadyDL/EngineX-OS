@@ -600,7 +600,7 @@ func TestLiveSlotsForDecksAdmitThatManyDecks(t *testing.T) {
 			t.Errorf("LiveSlotsForDecks(%d) = %d, want %d", decks, got, want)
 		}
 	}
-	for _, rate := range []int{44100, 48000, 96000} {
+	for _, rate := range []int{44100, 48000, 96000, 192000} {
 		t.Run(fmt.Sprint(rate), func(t *testing.T) {
 			if got := admitted(t, rate, 0); got != 1 {
 				t.Errorf("the default ring admitted %d decks, want 1", got)

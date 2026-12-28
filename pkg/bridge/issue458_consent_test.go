@@ -114,11 +114,18 @@ func TestIssue458MixedLibrary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i := 1; i <= 200; i++ {
-		_, err = db.Exec("UPDATE Track SET path=?,filename=? WHERE id=?", "../"+testfixture.LargeTrackPath(i), filepath.Base(testfixture.LargeTrackPath(i)), i)
+		_, err = tx.Exec("UPDATE Track SET path=?,filename=? WHERE id=?", "../"+testfixture.LargeTrackPath(i), filepath.Base(testfixture.LargeTrackPath(i)), i)
 		if err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
 	}
 	db.Close()
 	state := func() [32]byte {

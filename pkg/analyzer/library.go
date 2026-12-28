@@ -206,6 +206,9 @@ func (l *Library) ExistingTrackAnalyzed(ctx context.Context, path string) (bool,
 type Import struct {
 	Path, Title, Artist, Album, Comment, Playlist, Format string
 	Result                                                *Result
+	// Unanalyzed files the track for Engine to analyze at its first load, as Engine does with any new file: of
+	// Result only the length is stored, and its loudness reading for Track Gain. No grid, BPM, key or waveform.
+	Unanalyzed bool
 }
 
 // AnalyzeFunc replaces the default whole-file analysis when a track is prepared, so a caller can
@@ -335,6 +338,7 @@ func (l *Library) CommitExisting(ctx context.Context, prepared *PreparedAnalysis
 		if err = tx.Commit(); err != nil {
 			return 0, nil, false, err
 		}
+		RecordLoudness(l.uuid, currentID, prepared.result)
 		return currentID, prepared.result, false, nil
 	}
 	if err != nil {
@@ -373,6 +377,7 @@ func (l *Library) CommitExisting(ctx context.Context, prepared *PreparedAnalysis
 	if err = tx.Commit(); err != nil {
 		return 0, nil, false, err
 	}
+	RecordLoudness(l.uuid, currentID, prepared.result)
 	return currentID, prepared.result, false, nil
 }
 
@@ -402,6 +407,9 @@ func (l *Library) AnalyzeExisting(ctx context.Context, path string, opts Options
 // membership. quickCues/loops are deliberately omitted, including on reimport.
 func (l *Library) Import(ctx context.Context, in Import) (int64, error) {
 	r := in.Result
+	if in.Unanalyzed {
+		return l.importUnanalyzed(ctx, in)
+	}
 	if r == nil || r.SampleRate < 8000 || r.SampleRate > 384000 || r.TotalSamples <= 0 ||
 		r.Duration <= 0 || math.IsNaN(r.Duration) || math.IsInf(r.Duration, 0) ||
 		r.BPM <= 0 || math.IsNaN(r.BPM) || math.IsInf(r.BPM, 0) ||
@@ -466,7 +474,62 @@ func (l *Library) Import(ctx context.Context, in Import) (int64, error) {
 			return 0, err
 		}
 	}
-	return l.finishImport(ctx, tx, id, in.Playlist)
+	done, err := l.finishImport(ctx, tx, id, in.Playlist)
+	if err == nil && !alreadyAnalyzed {
+		RecordLoudness(l.uuid, done, r)
+	}
+	return done, err
+}
+
+// unknownKey is Track.key as Engine stores it for a file it has added and not analyzed yet. Any other start value steers
+// it (sandbox, 5.4.0): Engine keeps a key it finds, and with NULL, which it reads as key 0, it never stores that key.
+const unknownKey = -1
+
+// importUnanalyzed is Import without an analysis. A track the library knows keeps its analysis, grid, BPM and key.
+func (l *Library) importUnanalyzed(ctx context.Context, in Import) (int64, error) {
+	r := in.Result
+	if r == nil || r.TotalSamples <= 0 || !(r.Duration > 0) || math.IsInf(r.Duration, 0) {
+		return 0, errors.New("library: incomplete measurement")
+	}
+	p, enginePath, st, err := l.importFile(in)
+	if err != nil {
+		return 0, err
+	}
+	format := in.Format
+	if format == "" {
+		format = strings.TrimPrefix(strings.ToLower(filepath.Ext(p)), ".")
+	}
+	kbps, length := int(math.Round(float64(st.Size())*8/r.Duration/1000)), int(math.Round(r.Duration))
+	tx, err := l.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var id int64
+	var analyzed bool
+	err = tx.QueryRowContext(ctx, "SELECT id,coalesce(isAnalyzed,0) FROM Track WHERE path=?", enginePath).Scan(&id, &analyzed)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		var row sql.Result
+		// The original trigger creates the empty PerformanceData row.
+		row, err = tx.ExecContext(ctx, `INSERT INTO Track(path,filename,title,artist,album,comment,length,key,fileBytes,bitrate,fileType,isAnalyzed,isAvailable,isMetadataImported,isBeatGridLocked,dateCreated,dateAdded,lastEditTime)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,0,1,1,0,strftime('%s'),strftime('%s'),strftime('%s'))`, enginePath, filepath.Base(p), in.Title, in.Artist, in.Album, in.Comment, length, unknownKey, st.Size(), kbps, format)
+		if err == nil {
+			id, err = row.LastInsertId()
+		}
+	case err == nil && analyzed:
+		_, err = tx.ExecContext(ctx, "UPDATE Track SET comment=?,fileBytes=?,bitrate=?,fileType=?,length=?,isAvailable=1 WHERE id=?", in.Comment, st.Size(), kbps, format, length, id)
+	case err == nil:
+		_, err = tx.ExecContext(ctx, "UPDATE Track SET title=?,artist=?,album=?,filename=?,comment=?,fileBytes=?,bitrate=?,fileType=?,length=?,key=coalesce(key,?),isAvailable=1 WHERE id=?", in.Title, in.Artist, in.Album, filepath.Base(p), in.Comment, st.Size(), kbps, format, length, unknownKey, id)
+	}
+	if err != nil {
+		return 0, err
+	}
+	done, err := l.finishImport(ctx, tx, id, in.Playlist)
+	if err == nil && !analyzed {
+		RecordLoudness(l.uuid, done, r)
+	}
+	return done, err
 }
 
 func qCompress(raw []byte) ([]byte, error) {

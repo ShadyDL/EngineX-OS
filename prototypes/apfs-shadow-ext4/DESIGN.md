@@ -1,6 +1,9 @@
 # Shadow-ext4 APFS read-only for AZ04 — design / integration RFC
 
-Status: **RFC**. The technique is proven byte-exact in the build container (see `README.md`), but
+Status: **RFC, superseded for the driver itself by `docs/apfs-shadow.md`** (`cmd/apfs-shadow`, a lab opt-in).
+This document and the scripts next to it stay as the record of the technique and its review.
+
+Original status: **RFC**. The technique is proven byte-exact in the build container (see `README.md`), but
 nothing here is wired into the firmware yet, and it cannot be hardware-validated without a PRIME 4 G2 /
 SYSTEM ONE. This doc is the plan for turning the prototype into a gated driver, for maintainer sign-off
 **before** any edisksd-hook or release-build change lands.

@@ -27,6 +27,7 @@ The covered works are every source file compiled into `libengine-ui-hook.so` or 
 - `tools/ui-mod/fx_selector.h`
 - `tools/ui-mod/stems_folder_row.h`
 - `tools/ui-mod/stems_encode.h`
+- `tools/ui-mod/dvs_rt.h`
 - `tools/edisksd-hook/edisksd_hook.c`
 - `rootfs-overlay/etc/enginex/libengine-ui-hook.so`
 - `rootfs-overlay/usr/local/lib/enginex/libengine-ui-hook.so`

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Cd1s/EngineX-OS/internal/engineproc"
 	"github.com/Cd1s/EngineX-OS/pkg/enginedb"
 )
 
@@ -76,7 +77,7 @@ func engineProcessIDs() []string {
 		if _, err := strconv.Atoi(e.Name()); err != nil {
 			continue
 		}
-		if comm, err := os.ReadFile(filepath.Join(engineProcDir, e.Name(), "comm")); err == nil && strings.TrimSpace(string(comm)) == "Engine" {
+		if engineproc.IsEngine(filepath.Join(engineProcDir, e.Name())) {
 			pids = append(pids, e.Name())
 		}
 	}

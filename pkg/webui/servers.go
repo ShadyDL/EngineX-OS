@@ -18,6 +18,7 @@ import (
 	"os"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -441,6 +442,11 @@ type serverConn struct {
 	// switched off) cancels what is still running.
 	ctx    context.Context
 	cancel context.CancelFunc
+
+	// listed is the folder list the deck is paging through.
+	listedMu sync.Mutex
+	listed   []providers.Playlist
+	listedAt time.Time
 
 	peerIDMu              sync.Mutex
 	peerIDSalt            [16]byte
@@ -1163,18 +1169,16 @@ func (g *tidalGateway) serverPlaylistsPage(w http.ResponseWriter, r *http.Reques
 	k, _, _ := serverScopeOf(scope)
 	e, ok := g.s.serverByScope(scope)
 	if !ok {
-		add(playlistJSON(hintPlaylist, sourceFailedTitle(k.scope, errors.New("not configured")), "", 0))
+		add(playlistJSON(hintPlaylist, sourceFailedTitle(g.uiLang(), k.scope, errors.New("not configured")), "", 0))
 		respond(w, page(r, 100, items))
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), serverListTimeout)
-	lists, err := g.s.serverProvider(e).Playlists(ctx)
-	cancel()
+	lists, err := g.s.serverConnOf(e).playlists(r)
 	if err != nil {
 		log.Printf("stream-sync: server list failed scope=%s provider=%s error=%s", scope, k.protocol, sanitizeLogErr(err))
 	}
 	if err != nil && len(lists) == 0 {
-		add(playlistJSON(hintPlaylist, sourceFailedTitle(k.scope, err), "", 0))
+		add(playlistJSON(hintPlaylist, sourceFailedTitle(g.uiLang(), k.scope, err), "", 0))
 		respond(w, page(r, 100, items))
 		return
 	}
@@ -1184,6 +1188,32 @@ func (g *tidalGateway) serverPlaylistsPage(w http.ResponseWriter, r *http.Reques
 		add(g.refJSON(g.addPlaylist(ref), ref))
 	}
 	respond(w, page(r, 100, items))
+}
+
+// serverListPages is how long the pages after the first are of the list the first was of.
+const serverListPages = time.Minute
+
+// playlists are the server's folders. A list can grow from one request to the next (its
+// folders are still being read): a page after the first is of the same list as the first,
+// or rows would be missing or there twice.
+func (c *serverConn) playlists(r *http.Request) ([]providers.Playlist, error) {
+	if offset, _ := strconv.Atoi(r.URL.Query().Get("offset")); offset > 0 {
+		c.listedMu.Lock()
+		lists, at := c.listed, c.listedAt
+		c.listedMu.Unlock()
+		if lists != nil && time.Since(at) < serverListPages {
+			return lists, nil
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), serverListTimeout)
+	defer cancel()
+	lists, err := c.p.Playlists(ctx)
+	if err == nil {
+		c.listedMu.Lock()
+		c.listed, c.listedAt = lists, time.Now()
+		c.listedMu.Unlock()
+	}
+	return lists, err
 }
 
 // serverTracks lists one folder of the server the list names. A list of a server
@@ -1273,7 +1303,9 @@ func serverRefs(scope string, tracks []providers.Track) []trackRef {
 // the rows, says whether the connection still stands: the caller asks it when it puts
 // its answer together, so such a server adds nothing, also when it had answered before.
 // live reads no settings, so an answer never waits for a save.
-func (g *tidalGateway) serverSearch(ctx context.Context, query, only, skip string, add func(pos, n int, refs []trackRef, live func() bool)) {
+//
+// The error is that of the servers that did not answer.
+func (g *tidalGateway) serverSearch(ctx context.Context, query, only, skip string, add func(pos, n int, refs []trackRef, live func() bool)) error {
 	type source struct {
 		e       serverEntry
 		c       *serverConn
@@ -1296,6 +1328,7 @@ func (g *tidalGateway) serverSearch(ctx context.Context, query, only, skip strin
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	var searches sync.WaitGroup
+	failed := make([]error, len(sources))
 	for i, v := range sources {
 		searches.Go(func() {
 			defer func() {
@@ -1306,6 +1339,7 @@ func (g *tidalGateway) serverSearch(ctx context.Context, query, only, skip strin
 			tracks, err := g.searchTracks(ctx, v.e.kind.scope, v.session, connSearcher{v.c}, query)
 			if err != nil {
 				log.Printf("stream-sync: gateway source failed: %s", sanitizeLogErr(err))
+				failed[i] = err
 			}
 			live := func() bool { return v.c.ctx.Err() == nil }
 			if !live() {
@@ -1327,6 +1361,7 @@ func (g *tidalGateway) serverSearch(ctx context.Context, query, only, skip strin
 		})
 	}
 	searches.Wait()
+	return errors.Join(failed...)
 }
 
 // connSearcher searches through a server's connection: dropping the connection

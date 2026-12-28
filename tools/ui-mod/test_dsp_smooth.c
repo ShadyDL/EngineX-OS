@@ -10,6 +10,7 @@
 #include "dsp_smooth.h"
 #include "master_limiter.h"
 #include "pioneer_fx.h"
+#include "test_fx_memory.h"
 #include "color_fx_route.h"
 
 static int failures;
@@ -431,8 +432,11 @@ static void *render_thread(void *arg)
 static void *event_thread(void *arg)
 {
     (void)arg;
+    unsigned n = 0;
     while (!__atomic_load_n(&stop_events, __ATOMIC_ACQUIRE)) {
         sc_dsp_fx_mark_transition(NULL, SC_DSP_FX_TRANSITION_CHANGE);
+        void *effect = &thread_commons[n++ % COMMONS]; /* a mark that names its chain, beside it */
+        sc_dsp_fx_mark_effects(&effect, 1, 0, SC_DSP_FX_TRANSITION_SWITCH);
         sched_yield();
     }
     return NULL;
@@ -554,6 +558,15 @@ static void test_flanger_makeup(void)
     /* The gain moves linearly within a block: no step at a block boundary. */
     flanger_block(&fx[0], l, r, B, 0.6f, &t);
     CHECK(sc_dsp_state()->makeup[0].gain > 1.6f && sc_dsp_state()->makeup[0].gain < 1.72f);
+    /* A finite wet spike can still overflow the float energy sum. The next
+     * good block must be able to resume following a different dip. */
+    l[0] = 1.0e20f;
+    sc_dsp_makeup_apply(&fx[0], buf, B, 0.01f);
+    CHECK(fabsf(l[0]) <= SC_DSP_SWEEP_SAMPLE_LIMIT);
+    for (int i = 0; i < 2000; i++) flanger_block(&fx[0], l, r, B, 1.0f, &t);
+    CHECK(isfinite(sc_dsp_state()->makeup[0].wet));
+    CHECK(fabsf(sc_dsp_state()->makeup[0].gain - 1.0f) < 0.01f);
+
     /* More instances than slots: the table recycles, nothing breaks. */
     static char many[SC_DSP_MAKEUP_SLOTS * 2];
     for (unsigned i = 0; i < sizeof many; i++) flanger_block(&many[i], l, r, B, 0.5f, &t);
@@ -659,6 +672,106 @@ static void test_master_limiter(void)
 }
 
 /* #64 Auto-Gain into the #58 limiter, the way hook_master_output runs them. */
+/* Numbers next to 0 become 0, as in many programs' audio threads. Returns what was set before. */
+static unsigned long flush_to_zero(int on, unsigned long before)
+{
+    unsigned long was = 0;
+#if defined(__aarch64__)
+    __asm__ volatile("mrs %0, fpcr" : "=r"(was));
+    __asm__ volatile("msr fpcr, %0" : : "r"(on ? was | 1ul << 24 : before));
+#elif defined(__arm__)
+    __asm__ volatile("vmrs %0, fpscr" : "=r"(was));
+    __asm__ volatile("vmsr fpscr, %0" : : "r"(on ? was | 1ul << 24 : before));
+#elif defined(__SSE__)
+    unsigned v;
+    __asm__ volatile("stmxcsr %0" : "=m"(v));
+    was = v;
+    v = on ? v | 0x8040u : (unsigned)before;
+    __asm__ volatile("ldmxcsr %0" : : "m"(v));
+#endif
+    return was;
+}
+
+/* #506, second reader: one broken sample, as great as a number can be. The gain went to 0, which read as "not started": full level at once. Or it stayed next
+ * to 0 and took six minutes to come back. */
+static void test_room_broken_sample(void)
+{
+    enum { B = 225 };
+    static float l[B], r[B];
+    static const unsigned rates[] = {44100, 48000, 96000};
+    static const float broken[] = {3.0e38f, -3.0e38f, 1.0e20f, 11.0f};
+    for (unsigned k = 0; k < 3 * 4 * 2; k++) {
+        const unsigned rate = rates[k % 3], second = rate / B;
+        const unsigned long was = k >= 12 ? flush_to_zero(1, 0) : 0;
+        struct sc_room s = {0};
+        float last = 1.0f;
+        const float step = 1.0f + 1.05f * SC_ROOM_UP * (float)B / (float)rate; /* 2 dB a second, for one block; a float's own steps are 2 % of it */
+        for (unsigned b = 0; b < 17u * second; b++) {
+            for (unsigned i = 0; i < B; i++) l[i] = r[i] = 0.9f;
+            if (b == second) l[100] = broken[k / 3 % 4];
+            sc_room_planar(&s, l, r, B, rate);
+            const float g = r[B - 1] / 0.9f;
+            CHECK(s.gain >= SC_ROOM_LEAST && sc_room_gain(&s) == s.gain && g <= last * step);
+            for (unsigned i = 0; i < B; i++) CHECK(r[i] <= 0.9f && (l[i] == r[i] || (b == second && i == 100)));
+            if (b == second + second / 10u) CHECK(g < 0.105f); /* 0.1 s later it is down */
+            if (b == 4u * second) CHECK(g < 0.105f);           /* and stays there, with nothing but music since */
+            if (b == 17u * second - 1u) CHECK(g > 0.9999f && s.gain == 1.0f);
+            last = g;
+        }
+        if (k >= 12) flush_to_zero(0, was);
+    }
+}
+
+/* #506 sc_room: a mix that is too loud is turned down as a whole. */
+static void test_room(void)
+{
+    enum { B = 225 };
+    static float l[B], r[B];
+    static const unsigned rates[] = {44100, 48000, 96000};
+    for (unsigned k = 0; k < 3; k++) {
+        const unsigned rate = rates[k], second = rate / B;
+        struct sc_room s = {0};
+        /* As loud as may be: bit-exact. */
+        for (unsigned b = 0; b < second; b++) {
+            for (unsigned i = 0; i < B; i++) { l[i] = SC_ROOM_TOP * (i % 2 ? 1.0f : -1.0f); r[i] = 0.3f; }
+            sc_room_planar(&s, l, r, B, rate);
+            for (unsigned i = 0; i < B; i++) CHECK(l[i] == SC_ROOM_TOP * (i % 2 ? 1.0f : -1.0f) && r[i] == 0.3f);
+        }
+        /* A peak of three times that on every half second (one side only): 15 ms later both sides are turned down, and that is all that ever moves. */
+        float low = 9.0f, high = 0.0f, last = 1.0f;
+        for (unsigned b = 0; b < 12u * second; b++) {
+            const int beat = b % (second / 2u) < second / 50u + 1u;
+            for (unsigned i = 0; i < B; i++) { l[i] = beat && i % 2 ? 3.0f * SC_ROOM_TOP : 0.1f; r[i] = 0.1f; }
+            sc_room_planar(&s, l, r, B, rate);
+            const float g = r[B - 1] / 0.1f;
+            CHECK(l[0] == r[0]);
+            if (b < second / 2u) CHECK(g <= last + 1e-6f);
+            last = g;
+            if (b == second / 50u + 1u) CHECK(g < 0.36f && g > 0.333f); /* some 20 ms */
+            if (b > second / 2u) { if (g < low) low = g; if (g > high) high = g; }
+        }
+        CHECK(low > 0.333f && high < 0.3334f);
+        /* Quiet again: nothing for four seconds, then 2 dB a second, and at full level it is bit-exact again. */
+        unsigned waited = 0, rises = 0;
+        for (unsigned b = 0; b < 12u * second; b++) {
+            for (unsigned i = 0; i < B; i++) l[i] = r[i] = 0.1f;
+            sc_room_planar(&s, l, r, B, rate);
+            const float g = r[B - 1] / 0.1f;
+            if (g < 0.334f) waited++; else if (g < 1.0f) rises++;
+            if (b == 11u * second) CHECK(l[0] == 0.1f && s.gain == 1.0f);
+        }
+        const double w = (double)waited * B / rate, up = (double)rises * B / rate;
+        CHECK(w > 3.0 && w < 4.1 && up > 4.6 && up < 4.9); /* 9.54 dB */
+        /* Not a number and infinite do not move it, and neither do no buffers. */
+        for (unsigned i = 0; i < B; i++) l[i] = r[i] = 0.1f;
+        l[3] = NAN; r[4] = INFINITY; l[5] = -INFINITY;
+        sc_room_planar(&s, l, r, B, rate);
+        CHECK(s.gain == 1.0f && l[9] == 0.1f && r[9] == 0.1f);
+        sc_room_planar(NULL, l, r, B, rate); sc_room_planar(&s, NULL, r, B, rate); sc_room_planar(&s, l, NULL, B, rate); sc_room_planar(&s, l, r, B, 0);
+        CHECK(s.gain == 1.0f);
+    }
+}
+
 static float gain_run(struct sc_gain *g, struct sc_lim *lim, unsigned rate, float amp, int blocks, float *peak_out)
 {
     enum { B = 512 };
@@ -745,6 +858,8 @@ static unsigned lim_release_frames(unsigned rate)
 static void test_master_limiter_rate(void)
 {
     CHECK(sc_dsp_rate_from_output(96000, 1) == 48000); /* Gen-1 ALSACombinedDevice is 2x DSP_MASTER */
+    CHECK(sc_dsp_rate_from_output(88200, 1) == 44100);
+    CHECK(sc_dsp_rate_from_output(48000, 1) == 48000); /* #464: a player with its outputs at 48 kHz renders at 48 kHz, not 24 */
     CHECK(sc_dsp_rate_from_output(44100, 0) == 44100); /* all-in-one */
     CHECK(sc_dsp_rate_from_output(48000, 0) == 48000); /* AZ04 / native-rate path */
     const unsigned rates[] = {44100, 48000, 96000};
@@ -1180,7 +1295,7 @@ static void test_color_fx_two_channels(void)
     int s1 = cfx_type_style(SC_PFX_SPIRAL, CFX_SLOT_PER_SWEEP, w, CFX_TYPE_FILTER);
     int s2 = cfx_type_style(SC_PFX_SPIRAL, CFX_SLOT_PER_SWEEP, w, CFX_TYPE_ECHO);
     CHECK(s1 == SC_PFX_FILTER && s2 == SC_PFX_DUB_ECHO);
-    for (unsigned k = 0; k < 3; k++) { memset(&cfx_ch[k], 0, sizeof cfx_ch[k]); sc_pfx_instance_prepare(&cfx_ch[k].dsp); }
+    for (unsigned k = 0; k < 3; k++) { fresh_instance(&cfx_ch[k].dsp); sc_pfx_instance_prepare(&cfx_ch[k].dsp); }
     enum { N = 64, BLOCKS = 600 };
     double diff12 = 0, energy2 = 0;
     int same_as_alone = 1;
@@ -1217,7 +1332,7 @@ static void test_color_fx_type_switch(void)
     w = cfx_override_line(w, "pioneer_fx_noise=off\n");
     static const int seq[] = {CFX_TYPE_FILTER, CFX_TYPE_ECHO, CFX_TYPE_WASH, CFX_TYPE_NOISE, CFX_TYPE_FILTER, CFX_TYPE_NONE};
     struct cfx_sim *c = &cfx_ch[0];
-    memset(c, 0, sizeof *c);
+    fresh_instance(&c->dsp);
     sc_pfx_instance_prepare(&c->dsp);
     enum { N = 64 };
     float prev = 0.0f, max_step = 0.0f, max_peak = 0.0f;
@@ -1260,6 +1375,8 @@ int main(void)
     test_flanger_threads();
     test_master_limiter();
     test_master_limiter_rate();
+    test_room();
+    test_room_broken_sample();
     test_auto_gain();
     test_auto_gain_pumping();
     test_pioneer_fx();

@@ -14,7 +14,13 @@ import (
 // whose SSND chunk comes before its COMM chunk fails with ErrUnsupportedAudio, which is the cue to
 // hand the file to the libav helper; a truncated or damaged file fails with a plain error and is
 // never retried, so a broken AIFF cannot pass as a shorter good one.
-func DecodeAIFF(r io.Reader) (audio *Audio, err error) {
+func DecodeAIFF(r io.Reader) (audio *Audio, err error) { return decodeAIFF(r, nil) }
+
+// aiffSink receives the channels of each decoded block of an AIFF. With one, decodeAIFF keeps no samples: the
+// loudness measurement reads a file of any length in O(1) memory and meets the real left and right channels.
+type aiffSink func(rate int, l, r []float32) error
+
+func decodeAIFF(r io.Reader, sink aiffSink) (audio *Audio, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			audio, err = nil, fmt.Errorf("analyzer: aiff: malformed stream: %v", p)
@@ -86,7 +92,7 @@ func DecodeAIFF(r io.Reader) (audio *Audio, err error) {
 					return nil, err
 				}
 			}
-			return decodeAIFFData(io.LimitReader(r, size-8-offset), size-8-offset, comp, channels, bits, rate, frames)
+			return decodeAIFFDataSink(io.LimitReader(r, size-8-offset), size-8-offset, comp, channels, bits, rate, frames, sink)
 		default:
 			if _, err := io.CopyN(io.Discard, r, size+size%2); err != nil {
 				return nil, err
@@ -112,8 +118,15 @@ func aiffExtended(b []byte) float64 {
 }
 
 func decodeAIFFData(r io.Reader, avail int64, comp string, channels, bits, rate int, frames int64) (*Audio, error) {
+	return decodeAIFFDataSink(r, avail, comp, channels, bits, rate, frames, nil)
+}
+
+func decodeAIFFDataSink(r io.Reader, avail int64, comp string, channels, bits, rate int, frames int64, sink aiffSink) (*Audio, error) {
 	if channels < 1 || channels > 8 || bits < 1 || bits > 64 || frames <= 0 {
 		return nil, errors.New("analyzer: aiff: invalid format")
+	}
+	if sink != nil && channels > 2 {
+		return nil, errNotStereo
 	}
 	bps := (bits + 7) / 8
 	if bps > 4 && comp != "fl64" && comp != "FL64" {
@@ -158,7 +171,7 @@ func decodeAIFFData(r io.Reader, avail int64, comp string, channels, bits, rate 
 		return nil, fmt.Errorf("%w: AIFC with the %q compression", ErrUnsupportedAudio, comp)
 	}
 	frame := int64(bps * channels)
-	if frames > MaxDecodedSamples {
+	if frames > MaxDecodedSamples && sink == nil {
 		return nil, errors.New("analyzer: PCM memory limit exceeded")
 	}
 	if avail < frames*frame {
@@ -177,6 +190,10 @@ func decodeAIFFData(r io.Reader, avail int64, comp string, channels, bits, rate 
 			return nil, err
 		}
 		decoded := make([]float32, 0, want)
+		var chL, chR []float32
+		if sink != nil {
+			chL, chR = make([]float32, 0, want), make([]float32, 0, want)
+		}
 		for off := 0; off < n; off += int(frame) {
 			sum := 0.0
 			for c := 0; c < channels; c++ {
@@ -185,6 +202,16 @@ func decodeAIFFData(r io.Reader, avail int64, comp string, channels, bits, rate 
 					return nil, errors.New("analyzer: aiff: non-finite sample")
 				}
 				sum += v * inv
+				if sink != nil && c < 2 {
+					if c == 0 {
+						chL = append(chL, float32(v))
+						if channels == 1 {
+							chR = append(chR, float32(v))
+						}
+					} else {
+						chR = append(chR, float32(v))
+					}
+				}
 			}
 			mono := float32(sum)
 			if math.IsInf(float64(mono), 0) {
@@ -192,7 +219,13 @@ func decodeAIFFData(r io.Reader, avail int64, comp string, channels, bits, rate 
 			}
 			decoded = append(decoded, mono)
 		}
-		a.Samples = appendMonoSamples(a.Samples, decoded)
+		if sink != nil {
+			if err := sink(rate, chL, chR); err != nil {
+				return nil, err
+			}
+		} else {
+			a.Samples = appendMonoSamples(a.Samples, decoded)
+		}
 		left -= want
 	}
 	return a, nil

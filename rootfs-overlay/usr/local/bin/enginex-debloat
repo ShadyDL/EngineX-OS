@@ -55,6 +55,9 @@ cat > "$base/etc/systemd/system/engine.service.d/override.conf" <<'CONF'
 # The image's UI packs and version.txt are installed by this unit (az01_packer PREPARE).
 Wants=enginex-prepare.service enginex-sd-highspeed.service
 After=enginex-prepare.service enginex-sd-highspeed.service
+# engine-ui-guard ends a crash loop: three crashes take the Mods out, three more end in safe mode, 7 starts. systemd gives up at the 6th
+# within 10 s, and the unit would stay dark until its plug is pulled.
+StartLimitBurst=12
 
 [Service]
 LimitCORE=0
@@ -130,17 +133,30 @@ if [ "$runtime" = 1 ]; then
     boot_ui=${ENGINEX_UI_DIR:-${ENGINEX_PRIMARY_UI_DIR:-/data/enginex/ui}}
     legacy_ui=${ENGINEX_LEGACY_UI_DIR:-$legacy_ui}
     [ -d "$boot_ui" ] || [ ! -d "$legacy_ui" ] || boot_ui=$legacy_ui
-    if [ -e "$boot_ui/safe-mode" ]; then
+    if [ -e "$boot_ui/safe-mode" ] || [ -e "${ENGINEX_GUARD_RUN_DIR:-/run/enginex/guard}/safe-mode" ]; then
         # This independent unit keeps Wi-Fi reachable without tuning stock Engine.
         if command -v rfkill >/dev/null 2>&1; then rfkill unblock wifi || :; fi
         exit 0
     fi
+    perf_mode=
+    if [ -r "$boot_ui/settings.conf" ]; then
+        while IFS= read -r _pl || [ -n "$_pl" ]; do
+            case $_pl in
+                performance_mode=*) perf_mode=${_pl#performance_mode=} ;;
+            esac
+        done < "$boot_ui/settings.conf"
+    fi
     # The kernel boots with rfkill.default_state=0, which blocks both radios. The Bluetooth radio is always
     # unblocked (#60) so Engine's own Bluetooth switch can power the adapter; Engine stores and applies that switch.
+    # Ultra Performance mode blocks Bluetooth cleanly (reversible on leaving Ultra).
     # Wi-Fi follows the choice the deck stored (connman keeps it): off before power-off stays off (#326).
     # radios-begin
     if command -v rfkill >/dev/null 2>&1; then
-        rfkill unblock bluetooth || :
+        if [ "${perf_mode:-}" = ultra ]; then
+            rfkill block bluetooth || :
+        else
+            rfkill unblock bluetooth || :
+        fi
         wifi_enable=$(sed -n '/^\[WiFi\]/,/^\[/s/^Enable=//p' "${ENGINEX_CONNMAN_SETTINGS:-/var/lib/connman/settings}" 2>/dev/null | head -n 1)
         [ "$wifi_enable" = false ] || rfkill unblock wifi || :
     fi

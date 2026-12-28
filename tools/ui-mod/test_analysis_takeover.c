@@ -14,6 +14,9 @@ static int test_timeout_ms = 500; // the request deadline; the fake-clock tests 
 static int test_idle_ms = 200; // a stream may be silent this long
 #define OA_BGX_IDLE_MS test_idle_ms
 #define OA_LOADER_MS 300
+#define OA_EJECT_TRIES 3
+static char eject_mark[64];
+#define OA_EJECT_MARK eject_mark
 #include "engine_ui_hook.c"
 #include <assert.h>
 #include <sys/socket.h>
@@ -485,6 +488,154 @@ static void write_setting(const char *value) {
     assert(f);
     assert(fprintf(f, "analysis_engine=%s\n", value) > 0);
     assert(!fclose(f));
+}
+
+// --- how fast an analysis has to be: the song a deck holds as on the official software (nice -5), a whole drive in the background (nice 10)
+#ifndef OA_ENTRY
+#define OA_ENTRY oa_process_song /* what the analyzer's own process() is led to */
+#endif
+static struct { pid_t helper; int at_once, helpers, later, after_ms; const char *write_later; } nice_seen;
+
+static void *nice_helper(void *stop) { // the analyzer's main thread, which hands the results to Engine
+    __atomic_store_n(&nice_seen.helper, (pid_t)syscall(SYS_gettid), __ATOMIC_RELEASE);
+    while (!__atomic_load_n((int *)stop, __ATOMIC_ACQUIRE)) usleep(2000);
+    return NULL;
+}
+
+static void nice_job(void *o, const struct oa_string *path, const uchar *prefs, int overview_size) {
+    (void)o, (void)path, (void)prefs, (void)overview_size;
+    nice_seen.at_once = getpriority(PRIO_PROCESS, 0);
+    nice_seen.helpers = getpriority(PRIO_PROCESS, (id_t)nice_seen.helper);
+    if (nice_seen.write_later) write_ds(nice_seen.write_later);
+    nice_seen.later = nice_seen.at_once;
+    for (nice_seen.after_ms = 0; nice_seen.after_ms < 1200; nice_seen.after_ms += 10) {
+        nice_seen.later = getpriority(PRIO_PROCESS, 0);
+        if (nice_seen.later != nice_seen.at_once) break;
+        usleep(10000);
+    }
+}
+
+static void nice_song(const char *file, const char *state, const char *later) {
+    uint16_t text[512];
+    size_t n = strlen(file);
+    for (size_t i = 0; i <= n; i++) text[i] = (uchar)file[i];
+    struct oa_string path = {NULL, text, (ssize_t)n};
+    static uchar runner[512], prefs[16];
+    if (state) write_ds(state); else unlink(deck_state_file);
+    nice_seen.write_later = later;
+    OA_ENTRY(runner, &path, prefs, 1024);
+}
+
+static int tasks_now(void) {
+    DIR *d = opendir("/proc/self/task");
+    int n = 0;
+    for (struct dirent *e; (e = readdir(d));) n += e->d_name[0] != '.';
+    closedir(d);
+    return n;
+}
+
+static void test_analysis_priority(void) {
+    int stop = 0;
+    pthread_t helper;
+    if (geteuid()) { puts("analysis priority: skipped, only root may raise one"); return; }
+    write_setting("engine");
+    snprintf(deck_state_file, sizeof deck_state_file, "/tmp/test-deck-state-nice-%d", (int)getpid());
+    assert(!pthread_create(&helper, NULL, nice_helper, &stop));
+    while (!__atomic_load_n(&nice_seen.helper, __ATOMIC_ACQUIRE)) usleep(1000);
+    int threads = tasks_now();
+    oa_process_fn was = oa_orig;
+    oa_orig = nice_job;
+    assert(!setpriority(PRIO_PROCESS, 0, 10) && !setpriority(PRIO_PROCESS, (id_t)nice_seen.helper, 10)); // as the constructor leaves them
+
+    // The song a deck is loading, and the one it has loaded: Engine's own priority from the start, on every thread, to the end.
+    nice_song("/media/USB/Music/New One.mp3", "ts=5\n1 loading 5 New One.mp3\n2 loaded 3 Other.mp3\n", NULL);
+    assert(nice_seen.at_once == -5 && nice_seen.helpers == -5 && nice_seen.later == -5);
+    nice_song("/media/USB/Music/New One.mp3", "ts=5\n3 loaded 5 New One.mp3\n", NULL);
+    assert(nice_seen.at_once == -5 && nice_seen.later == -5);
+    // A song that no deck holds, right after one that had to be fast: in the background, whatever the decks do besides.
+    nice_song("/media/USB/Music/Whole Drive.mp3", "ts=5\n1 loading 5 New One.mp3\n2 loading 5 \n", NULL);
+    assert(nice_seen.at_once == 10 && nice_seen.helpers == 10 && nice_seen.later == 10);
+    // The screen's file comes after the analysis has begun; and a DJ loads a song that the background works on just then.
+    nice_song("/media/USB/Music/Late.mp3", "ts=5\n1 loaded 5 New One.mp3\n", "ts=6\n1 loading 6 Late.mp3\n");
+    assert(nice_seen.at_once == 10 && nice_seen.later == -5 && nice_seen.after_ms < 900);
+    // Something else goes on that deck: no hurry any more.
+    nice_song("/media/USB/Music/Late.mp3", "ts=6\n1 loading 6 Late.mp3\n", "ts=7\n1 loading 7 Next.mp3\n");
+    assert(nice_seen.at_once == -5 && nice_seen.later == 10);
+    // Nobody writes what the decks do (the service is not there), or it is no such file: as Engine does it.
+    nice_song("/media/USB/Music/New One.mp3", NULL, NULL);
+    assert(nice_seen.at_once == -5 && nice_seen.later == -5);
+    nice_song("/media/USB/Music/New One.mp3", "garbage\n", NULL);
+    assert(nice_seen.at_once == -5);
+    // Between two songs nothing is watched and nothing changed; one watch serves them all.
+    write_ds("ts=8\n1 loading 8 Next.mp3\n");
+    usleep(3 * OA_PRIORITY_MS * 1000);
+    assert(getpriority(PRIO_PROCESS, 0) == -5);
+    assert(tasks_now() == threads + 1);
+
+    oa_orig = was;
+    __atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
+    pthread_join(helper, NULL);
+    unlink(deck_state_file);
+    deck_state_file[0] = 0;
+    setpriority(PRIO_PROCESS, 0, 0);
+    puts("analysis priority: the song on a deck at Engine's own nice -5, everything else in the background: PASS");
+}
+
+// --- a drive that is being ejected while its song is analysed (discussion 554)
+static struct { int tries, stopped_ms, tries_then; } eject_seen;
+static char eject_file[96];
+
+static void eject_try(void) { // edisksd_hook.c: made anew at every try
+    int fd = open(eject_file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    assert(fd >= 0 && !close(fd));
+}
+
+static void eject_job(void *o, const struct oa_string *path, const uchar *prefs, int overview_size) {
+    (void)path, (void)prefs, (void)overview_size;
+    int left = eject_seen.tries, tries = 0;
+    eject_seen.stopped_ms = eject_seen.tries_then = -1;
+    for (int ms = 0; ms < 1800; ms += 10) {
+        if (ms % 400 == 50 && left) eject_try(), left--, tries++;
+        if (__atomic_load_n((uchar *)o + OA_STOP, __ATOMIC_ACQUIRE)) {
+            eject_seen.stopped_ms = ms, eject_seen.tries_then = tries;
+            return;
+        }
+        usleep(10000);
+    }
+}
+
+static int eject_song(const char *file, int tries) { // 1: the analysis was stopped
+    uint16_t text[512];
+    size_t n = strlen(file);
+    for (size_t i = 0; i <= n; i++) text[i] = (uchar)file[i];
+    struct oa_string path = {NULL, text, (ssize_t)n};
+    static uchar runner[512], prefs[16];
+    memset(runner, 0, sizeof runner);
+    eject_seen.tries = tries;
+    OA_ENTRY(runner, &path, prefs, 1024);
+    return eject_seen.stopped_ms >= 0;
+}
+
+static void test_an_eject_stops_a_long_analysis(void) {
+    write_setting("engine");
+    snprintf(eject_mark, sizeof eject_mark, "/tmp/test-ejecting-%d-%%016llx", (int)getpid());
+    snprintf(eject_file, sizeof eject_file, "/tmp/test-ejecting-%d-2531a9d305fa8897", (int)getpid()); // /media/REKORDBOX: pkg/prolink pins the same
+    oa_process_fn was = oa_orig;
+    oa_orig = eject_job;
+    assert(!eject_song("/media/REKORDBOX/Music/Long.mp3", 0)); // nobody ejects anything
+    eject_try();                                              // what an Eject that failed left behind
+    assert(!eject_song("/media/REKORDBOX/Music/Long.mp3", 0));
+    assert(!eject_song("/media/OTHER/Music/Long.mp3", 4)); // another drive goes
+    assert(!eject_song("/data/enginex/Long.mp3", 4));
+    usleep(4200 * 1000);
+    assert(!eject_song("/media/REKORDBOX/Music/Short.mp3", 2)); // it has some time to finish
+    // The next song of the same Eject has only what is left of it.
+    assert(eject_song("/media/REKORDBOX/Music/Long.mp3", 4) && eject_seen.tries_then <= 2);
+    usleep(4200 * 1000);
+    assert(eject_song("/media/REKORDBOX/Music/Long.mp3", 4) && eject_seen.tries_then >= 4); // another Eject counts from the start
+    oa_orig = was;
+    unlink(eject_file);
+    puts("a long analysis is stopped when its drive is being ejected: PASS");
 }
 
 int main(void) {
@@ -1207,6 +1358,22 @@ int main(void) {
         }
         assert(oa_settle_deadline("", 0, 1000) == 1000 + OA_LOADER_MS); // no header at all
     }
+    // Issue #460: oa_deck_loader_state must match extensionless stems and inMusicTempFiles
+    // <id>_<name> copies so deck-state gating never misses a live load and falls back to the 6s timer.
+    {
+        snprintf(deck_state_file, sizeof deck_state_file, "/tmp/test-deck-state-460-%d", (int)getpid());
+        long long lms = 0;
+        write_ds("ts=1000\n1 loaded 1000 f-124-180s\n");
+        assert(oa_deck_loader_state("/media/USB/Music/f-124-180s.wav", 900, 1050, &lms) == OA_LOADER_LOADED);
+        assert(lms == 1000);
+        write_ds("ts=1200\n2 loaded 1200 Track Name.mp3\n");
+        assert(oa_deck_loader_state("/data/inMusicTempFiles/42_Track Name.mp3", 1100, 1250, &lms) == OA_LOADER_LOADED);
+        assert(lms == 1200);
+        unlink(deck_state_file);
+        deck_state_file[0] = '\0';
+    }
+    test_analysis_priority();
+    test_an_eject_stops_a_long_analysis();
     puts("analysis takeover contract: PASS");
     return 0;
 }

@@ -90,6 +90,17 @@ Item {
         console.log("OVERLAP-PROBE   " + what)
         for (const k in info) console.log("OVERLAP-PROBE   " + k + "=" + info[k])
     }
+    // 1 when the values are numbers that rise (a word such as Off may stand among them), -1 when they fall, 0 for a list without an order.
+    function levels(values) {
+        const n = []
+        for (const v of values) {
+            const m = /(-?\d+(?:\.\d+)?)(?:\/(\d+))?/.exec(v)
+            if (m) n.push(m[2] ? m[1] / m[2] : Number(m[1]))
+        }
+        if (n.length < 3 || n.length < values.length - 1) return 0
+        if (n.every(function(x, i) { return i === 0 || x > n[i - 1] })) return 1
+        return n.every(function(x, i) { return i === 0 || x < n[i - 1] }) ? -1 : 0
+    }
     function check(win, where) {
         walkVisible(scopeOf(win), function(e) {
             if (e.objectName !== "Preferences_Entry" || !e.values || e.values.length === undefined) return
@@ -123,7 +134,20 @@ Item {
             // line below the label and does not have to clear it sideways.
             const below = label && Math.min.apply(null, parts.map(function(p) { return p.y })) >= box(label, win).y + box(label, win).h - 1
             console.log("OVERLAP-PROBE ROW " + e.text + " | " + (parts.some(function(p) { return p.name === "incButton" }) ? "spin box" : parts.length + " options")
-                        + (below ? " | stacked" : ""))
+                        + (below ? " | stacked" : "") + " | row " + Math.round(e.width) + " label " + Math.round(e.scLabelWidth || 0)
+                        + " need " + (e.scNeed || []).join(" "))
+            // A spin box: "+" takes the next value, so a list of sizes or levels runs up and stops at both ends (#519, #475), stock's rows too.
+            walkVisible(e, function(c) {
+                if (typeof c.wrap !== "boolean" || c.from === undefined || c.to === undefined) return
+                const values = []
+                for (let i = 0; i < e.values.length; i++) values.push(String(e.values[i]))
+                const order = levels(values)
+                console.log("OVERLAP-PROBE SPIN " + e.text + " | wrap=" + c.wrap + " order=" + order + " n=" + values.length
+                            + " buttons=" + Math.round(e.scCompactRowWidth) + " of " + Math.round(e.scAvailWidth))
+                for (let i = 0; i < values.length; i += 8) console.log("OVERLAP-PROBE   " + values.slice(i, i + 8).join(", "))
+                if (order < 0) fail(where, e.text, "+ takes a smaller value", { first: values[0], last: values[values.length - 1] })
+                else if (order > 0 && c.wrap) fail(where, e.text, "a list of levels jumps from one end to the other", { first: values[0], last: values[values.length - 1] })
+            })
             parts.sort(function(a, b) { return a.x - b.x })
             if (!below && parts[0].x < labelRight + 2)
                 fail(where, e.text, "options cover the label", { labelRight: Math.round(labelRight), optionsLeft: Math.round(parts[0].x), first: parts[0].name })

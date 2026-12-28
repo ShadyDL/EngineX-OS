@@ -14,6 +14,7 @@ Messages (little-endian), one per record; the deck child forwards them unchanged
 A custom worker can use EngineEncoder the same way serve() in worker.py does.
 """
 import struct
+import warnings
 
 import numpy as np
 
@@ -111,7 +112,9 @@ class EngineEncoder:
         ctx.time_base = Fraction(1, self.rate)
         ctx.flags |= av.codec.context.Flags.global_header
         ctx.options = dict(ENGINE_OPTIONS)
-        ctx.open()
+        with warnings.catch_warnings():  # a newer FFmpeg has no switch for two tools that are off here, and has lost the tools as well
+            warnings.simplefilter('ignore')
+            ctx.open()
         if ctx.frame_size != FRAME:
             raise RuntimeError('encoder frame size %d' % ctx.frame_size)
         order = PCE_ORDERS.get(pce_elements(bytes(ctx.extradata)))

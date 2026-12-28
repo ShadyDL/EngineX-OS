@@ -19,10 +19,13 @@ import subprocess
 import sys
 
 import numpy as np
-import matplotlib
 
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
+try:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+except ImportError:   # the measuring functions work without it (test_measure.py); main() draws and needs it
+    plt = None
 
 RATES = [44100, 48000, 88200, 96000]
 PAIRS = [(a, b) for a in RATES for b in RATES if a != b]
@@ -47,12 +50,14 @@ def style(name):
     """Min-phase variants share their linear twin's magnitude: draw them dashed so both stay visible."""
     return "--" if name.startswith("minphase") else "-"
 
-plt.rcParams.update({
-    "figure.dpi": 110, "savefig.dpi": 110, "font.size": 9,
-    "axes.edgecolor": MUTED, "axes.labelcolor": TEXT, "xtick.color": MUTED, "ytick.color": MUTED,
-    "axes.grid": True, "grid.color": GRID, "grid.linewidth": 0.6, "axes.spines.top": False,
-    "axes.spines.right": False, "legend.frameon": False, "lines.linewidth": 1.4,
-})
+
+if plt:
+    plt.rcParams.update({
+        "figure.dpi": 110, "savefig.dpi": 110, "font.size": 9,
+        "axes.edgecolor": MUTED, "axes.labelcolor": TEXT, "xtick.color": MUTED, "ytick.color": MUTED,
+        "axes.grid": True, "grid.color": GRID, "grid.linewidth": 0.6, "axes.spines.top": False,
+        "axes.spines.right": False, "legend.frameon": False, "lines.linewidth": 1.4,
+    })
 
 
 def khz(r):
@@ -251,6 +256,8 @@ def main():
     ap.add_argument("--bench-host", default="this machine")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+    if plt is None:
+        ap.error("matplotlib is needed to draw the report")
     os.makedirs(args.out, exist_ok=True)
     conv = Converter(os.path.abspath(args.cli))
     results = {"methods": [m[0] for m in METHODS], "pairs": {}}

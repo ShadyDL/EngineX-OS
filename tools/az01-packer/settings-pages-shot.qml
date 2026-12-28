@@ -39,7 +39,8 @@ Item {
             })
             try { PlanckGUI.views.controlCenter.openTab(@CCTAB@) } catch (e) {}
             probe.setProps(win)
-            if (!probe.switched) {
+            if (!probe.switched && !@TABS@.length) { if (PlanckGUI.views.controlCenter.dragPosition >= 1) probe.switched = probe.tick } // a page without sub-tabs
+            else if (!probe.switched) {
                 probe.walk(win, function(o) {
                     if (probe.switched || o.objectName !== "ControlCenter_SubTabBar" || !o.visible) return
                     const tv = o.parent

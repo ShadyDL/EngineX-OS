@@ -125,8 +125,37 @@ func TestOnDemandMatchesBuildTrackByteForByte(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildTrack: %v", err)
 	}
-	wantRBXA1 := rbstate.EncodePerf(wantStaged.Perf)
-	wantWrittenNoMain := writtenDigestIgnoringMainCueTail(wantStaged.Perf.Beats, wantStaged.Perf.QuickCues, wantStaged.Perf.Loops)
+	// Direct-read deliberately keeps source beat anchors. Build the synchronous
+	// expectation from the same ANLZ files and audio facts without Rules 9 fitting.
+	merged := &rekordbox.Analysis{}
+	for _, sig := range src.Sig.ANLZ {
+		data, rerr := os.ReadFile(resolver.FullPath(sig.Rel))
+		if rerr != nil {
+			t.Fatalf("read ANLZ %s: %v", sig.Rel, rerr)
+		}
+		part, rerr := rekordbox.ParseAnalysis(data)
+		if rerr != nil {
+			t.Fatalf("parse ANLZ %s: %v", sig.Rel, rerr)
+		}
+		merged.Merge(part)
+	}
+	merged.Merge(&rekordbox.Analysis{Cues: expTrack.Cues})
+	directTrack := expTrack
+	directTrack.SampleRate = wantStaged.Facts.SampleRate
+	directTrack.SampleCount = wantStaged.Facts.SampleCount
+	directTrack.Duration = wantStaged.Facts.Duration
+	directTrack.StartOffsetSamples = wantStaged.Facts.StartOffsetSamples
+	directPerf, err := enginedb.EncodePerformanceOnDemand(directTrack, merged)
+	if err != nil {
+		t.Fatalf("EncodePerformanceOnDemand: %v", err)
+	}
+	wantRBXA1 := rbstate.EncodePerf(rbstate.Perf{
+		TrackData: directPerf.TrackData, Overview: directPerf.Overview, Beats: directPerf.Beats,
+		QuickCues: directPerf.QuickCues, Loops: directPerf.Loops,
+		ActiveLoops: directPerf.ActiveLoops, Complete: directPerf.Complete,
+	})
+	wantWritten := enginedb.WrittenDigest(directPerf.Beats, directPerf.QuickCues, directPerf.Loops)
+	wantWrittenNoMain := writtenDigestIgnoringMainCueTail(directPerf.Beats, directPerf.QuickCues, directPerf.Loops)
 
 	engineKey := -1
 	if k, ok := enginedb.EngineKey(expTrack.Key).(int); ok {
@@ -152,11 +181,11 @@ func TestOnDemandMatchesBuildTrackByteForByte(t *testing.T) {
 	if got.Key != tr.Key || got.RowHash != tr.Row || got.Rules != rbstate.Rules {
 		t.Fatalf("metadata mismatch: got key=%q row=%q rules=%d, want %q %q %d", got.Key, got.RowHash, got.Rules, tr.Key, tr.Row, rbstate.Rules)
 	}
-	if got.ActiveLoops != wantStaged.Perf.ActiveLoops {
-		t.Fatalf("ActiveLoops=%d, want %d", got.ActiveLoops, wantStaged.Perf.ActiveLoops)
+	if got.ActiveLoops != directPerf.ActiveLoops {
+		t.Fatalf("ActiveLoops=%d, want %d", got.ActiveLoops, directPerf.ActiveLoops)
 	}
-	if !bytes.Equal(got.Written, wantStaged.Digest) {
-		t.Fatalf("Written digest mismatch: got %x, want %x", got.Written, wantStaged.Digest)
+	if !bytes.Equal(got.Written, wantWritten) {
+		t.Fatalf("Written digest mismatch: got %x, want %x", got.Written, wantWritten)
 	}
 	if !bytes.Equal(got.WrittenNoMain, wantWrittenNoMain) {
 		t.Fatalf("WrittenNoMain mismatch: got %x, want %x", got.WrittenNoMain, wantWrittenNoMain)
@@ -555,7 +584,32 @@ func TestOnDemandSymlinkRootConfinementMetadataKeyMemoryLoopsAndAACSBR(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantAACBytes := rbstate.EncodePerf(wantAAC.Perf)
+	// The direct-read path intentionally keeps source beat anchors. BuildTrack's
+	// Rules 9 conversion is background-only, so form the synchronous expectation
+	// with the same facts and merged ANLZ source without reconversion.
+	mergedAAC := &rekordbox.Analysis{}
+	for _, suffix := range []string{".DAT", ".EXT", ".2EX"} {
+		anlz := strings.TrimSuffix(expTrack.AnalysisPath, filepath.Ext(expTrack.AnalysisPath)) + suffix
+		part, rerr := rekordbox.ReadAnalysis(aacResv.FullPath(anlz))
+		if rerr == nil {
+			mergedAAC.Merge(part)
+		}
+	}
+	mergedAAC.Merge(&rekordbox.Analysis{Cues: expTrack.Cues})
+	directTrack := expTrack
+	directTrack.SampleRate = wantAAC.Facts.SampleRate
+	directTrack.SampleCount = wantAAC.Facts.SampleCount
+	directTrack.Duration = wantAAC.Facts.Duration
+	directTrack.StartOffsetSamples = wantAAC.Facts.StartOffsetSamples
+	directPerf, err := enginedb.EncodePerformanceOnDemand(directTrack, mergedAAC)
+	if err != nil {
+		t.Fatalf("EncodePerformanceOnDemand AAC SBR: %v", err)
+	}
+	wantAACBytes := rbstate.EncodePerf(rbstate.Perf{
+		TrackData: directPerf.TrackData, Overview: directPerf.Overview, Beats: directPerf.Beats,
+		QuickCues: directPerf.QuickCues, Loops: directPerf.Loops,
+		ActiveLoops: directPerf.ActiveLoops, Complete: directPerf.Complete,
+	})
 	ek := -1
 	if k, ok := enginedb.EngineKey(expTrack.Key).(int); ok {
 		ek = k

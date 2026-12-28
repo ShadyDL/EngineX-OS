@@ -174,3 +174,22 @@ func TestKeyAccuracyFloor(t *testing.T) {
 		t.Errorf("composition 3 (turnarounds): %.1f%% exact, floor 85%%", 100*v3)
 	}
 }
+
+// Several tracks at once, as the library analysis runs them: the test above does this over all keys, but the suite
+// runner builds it without race detection.
+func TestKeyDetectionOfSeveralTracksAtOnce(t *testing.T) {
+	keys := generatedKeys()
+	done := make(chan error, 4)
+	for w := 0; w < 4; w++ {
+		go func(k generatedKey) {
+			l, r := testaudio.Key(k.tonic, k.minor, k.variant, referenceKeySeconds/4)
+			_, _, err := detectedKeyDefault(l, r)
+			done <- err
+		}(keys[w*len(keys)/4])
+	}
+	for w := 0; w < 4; w++ {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+}

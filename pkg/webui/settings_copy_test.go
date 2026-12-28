@@ -112,6 +112,21 @@ func TestSettingsCopyStemsTargetModes(t *testing.T) {
 	}
 }
 
+// The output resampler (#464). 48 kHz Direct is not sent to anybody, and the deck's own undo still brings it back.
+func TestSettingsCopySrcMode(t *testing.T) {
+	for _, mode := range []string{"sinc", "cubic", "direct"} {
+		v := uiSettings{SrcMode: mode}
+		if sent, own := string(copyUIForOthers(v)["srcMode"]), string(copyUIExport(v)["srcMode"]); own != `"`+mode+`"` || (sent != own) != (mode == "direct") {
+			t.Errorf("%s: sent %s, kept for undo %s", mode, sent, own)
+		}
+	}
+	before := map[string]json.RawMessage{"srcMode": copyUIExport(uiSettings{SrcMode: "direct"})["srcMode"]}
+	got, _, err := copyUIMerge(uiSettings{SrcMode: "cubic"}, before, "SC5000")
+	if err != nil || got.SrcMode != "direct" {
+		t.Errorf("undo: %q %v", got.SrcMode, err)
+	}
+}
+
 func TestSettingsCopySnapshotRestoresBytesModeAndAbsence(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "settings.conf")
 	original := []byte("# preserve comments and ordering\r\nfour_deck_role=24\r\nwaveform=denon\nunknown_local_key=keep\n\n")
@@ -212,6 +227,27 @@ func TestSettingsCopyDeckBarRollPadModeAndFx(t *testing.T) {
 	} {
 		if _, _, err := copyUIMerge(s.loadUI(), map[string]json.RawMessage{tc.key: json.RawMessage(tc.value)}, "SC5000"); err == nil {
 			t.Errorf("accepted %s=%s", tc.key, tc.value)
+		}
+	}
+}
+
+// Track Gain on Load travels in a settings copy and is validated like the POST.
+func TestSettingsCopyTrackGain(t *testing.T) {
+	s := New(Config{UIDir: t.TempDir(), StateDir: t.TempDir()}, nil)
+	defer s.Close()
+	source := s.loadUI()
+	source.TrackGain = "-6"
+	payload := copyUIExport(source)
+	if !copyUIAllowed("trackGain") || string(payload["trackGain"]) != `"-6"` {
+		t.Fatalf("trackGain not exported: %v", payload["trackGain"])
+	}
+	got, skipped, err := copyUIMerge(s.loadUI(), payload, "SCLIVE4")
+	if err != nil || got.TrackGain != "-6" || slices.Contains(skipped, "trackGain") {
+		t.Fatalf("merge: %q skipped=%v err=%v", got.TrackGain, skipped, err)
+	}
+	for _, bad := range []string{`"3"`, `"-9"`, `"Off"`, `-3`, `null`, `""`} {
+		if _, _, err := copyUIMerge(s.loadUI(), map[string]json.RawMessage{"trackGain": json.RawMessage(bad)}, "SCLIVE4"); err == nil {
+			t.Errorf("accepted trackGain=%s", bad)
 		}
 	}
 }

@@ -144,6 +144,9 @@ func (s *Server) serveAnalyzerDeckState(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if s.tidal != nil {
+		s.tidal.loadRows.ui.Store(true) // the UI pack that tells this tells the rows too
+	}
 	s.analyzerMu.Lock()
 	svc := s.analyzer
 	s.analyzerMu.Unlock()

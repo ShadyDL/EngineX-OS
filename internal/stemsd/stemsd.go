@@ -54,6 +54,9 @@ func Main() {
 	engineBin := flag.String("engine-stems-bin", cmp.Or(os.Getenv("ENGINEX_ENGINE_STEMS_BIN"), os.Getenv("ENGINEX_STEMS_OFFICIAL_BIN"), os.Getenv("ENGINEX_NATIVE_STEMS_BIN")), "official stems-processor binary or directory")
 	sessions := flag.Int("sessions", 1, "concurrent Stems sessions")
 	announce := flag.Bool("lan-announce", true, "answer LAN discovery probes on UDP 17891 (never when listening on loopback)")
+	highQuality := flag.Bool("high-quality", true, "offer the High Stems quality (htdemucs_ft) when its weights are installed on this computer")
+	wholeSongs := flag.Bool("songs", true, "make the Stems of whole songs that decks hand out from a list to all computers (needs drive_stems.py beside the worker)")
+	tunnel := flag.String("tunnel", "", "also serve units that are somewhere else, through a Cloudflare Quick Tunnel with a password; the value is the folder for the password and Cloudflare's program")
 	minFree := flag.Int("min-free-mb", -1, "free memory a render needs to start, in MB (default off on macOS; 2048 for htdemucs and 512 for hpss on other OSes; 0: off)")
 	flag.Parse()
 	set := map[string]bool{}
@@ -78,6 +81,28 @@ func Main() {
 	}
 	b := &stems.Backend{Secret: secret, Worker: args, Slot: make(chan struct{}, max(1, *sessions)), Log: os.Stderr, Name: name,
 		MinFree: minFreeBytes(*minFree, name, runtime.GOOS)}
+	if name == stems.Neural {
+		b.Qualities = []string{stems.QualityStandard}
+		if *highQuality {
+			probe, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			b.Qualities = probeQualities(probe, args[0], *worker)
+			cancel()
+		}
+		fmt.Fprintln(os.Stderr, "Stems quality offered:", strings.Join(b.Qualities, ", "))
+		if *wholeSongs {
+			probe, cancel := context.WithTimeout(context.Background(), time.Minute)
+			if cmd, why := songMaker(probe, args[0], *worker); cmd != nil {
+				b.OfferSongs(cmd)
+				fmt.Fprintf(os.Stderr, "Makes whole songs from a deck's list, %d at once, together with the other computers of the network\n", b.SongAbility().AtOnce)
+			} else {
+				fmt.Fprintln(os.Stderr, "Whole songs from a deck's list are not made here:", why)
+			}
+			cancel()
+		}
+	}
+	noSleep := newAwake(os.Stderr)
+	defer noSleep.close()
+	b.Working = noSleep.working
 	server := &http.Server{Addr: *listen, Handler: &segmentLog{next: b, out: os.Stderr}, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -87,6 +112,9 @@ func Main() {
 		p, _ := strconv.Atoi(port)
 		device, _ := os.Hostname()
 		beacon := stems.Beacon{Port: p, Backend: name, Hostname: device}
+		if a := b.SongAbility(); a != nil {
+			beacon.Songs, beacon.SongsAtOnce, beacon.Qualities = a.Protocol, a.AtOnce, a.Qualities
+		}
 		if pc, err := net.ListenPacket("udp4", fmt.Sprintf(":%d", stems.DiscoveryPort)); err != nil {
 			fmt.Fprintln(os.Stderr, "enginex-stemsd: LAN discovery off:", err)
 		} else {
@@ -99,6 +127,11 @@ func Main() {
 		} else {
 			go stems.Announce(ctx, mc, beacon)
 			fmt.Fprintln(os.Stderr, "answering mDNS for _enginex-stems._tcp.local.")
+		}
+	}
+	if *tunnel != "" {
+		if err := openTunnel(ctx, *tunnel, b, os.Stderr, sayTunnel(os.Stderr)); err != nil {
+			fmt.Fprintln(os.Stderr, "EngineX OS: no tunnel, only the units in this network are served:", err)
 		}
 	}
 	shutdownDone := make(chan struct{})
@@ -210,6 +243,45 @@ func probeBackendWithBin(ctx context.Context, python, worker, backend, engineBin
 	cmd.Stderr = &errBuf
 	err := cmd.Run()
 	return strings.TrimSpace(outBuf.String()), strings.TrimSpace(errBuf.String()), err
+}
+
+// probeQualities asks worker.py which Stems qualities it can render now (#507): "standard" or "standard,high", high
+// only when the htdemucs_ft weights load from this computer alone (the probe never downloads). An older worker.py has
+// no --print-qualities and fails, and so does a probe that runs out of time: Standard only.
+func probeQualities(ctx context.Context, python, worker string) []string {
+	cmd := exec.CommandContext(ctx, python, worker, "--backend", stems.Neural, "--print-qualities")
+	var out, errBuf bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errBuf
+	qs := []string{stems.QualityStandard}
+	if err := cmd.Run(); err != nil {
+		return qs
+	}
+	for _, q := range strings.Split(lastLine(out.String()), ",") {
+		if strings.TrimSpace(q) == stems.QualityHigh {
+			qs = append(qs, stems.QualityHigh)
+			break
+		}
+	}
+	if len(qs) == 1 {
+		if why := lastLine(errBuf.String()); why != "" {
+			fmt.Fprintln(os.Stderr, "High Stems quality not offered:", why)
+		}
+	}
+	return qs
+}
+
+// songMaker is the command that makes whole songs (#548): drive_stems.py beside the worker, when it says that everything it needs is here. An older one, or
+// a server that was set up without it, does not know the question.
+func songMaker(ctx context.Context, python, worker string) (cmd []string, why string) {
+	program := filepath.Join(filepath.Dir(worker), "drive_stems.py")
+	if _, err := os.Stat(program); err != nil {
+		return nil, "drive_stems.py is not there"
+	}
+	out, err := exec.CommandContext(ctx, python, program, "--songs-check").CombinedOutput()
+	if err != nil {
+		return nil, cmp.Or(lastLine(string(out)), err.Error())
+	}
+	return []string{python, "-u", program, "--songs"}, ""
 }
 
 func lastLine(s string) string {

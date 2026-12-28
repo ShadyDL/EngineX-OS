@@ -310,6 +310,18 @@ func parseSQLiteCue(r sqlRecordLike) (Cue, bool) {
 	if !ok || kind < 0 || kind > 8 {
 		return Cue{}, false
 	}
+	activeVal, _ := r.sint("isActiveLoop", "is_active_loop", "active_loop")
+	numVal, _ := r.sint("beatLoopNumerator", "beat_loop_numerator")
+	denVal, _ := r.sint("beatLoopDenominator", "beat_loop_denominator")
+	var loopNum, loopDen uint16
+	if numVal > 0 && numVal <= math.MaxUint16 {
+		loopNum = uint16(numVal)
+	}
+	if denVal > 0 && denVal <= math.MaxUint16 {
+		loopDen = uint16(denVal)
+	}
+	markedLoop := activeVal > 0 || (loopNum != 0 && loopDen != 0)
+
 	var timeMS, endMS uint32
 	var loop bool
 	if inUsec, hasUsec := r.sint("inUsec", "in_usec"); hasUsec {
@@ -323,7 +335,10 @@ func parseSQLiteCue(r sqlRecordLike) (Cue, bool) {
 		timeMS = uint32(inMS)
 		if outUsec, hasOut := r.sint("outUsec", "out_usec"); hasOut && outUsec > 0 && !isUnsetCueTime(outUsec) && outUsec > inUsec && outUsec <= math.MaxInt64-500 {
 			outMS := (outUsec + 500) / 1000
-			if outMS <= math.MaxUint32 {
+			// Test the original duration, not the rounded positions: a dummy
+			// endpoint near the rounding boundary can otherwise turn a hot cue
+			// into a 1 ms loop. Explicit loop metadata still preserves it.
+			if outMS <= math.MaxUint32 && (outUsec-inUsec >= 1000 || markedLoop) {
 				endMS = uint32(outMS)
 				if endMS <= timeMS {
 					if timeMS < math.MaxUint32 {
@@ -348,17 +363,6 @@ func parseSQLiteCue(r sqlRecordLike) (Cue, bool) {
 		}
 	} else {
 		return Cue{}, false
-	}
-
-	activeVal, _ := r.sint("isActiveLoop", "is_active_loop", "active_loop")
-	numVal, _ := r.sint("beatLoopNumerator", "beat_loop_numerator")
-	denVal, _ := r.sint("beatLoopDenominator", "beat_loop_denominator")
-	var loopNum, loopDen uint16
-	if numVal > 0 && numVal <= math.MaxUint16 {
-		loopNum = uint16(numVal)
-	}
-	if denVal > 0 && denVal <= math.MaxUint16 {
-		loopDen = uint16(denVal)
 	}
 
 	c := Cue{

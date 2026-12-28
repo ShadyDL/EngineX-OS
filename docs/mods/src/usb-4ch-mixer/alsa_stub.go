@@ -2,7 +2,10 @@
 
 package usb4ch
 
-import "errors"
+import (
+	"errors"
+	"sync/atomic"
+)
 
 const (
 	sndPcmFormatS16LE   = 2
@@ -55,10 +58,10 @@ func (s *PCMStream) Format() int       { return sndPcmFormatS24_3LE }
 func (s *PCMStream) Channels() int     { return 8 }
 func (s *PCMStream) Xruns() uint64     { return 0 }
 func (s *PCMStream) Close() error      { return nil }
-func (s *PCMStream) WriteFrames(buf []byte, frames int, stop <-chan struct{}) (int, error) {
+func (s *PCMStream) WriteFrames(buf []byte, frames int, stop *atomic.Bool) (int, error) {
 	return 0, errors.New("ALSA PCM requires Linux")
 }
-func (s *PCMStream) ReadFrames(buf []byte, frames int, stop <-chan struct{}) (int, error) {
+func (s *PCMStream) ReadFrames(buf []byte, frames int, stop *atomic.Bool) (int, error) {
 	return 0, errors.New("ALSA PCM requires Linux")
 }
 func DiscoverUSBDevices() []PCMDevice { return nil }

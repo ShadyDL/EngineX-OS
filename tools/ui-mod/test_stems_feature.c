@@ -537,8 +537,10 @@ static void test_config(void) {
             expected[0x2b8] = 1; // gen1 only: hasStemsProcessorFactoryInstalled
         expected[0x54] = 1; // #152: Config.audio.hasStemsLevel
         expected[3] = 1; // Config.audio.hasBluetoothOutput: Engine's own A2DP source
-        if (config[0x12e])
+        if (config[0x12e]) {
+            expected[0x12d] = 0; // NH Mixstream clears the board-only Touch FX limit.
             expected[0xe1] = expected[0x19c] = expected[0x19d] = expected[0x4fd] = 1; // #166; retain hasNHFx
+        }
         *(uint32_t *)(expected + build->config_zoom) = 30; // #77
         uint32_t out[3];
         invoke_config(config, (void *)(uintptr_t)config_jump[1], out);
@@ -609,6 +611,70 @@ static void test_config(void) {
         four_deck_settings = UI_ROOT "/settings.conf";
         prepare_config((uintptr_t)image, page);
         puts("4-deck layout unlock: players only: PASS");
+        // #464: src_mode=direct leaves the 48->96 kHz stage out on a player: Engine's own config values, and the one branch that
+        // kept the rate from the sound card. Both or neither, and on the players only.
+        char src_conf[] = "/tmp/src-mode-XXXXXX", src_board[] = "/tmp/src-board-XXXXXX";
+        int sfd = mkstemp(src_conf), sbfd = mkstemp(src_board);
+        assert(sfd >= 0 && sbfd >= 0);
+        close(sfd); close(sbfd);
+        const char *saved_conf = stagelinq_timeout_conf, *saved_board = product_code_path;
+        stagelinq_timeout_conf = src_conf;
+        product_code_path = src_board;
+        char *big = mmap(NULL, 0x1800000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        assert(big != MAP_FAILED);
+        memcpy(big + (build->config_site + 8), &resume, 4);
+        *(uint32_t *)(big + build->config_r2) = 123;
+        *(uint32_t *)(big + build->config_r3) = 456;
+        assert(!mprotect(big + build->config_site / page * page, page, PROT_READ | PROT_EXEC));
+        __builtin___clear_cache(big + build->config_site / page * page, big + (build->config_site / page + 1) * page);
+        const struct { const char *board, *mode; uint32_t site; int direct; } src[] = {
+            {"JP07", "direct", SC_SRC_SAME_RATE_STOCK, 1}, {"JP08", "direct", SC_SRC_SAME_RATE_STOCK, 1},
+            {"JP13", "direct", SC_SRC_SAME_RATE_STOCK, 1}, {"JP14", "direct", SC_SRC_SAME_RATE_NEVER, 1},
+            {"JP07", "direct", 0xe1550001u, 0}, // not the code we know: Engine stays as it is, never half changed
+            {"JP07", "sinc", SC_SRC_SAME_RATE_STOCK, 0}, {"JP07", "cubic", SC_SRC_SAME_RATE_STOCK, 0},
+            {"JC11", "direct", SC_SRC_SAME_RATE_STOCK, 0}, {"JP11", "direct", SC_SRC_SAME_RATE_STOCK, 0}, {"NH08", "direct", SC_SRC_SAME_RATE_STOCK, 0}};
+        for (size_t i = 0; i < sizeof src / sizeof *src; i++) {
+            FILE *f = fopen(src_conf, "w");
+            assert(f && fprintf(f, "lang=en\nsrc_mode=%s\n", src[i].mode) > 0 && !fclose(f));
+            f = fopen(src_board, "w");
+            assert(f && fputs(src[i].board, f) >= 0 && !fclose(f));
+            *(uint32_t *)(big + SC_SRC_OFF_SAME_RATE) = src[i].site;
+            prepare_src_mode();
+            prepare_config((uintptr_t)big, page);
+            assert(src_direct == src[i].direct); // what apply_engine_edits goes by
+            uchar config[0x600];
+            memset(config, 0, sizeof config);
+            *(uint32_t *)(config + 0x84) = 0x11111111;
+            *(uint32_t *)(config + 0x88) = 450;     // audio.bufferSize
+            *(uint32_t *)(config + 0x8c) = 0x22222222;
+            *(uint32_t *)(config + 0x98) = 48000;   // audio.sampleRate
+            *(uint32_t *)(config + 0x9c) = 96000;   // audio.upsamplingRate
+            *(uint32_t *)(config + 0xa0) = 0x33333333;
+            uint32_t out[3];
+            invoke_config(config, (void *)(uintptr_t)config_jump[1], out);
+            assert(*(uint32_t *)(config + 0x88) == (src[i].direct ? 256u : 450u));
+            assert(*(uint32_t *)(config + 0x9c) == (src[i].direct ? 0u : 96000u));
+            assert(*(uint32_t *)(config + 0x98) == 48000 && *(uint32_t *)(config + 0x84) == 0x11111111 &&
+                   *(uint32_t *)(config + 0x8c) == 0x22222222 && *(uint32_t *)(config + 0xa0) == 0x33333333);
+            assert(out[0] == (uintptr_t)config && out[1] == 123 && out[2] == 456); // getConfig's own literals survive the stub
+        }
+        int listed = 0;
+        for (unsigned i = 0; i < build->edit_count; i++) {
+            const struct engine_edit *e = &build->edits[i];
+            if (e->group != EDIT_SRC_DIRECT) continue;
+            const uint32_t stock = SC_SRC_SAME_RATE_STOCK, never = SC_SRC_SAME_RATE_NEVER;
+            assert(e->offset == SC_SRC_OFF_SAME_RATE && e->size == 4 && !memcmp(e->expected, &stock, 4) && !memcmp(e->replacement, &never, 4));
+            listed++;
+        }
+        assert(listed == 1);
+        munmap(big, 0x1800000);
+        unlink(src_conf);
+        unlink(src_board);
+        stagelinq_timeout_conf = saved_conf;
+        product_code_path = saved_board;
+        prepare_src_mode();
+        prepare_config((uintptr_t)image, page);
+        puts("48 kHz output without a resampler: players only, config and rate together or not at all: PASS");
     }
     munmap(image, 0x1700000);
     puts("Common config hook, six input layouts, literal/register replay: PASS");
@@ -1155,7 +1221,7 @@ static void test_patch_files(const char *filename) {
         assert(!memcmp(image + build->bt_send + 0xa8, ring_loads, sizeof ring_loads));
     }
     if (!strcmp(build->name, "5.4.0")) {
-        assert(build->edit_count == 34); // + Filter Reverb site (NH08)
+        assert(build->edit_count == 46); // + #583 layer colours for a mixer, its questions about the layers and its BeatInfo, + #360 Link clock order, + Filter Reverb site (NH08), -1 net #477 RO edits, +2 #391 jog nudge, +4 #464 SRC, +3 input-wait
         // #49: consoles (isConsole +0x23e != 0) skip SamplerOutput fallback; players have
         // isConsole == 0, and when four_deck_waveform=1 clears isPlayer (+0x23d),
         // the branch must still target Layer A / Layer B unconditionally.
@@ -1180,7 +1246,20 @@ static void test_patch_files(const char *filename) {
         }
         assert(sampler_patched);
     }
-    if (!strcmp(build->name, "5.4.0-sclive4")) assert(build->edit_count == 39); // + Filter Reverb site (NH08S / NH10)
+    if (!strcmp(build->name, "5.4.0-sclive4")) assert(build->edit_count == 42); // + #360 Link clock order, + Filter Reverb site (NH08S / NH10), -1 net #477 RO edits, +3 input-wait
+    // #477: verify read-only media hook prologues and Database::m_databaseRootPath (+0x54) offset in the real ELF.
+    assert(build->is_readonly_fn && build->db_is_readonly_fn && build->get_or_create_db_fn);
+    {
+        uint32_t w[2], add_root = 0;
+        memcpy(w, image + build->is_readonly_fn, sizeof w);
+        assert((w[0] & 0xfffff000u) == 0xe59f2000u && (w[1] & 0xfffff000u) == 0xe59f3000u);
+        memcpy(w, image + build->db_is_readonly_fn, sizeof w);
+        assert((w[0] & 0xfffff000u) == 0xe59f2000u && (w[1] & 0xfffff000u) == 0xe59f3000u);
+        memcpy(&add_root, image + build->db_is_readonly_fn + 0x48u, 4);
+        assert(add_root == 0xe2842054u); // add r2, r4, #0x54 (m_databaseRootPath)
+        memcpy(w, image + build->get_or_create_db_fn, sizeof w);
+        assert(w[0] == 0xe16d42f0u && w[1] == 0xe1a05000u);
+    }
     for (unsigned i = 0; i < DSP_HOOK_COUNT; i++) {
         size_t bytes;
         const void *expected = dsp_expected(i, &bytes);
@@ -1238,6 +1317,31 @@ static void test_patch_files(const char *filename) {
                     memcpy(&held, image + p->p_offset + slot - p->p_vaddr, 4);
             }
             assert(held == build->shadow_position_fn);
+        }
+    }
+    // shadow_line.h: the item's per-frame update, one slot before currentPosition in both vtables. Its stores and loads
+    // are where the hook reads the audio block: the drawn position at +0x28, from the block's fields at +0x38.. +0x78.
+    if (build->shadow_update_fn) {
+        assert(build->shadow_update_slot == build->shadow_vtable_slot - 4);
+        assert(!memcmp(image + build->shadow_update_fn, build->shadow_update_prefix, sizeof build->shadow_update_prefix));
+        const uint32_t vtables[] = {build->shadow_vtable_a, build->shadow_vtable_b};
+        for (unsigned v = 0; v < 2; v++) {
+            uint32_t slot = vtables[v] + build->shadow_update_slot, held = 0;
+            for (unsigned i = 0; i < info.dlpi_phnum; i++) {
+                const ElfW(Phdr) *p = &info.dlpi_phdr[i];
+                if (p->p_type == PT_LOAD && slot >= p->p_vaddr && slot + 4 <= p->p_vaddr + p->p_filesz)
+                    memcpy(&held, image + p->p_offset + slot - p->p_vaddr, 4);
+            }
+            assert(held == build->shadow_update_fn);
+        }
+        // vldr d16, [r5, #72] and vldr d17, [r5, #120] (length, start), vldr d18, [r5, #64] (end position),
+        // vldr d20, [r5, #56] (start position), vstr s14, [r5, #40] (drawn)
+        const uint32_t reads[] = {0xedd50b12, 0xedd51b1e, 0xedd52b10, 0xedd54b0e, 0xed857a0a};
+        const uint32_t *code = (const void *)(image + build->shadow_update_fn);
+        for (unsigned r = 0; r < sizeof reads / sizeof *reads; r++) {
+            unsigned found = 0;
+            for (unsigned i = 0; i < 0x350 / 4; i++) found += code[i] == reads[r];
+            assert(found);
         }
     }
     if (build->shadow_capture_site) {
@@ -1726,8 +1830,10 @@ static void test_stems_rendered_log(void) {
     assert(dfd >= 0 && !close(dfd));
     int zfd = open(badid, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     assert(zfd >= 0 && !close(zfd));
+    char missing[PATH_MAX];
+    assert(snprintf(missing, sizeof missing, "%s/nonexistent-stems-src", dir) > 0);
     errno = 0;
-    assert(rename("/nonexistent-stems-src", badid) == -1 && errno == ENOENT);
+    assert(rename(missing, badid) == -1 && errno == ENOENT);
 
     // Non-Engine processes and disabled HF_STEMS must not log.
     hook_test_engine = 0;
@@ -1853,6 +1959,7 @@ static void test_rec_stream(const char *filename) {
             prepare_aux((uintptr_t)image, page);
             prepare_config((uintptr_t)image, page);
             prepare_reverb_time((uintptr_t)image, page);
+            prepare_input_wait((uintptr_t)image, page);
             prepare_stems_feature((uintptr_t)image, page);
         }
         apply_engine_edits((uintptr_t)image, page);
@@ -1861,7 +1968,7 @@ static void test_rec_stream(const char *filename) {
             for (size_t i = 0; i < build->edit_count; i++)
                 applied += edit_state((uintptr_t)image, &build->edits[i]) == 2;
             unsigned want = !strcmp(build->name, "5.4.0-sclive4") ? (!strcmp(board, "JP21") ? 36 : 35) :
-                            (!strcmp(board, "NH08") ? 33 : (!strcmp(board, "JC11") ? 31 : 22));
+                            (!strcmp(board, "NH08") ? 33 : (!strcmp(board, "JC11") ? 34 : 22));
             assert(applied == want);
             assert(DSP_HOOK_COUNT == 21);
             printf("Default gate compatibility (%s): %u edits, %u DSP sites: PASS\n", board, applied, (unsigned)DSP_HOOK_COUNT);
@@ -1981,6 +2088,61 @@ static void test_instant_double_track_length(const char *filename) {
     printf("#336 S17 InstantDouble remote TrackLength (%s): toInt(-1) and <=0 guard skip missing/zero, keep positive mismatch, switchable: PASS\n", build->name);
 }
 
+static uint32_t image_word(const char *image, uint32_t at) {
+    uint32_t w;
+    memcpy(&w, image + at, sizeof w);
+    return w;
+}
+
+static void rows_no_decode(void *json, void *track, uintptr_t r2, uintptr_t r3) { (void)json; (void)track; (void)r2; (void)r3; }
+
+// A Pro DJ Link row's BPM and key, on every 32-bit Engine: its TIDAL row decoder is wrapped, and what is written then
+// goes where the same Engine's Beatport decoder puts a track's BPM and key.
+static void test_rekordbox_rows_site(const char *filename) {
+    size_t len, page = (size_t)sysconf(_SC_PAGESIZE);
+    char *image = rec_stream_image(filename, &len);
+    const int sclive = !strcmp(build->name, "5.4.0-sclive4");
+    const uint32_t entry = sclive ? 0x12b78e8 : 0x12a6a04, beatport = sclive ? 0x12045d0 : 0x11f4838;
+    _Static_assert(TRACK_COPYRIGHT == 700 && TRACK_BPM == 840 && TRACK_KEY == 848, "the instructions below name these offsets");
+    assert(image_word(image, beatport) == 0xe2852fd2u && image_word(image, beatport + 0x508) == 0xe2852fd2u); // add r2, r5 (track), #840
+    assert(image_word(image, beatport + 0x484) == 0xe2850e35u);                                              // add r0, r5, #848
+    int copyright = 0;
+    for (uint32_t at = entry; at < entry + 0xd00; at += 4) copyright += image_word(image, at) == 0xe2852fafu; // add r2, r5, #700
+    assert(copyright == 1);
+
+    tidal_track_decode = NULL;
+    install_rekordbox_rows((uintptr_t)image, page);
+    assert(tidal_track_decode);
+    assert(image_word(image, entry + 8) == 0xe51ff004u && image_word(image, entry + 12) == (uint32_t)(uintptr_t)rekordbox_track_decode);
+    const uint32_t *moved = (const uint32_t *)(uintptr_t)tidal_track_decode;
+    assert(moved[0] == 0xe16d42f4u && moved[1] == 0xe1cd81f0u && moved[2] == 0xe51ff004u && moved[3] == (uint32_t)(uintptr_t)image + entry + 16);
+    munmap(image, len);
+
+    for (int k = 0; k < 4; k++) { // another Engine's code: left alone
+        image = rec_stream_image(filename, &len);
+        image[entry + 4 * k] ^= 1;
+        const uint32_t was[2] = {image_word(image, entry + 8), image_word(image, entry + 12)};
+        tidal_track_decode = NULL;
+        install_rekordbox_rows((uintptr_t)image, page);
+        assert(!tidal_track_decode && image_word(image, entry + 8) == was[0] && image_word(image, entry + 12) == was[1]);
+        munmap(image, len);
+    }
+
+    _Alignas(8) char track[0x400] = {0};
+    const char *label = "rekordbox [126.5 BPM 6A]";
+    char *letter = track + TRACK_KEY + KEY_LETTER, *inside = letter + 8;
+    memcpy(track + TRACK_COPYRIGHT, &label, sizeof label);
+    memcpy(letter, &inside, sizeof inside);
+    tidal_track_decode = rows_no_decode;
+    rekordbox_track_decode(NULL, track, 0, 0);
+    tidal_track_decode = NULL;
+    double bpm;
+    memcpy(&bpm, track + TRACK_BPM, sizeof bpm);
+    assert(bpm == 126.5 && image_word(track, TRACK_KEY + KEY_KIND) == 5 && track[TRACK_KEY + KEY_SET] == 1);
+    assert(image_word(track, TRACK_KEY + KEY_NUMBER) == 6 && image_word(letter, 4) == 1 && !strcmp(inside, "A"));
+    printf("rekordbox row metadata (%s): Pro DJ Link rows get their BPM and key, a changed decoder is left alone: PASS\n", build->name);
+}
+
 static const char *analysis_filename(void *db, const char *name) {
     return sqlite3_db_filename(db, name);
 }
@@ -2044,6 +2206,12 @@ static void test_shadow_rgb_request(void) {
     assert(shadow_analysis_skipped(obj, prefs));
     f = fopen(settings, "w"); assert(f); fputs("scope=deezer\nwaveform=rgb\nremote_load=0\n", f); fclose(f);
     assert(!shadow_analysis_skipped(obj, prefs));
+    // The source sent its own RGB overview (placed for Engine by sc_shadow_rgb_place): nothing left to decode the track for.
+    char rgb[200];
+    snprintf(rgb, sizeof rgb, "%s" SC_SHADOW_RGB, audio);
+    f = fopen(rgb, "wb"); assert(f); fputs("stored overview", f); fclose(f);
+    assert(shadow_analysis_skipped(obj, prefs));
+    assert(!unlink(rgb));
     f = fopen(settings, "w"); assert(f); fputs("waveform=3band\n", f); fclose(f);
     track[0x31d] = 0;
     assert(!shadow_analysis_skipped(obj, prefs));
@@ -2322,7 +2490,11 @@ static void mock_qevent_dtor(void *ev) { (void)ev; }
 static int mock_qevent_reg(int hint) { (void)hint; return mock_aq_reg_type; }
 static void *mock_op_new(size_t n) { return malloc(n); }
 static const void *mock_aq_meta_orig(void *self) { (void)self; return NULL; }
-static void *mock_aq_dtor_orig(void *self) { mock_aq_orig_dtors++; return self; }
+static void *mock_aq_dtor_orig(void *self) {
+    shadow_analysis_queue_meta(self); // a disconnect or cast in there asks for the meta object: still ours, and too late to be kept
+    mock_aq_orig_dtors++;
+    return self;
+}
 static int mock_aq_event_orig(void *self, void *ev) { (void)self; (void)ev; mock_aq_orig_events++; return 0; }
 static void mock_aq_connect_orig(void *self, const void *sig) { (void)self; (void)sig; mock_aq_orig_connects++; }
 static void mock_aq_add_tracks(void *self, const struct sc_qlist_i64 *ids, int action) {
@@ -2453,6 +2625,10 @@ static void test_shadow_regrid_native(const char *build_name, const char *off, i
         assert(shadow_analysis_queue == NULL);
         assert(!shadow_regrid_handle_dgram(dgram, strlen(dgram)));
         assert(mock_aq_post_count == 1);
+        // A new queue at the same address is a new queue.
+        shadow_analysis_queue_connect(fake_aq, NULL);
+        assert(shadow_analysis_queue == fake_aq);
+        assert(shadow_analysis_queue_dtor_d0(fake_aq) == fake_aq && shadow_analysis_queue == NULL);
         assert(!unlink(marker) && !unlink(perf));
         if (shadow_regrid_sock_fd >= 0) { close(shadow_regrid_sock_fd); shadow_regrid_sock_fd = -1; }
         assert(!unlink(sock));
@@ -2480,6 +2656,31 @@ static void mock_ov_orig(void *obj, const void *qba) {
     (void)qba;
     if (mock_ov_orig_calls < 8) mock_ov_orig_objs[mock_ov_orig_calls] = obj;
     mock_ov_orig_calls++;
+}
+// Qt's queued slot call: kept until the "event loop" of the object's own thread runs; Qt drops it when the object goes first.
+static struct { void *obj; char bytes[SC_STREAM_OV_RAW_LEN]; ssize_t size; } mock_ov_queue[8];
+static int mock_ov_queued, mock_ov_type;
+static _Bool mock_ov_invoke(void *obj, const char *member, int how, int count, const void *const *args,
+                            const char *const *names, const void *const *types) {
+    assert(!strcmp(member, "onNewOverviewWaveChunk") && how == 2 && count == 2);
+    assert(!args[0] && !names[0] && !types[0] && !strcmp(names[1], "QByteArray") && types[1] == &mock_ov_type);
+    const struct oa_bytes *b = args[1];
+    assert(mock_ov_queued < 8 && b->size <= (ssize_t)sizeof mock_ov_queue[0].bytes);
+    mock_ov_queue[mock_ov_queued].obj = obj;
+    memcpy(mock_ov_queue[mock_ov_queued].bytes, b->ptr, (size_t)b->size);
+    mock_ov_queue[mock_ov_queued++].size = b->size;
+    return 1;
+}
+static void mock_ov_gone(void *obj) { // what ~QObject does to the calls that still wait
+    for (int i = 0; i < mock_ov_queued; i++) if (mock_ov_queue[i].obj == obj) mock_ov_queue[i].obj = NULL;
+}
+static void mock_ov_loop(void) {
+    int n = mock_ov_queued;
+    mock_ov_queued = 0;
+    for (int i = 0; i < n; i++) {
+        struct oa_bytes qba = {NULL, mock_ov_queue[i].bytes, mock_ov_queue[i].size};
+        if (mock_ov_queue[i].obj) stream_ov_on_overview(mock_ov_queue[i].obj, &qba);
+    }
 }
 static int mock_ltd_dtor_calls;
 static void *mock_ltd_dtor_orig(void *obj) { mock_ltd_dtor_calls++; return obj; }
@@ -2559,7 +2760,7 @@ static void test_stream_ov_live_replay_native(const char *build_name, const char
     shadow_op_new = mock_op_new;
     shadow_qobj_event_sym = (void *)(uintptr_t)mock_aq_event_orig;
     shadow_qobj_connect_sym = (void *)(uintptr_t)mock_aq_connect_orig;
-    int installed = install_stream_ov_replay(base, page);
+    int installed = stream_ov_replay_a32_impl(base, page);
     assert(installed == expect_enabled);
     assert(stream_ov_replay_enabled == expect_enabled);
     assert(shadow_regrid_enabled == 0);
@@ -2709,11 +2910,44 @@ static void test_stream_ov_live_replay_native(const char *build_name, const char
         fake_ltd[0x80 + 0x1c] = 55;
         stream_ov_mark_reset(fake_aq_ltd);
         mock_ov_orig_calls = 0;
+        stream_ov_invoke = mock_ov_invoke;
+        stream_ov_bytes_type = &mock_ov_type;
+        // The analysis queue's object lives on the queue's thread, the deck's on EMain, which deletes it when the DJ
+        // loads something else: the queue's call leaves every byte of the deck's object alone and hands the call to Qt.
+        unsigned char deck_before[sizeof fake_ltd];
+        memcpy(deck_before, fake_ltd, sizeof fake_ltd);
         stream_ov_on_overview(fake_aq_ltd, &full_qba);
-        assert(mock_ov_orig_calls == 2);
-        assert(mock_ov_orig_objs[0] == fake_aq_ltd && mock_ov_orig_objs[1] == fake_ltd);
-        assert(aq_vec[1] == aq_vec[0] && vec[1] == vec[0] && fake_ltd[0x80 + 0x1c] == 0);
+        assert(mock_ov_orig_calls == 1 && mock_ov_orig_objs[0] == fake_aq_ltd && aq_vec[1] == aq_vec[0]);
+        assert(!memcmp(deck_before, fake_ltd, sizeof fake_ltd));
+        assert(mock_ov_queued == 1 && mock_ov_queue[0].obj == fake_ltd);
+        mock_ov_loop();
+        assert(mock_ov_orig_calls == 2 && mock_ov_orig_objs[1] == fake_ltd && mock_ov_queued == 0);
+        assert(vec[1] == vec[0] && fake_ltd[0x80 + 0x1c] == 0);
         assert(!memcmp(fake_ltd + 0x130, replay_peaks, sizeof replay_peaks));
+        // A deck that let go of the track, or RGB chosen, before the call arrives: nothing is drawn over.
+        for (int gone = 0; gone < 2; gone++) {
+            stream_ov_mark_reset(fake_aq_ltd);
+            stream_ov_on_overview(fake_aq_ltd, &full_qba);
+            assert(mock_ov_queued == 1);
+            vec[1] = (uintptr_t)(dummy_bins + 48);
+            mock_ov_orig_calls = 0;
+            if (gone) analysis_file(settings, "waveform=rgb\n", 13); else fake_ltd[0xc8] = 0;
+            mock_ov_loop();
+            assert(mock_ov_orig_calls == 0 && vec[1] == (uintptr_t)(dummy_bins + 48));
+            if (gone) assert(!unlink(settings)); else fake_ltd[0xc8] = 1;
+        }
+        // A deck's object deleted while the call waits: its mark goes with it, and an object made at the same address
+        // for the same track is not taken for the old one.
+        stream_ov_mark_reset(fake_aq_ltd);
+        stream_ov_on_overview(fake_aq_ltd, &full_qba);
+        stream_ov_ltd_dtor_d1_original = mock_ltd_dtor_orig;
+        stream_ov_ltd_dtor_d1(fake_ltd);
+        mock_ov_gone(fake_ltd);
+        mock_ov_orig_calls = 0;
+        mock_ov_loop();
+        assert(mock_ov_orig_calls == 0);
+        for (unsigned i = 0; i < STREAM_OV_RESET_CAP; i++) assert(stream_ov_reset_ring[i].obj != fake_ltd);
+        stream_ov_capture_track_id(fake_ltd);
         // After destructor runs on live_obj, replay must NOT touch it again.
         stream_ov_ltd_dtor_d1_original = mock_ltd_dtor_orig;
         mock_ltd_dtor_calls = 0;
@@ -2722,7 +2956,7 @@ static void test_stream_ov_live_replay_native(const char *build_name, const char
         stream_ov_mark_reset(fake_aq_ltd);
         mock_ov_orig_calls = 0;
         stream_ov_on_overview(fake_aq_ltd, &full_qba);
-        assert(mock_ov_orig_calls == 1 && mock_ov_orig_objs[0] == fake_aq_ltd);
+        assert(mock_ov_orig_calls == 1 && mock_ov_orig_objs[0] == fake_aq_ltd && mock_ov_queued == 0);
 
         // Verify WaveformOverviewItem metacall hook redirects 0x98bf5c, keeps overviewWaveUpdated
         // connected (skips slot 11 disconnectFromTrackData), and sets m_trackChanged (+0x14) when
@@ -2744,6 +2978,23 @@ static void test_stream_ov_live_replay_native(const char *build_name, const char
         memcpy(fake_wov + 0xac, &uploaded, sizeof uploaded);
         stream_ov_wov_metacall(fake_wov, 0, 12, NULL);
         assert(mock_wov_mc_calls == 2 && mock_wov_mc_last_id == 12 && fake_wov[0x14] == 1);
+        // An analysis of a song whose overview is already there sends the same signal a thousand times: nothing to draw anew.
+        // The next overview that replaces one is drawn, on every item, once.
+        _Alignas(8) unsigned char other_wov[0xc0];
+        memcpy(other_wov, fake_wov, sizeof other_wov);
+        stream_ov_wov_metacall(other_wov, 0, 12, NULL);
+        fake_wov[0x14] = other_wov[0x14] = 0;
+        for (int i = 0; i < 1000; i++) stream_ov_wov_metacall(i % 2 ? fake_wov : other_wov, 0, 12, NULL);
+        assert(mock_wov_mc_calls == 1003 && fake_wov[0x14] == 0 && other_wov[0x14] == 0);
+        _Alignas(8) unsigned char replaced_ltd[0x100] = {0};
+        stream_ov_reset_vec(replaced_ltd);
+        stream_ov_wov_metacall(fake_wov, 0, 12, NULL);
+        stream_ov_wov_metacall(other_wov, 0, 12, NULL);
+        assert(fake_wov[0x14] == 1 && other_wov[0x14] == 1);
+        fake_wov[0x14] = 0;
+        stream_ov_wov_metacall(fake_wov, 0, 12, NULL);
+        assert(fake_wov[0x14] == 0);
+        mock_wov_mc_calls = 2;
         // RGB mode passes slot 11 through untouched.
         analysis_file(settings, "waveform=rgb\n", 13);
         stream_ov_wov_metacall(fake_wov, 0, 11, NULL);
@@ -2793,7 +3044,7 @@ static void test_stream_ov_swap_sclive4(void) {
     *(uint32_t *)(image + wov_mc_fn + 0x04) = 0xe16d41f4u;
     *(uint32_t *)(image + wov_mc_fn + 0xe8) = 0xea0001d1u;
     *(uint32_t *)(image + wov_mc_fn + 0xec) = 0xea0001ccu;
-    assert(install_stream_ov_replay(base, page) == 0);
+    assert(stream_ov_replay_a32_impl(base, page) == 0);
     assert(stream_ov_swap_enabled == 1 && stream_ov_replay_enabled == 0);
     // Stage 2 end-of-analysis 3099-byte swap resets progressive vector on 5.3.0-sclive4.
     const char *sha = "7e5595e4d16838776a7143b800e1e6c51ee22046";
@@ -3025,6 +3276,123 @@ static void test_oa_is_shadow_path_edge_cases(void) {
     printf("Shadow path choke-point edge cases (.., symlink, alt-root, cross-mount): PASS\n");
 }
 
+static int ro_test_orig_is_ro_val;
+static int ro_test_db_orig_calls;
+static int ro_test_get_or_create_calls;
+
+static int ro_test_statvfs(const char *path, struct statvfs *sv) {
+    memset(sv, 0, sizeof *sv);
+    if (!strcmp(path, "/media/RO_V34") || !strcmp(path, "/media/RO_V34/Engine Library")) {
+        sv->f_flag = ST_RDONLY;
+        return 0;
+    }
+    if (!strcmp(path, "/media/RO_NOEL") || !strcmp(path, "/")) { // "/" is mounted read-only on every deck (stock fstab)
+        sv->f_flag = ST_RDONLY;
+        return 0;
+    }
+    if (!strcmp(path, "/media/HFS_VIEW")) {
+        sv->f_flag = ST_RDONLY;
+        return 0;
+    }
+    if (!strcmp(path, "/media/HFS_VIEW/Engine Library") || !strcmp(path, "/media/RW_STICK") ||
+        !strcmp(path, "/media/RW_STICK/Engine Library")) {
+        sv->f_flag = 0;
+        return 0;
+    }
+    errno = ENOENT;
+    return -1;
+}
+
+static int ro_test_is_ro_orig(void *self, const struct oa_string *path) {
+    (void)self; (void)path;
+    return ro_test_orig_is_ro_val;
+}
+
+static int ro_test_db_is_ro_orig(void *db_self) {
+    (void)db_self;
+    ro_test_db_orig_calls++;
+    return 0;
+}
+
+static void *ro_test_get_or_create_orig(void *out_sp, void *self, const void *bf_path) {
+    (void)self; (void)bf_path;
+    ro_test_get_or_create_calls++;
+    uint32_t *sp = (uint32_t *)out_sp;
+    sp[0] = 0x11111111u;
+    sp[1] = 0x22222222u;
+    return out_sp;
+}
+
+static void test_readonly_media_hooks(void) {
+    ro_statvfs_override = ro_test_statvfs;
+    is_readonly_orig = ro_test_is_ro_orig;
+    db_is_readonly_orig = ro_test_db_is_ro_orig;
+    get_or_create_db_orig = ro_test_get_or_create_orig;
+
+    const struct { const char *s; int orig_ro; int want; } cases[] = {
+        {"/media/RO_V34", 1, 1},
+        {"/media/RO_NOEL", 1, 1},
+        {"/media/HFS_VIEW", 1, 0},       // writable Engine Library view stays writable
+        {"/media/RW_STICK", 0, 0},
+        {"net://peer/RO_V34", 1, 1},     // linked player read-only preserved
+        {"/media/GONE", 1, 1},           // fail-closed on missing/ejected path
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        uint16_t u16[128];
+        size_t n = strlen(cases[i].s);
+        for (size_t k = 0; k < n; k++) u16[k] = (uint16_t)(unsigned char)cases[i].s[k];
+        struct oa_string qs = {NULL, u16, (ssize_t)n};
+        ro_test_orig_is_ro_val = cases[i].orig_ro;
+        assert(is_readonly_hook(NULL, &qs) == cases[i].want);
+    }
+
+    // Database::isReadOnly reads m_databaseRootPath at +0x54.
+    char fake_db[0x80];
+    memset(fake_db, 0, sizeof fake_db);
+    ro_test_db_orig_calls = 0;
+    const char *p_v34 = "/media/RO_V34/Engine Library";
+    memcpy(fake_db + DB_ROOT_PATH_OFF, &p_v34, sizeof p_v34);
+    assert(db_is_readonly_hook(fake_db) == 1 && ro_test_db_orig_calls == 0);
+    const char *p_noel = "/media/RO_NOEL/Engine Library/Database2";
+    memcpy(fake_db + DB_ROOT_PATH_OFF, &p_noel, sizeof p_noel);
+    assert(db_is_readonly_hook(fake_db) == 1 && ro_test_db_orig_calls == 0);
+    const char *p_hfs = "/media/HFS_VIEW/Engine Library";
+    memcpy(fake_db + DB_ROOT_PATH_OFF, &p_hfs, sizeof p_hfs);
+    assert(db_is_readonly_hook(fake_db) == 0 && ro_test_db_orig_calls == 1);
+    const char *p_rw = "/media/RW_STICK/Engine Library";
+    memcpy(fake_db + DB_ROOT_PATH_OFF, &p_rw, sizeof p_rw);
+    assert(db_is_readonly_hook(fake_db) == 0 && ro_test_db_orig_calls == 2);
+
+    // Librarian::getOrCreateDatabaseForDatabaseRootPath returns empty shared_ptr on true RO mounts.
+    uint32_t out_sp[2] = {0xdeadbeefu, 0xcafebabeu};
+    ro_test_get_or_create_calls = 0;
+    get_or_create_db_hook(out_sp, NULL, &p_noel);
+    assert(out_sp[0] == 0 && out_sp[1] == 0 && ro_test_get_or_create_calls == 0);
+    out_sp[0] = out_sp[1] = 0xdeadbeefu;
+    get_or_create_db_hook(out_sp, NULL, &p_v34);
+    assert(out_sp[0] == 0 && out_sp[1] == 0 && ro_test_get_or_create_calls == 0);
+    get_or_create_db_hook(out_sp, NULL, &p_hfs);
+    assert(out_sp[0] == 0x11111111u && out_sp[1] == 0x22222222u && ro_test_get_or_create_calls == 1);
+    get_or_create_db_hook(out_sp, NULL, &p_rw);
+    assert(out_sp[0] == 0x11111111u && out_sp[1] == 0x22222222u && ro_test_get_or_create_calls == 2);
+
+    // #451: "/" is the root of the deck's own library, which is kept under /data. It is no drive: Engine finds that library itself, or an
+    // import of a file under /data (a streamed track's Stems) adds nothing.
+    const char *p_root = "/";
+    out_sp[0] = out_sp[1] = 0;
+    get_or_create_db_hook(out_sp, NULL, &p_root);
+    assert(out_sp[0] == 0x11111111u && out_sp[1] == 0x22222222u && ro_test_get_or_create_calls == 3);
+
+    ro_statvfs_override = NULL;
+    is_readonly_orig = NULL;
+    db_is_readonly_orig = NULL;
+    get_or_create_db_orig = NULL;
+    puts("#477 read-only media hooks (isReadOnly, Database::isReadOnly, getOrCreateDatabase, HFS+ view, net://, #451 the deck's own library): PASS");
+}
+
+#include "test_rekordbox_file.h"
+#include "test_rekordbox_wave.h"
+
 int main(int argc, char **argv) {
     for (size_t b = 0; b < sizeof engine_builds / sizeof *engine_builds; b++) {
         // Hooks and counters are process-global; each build starts pristine.
@@ -3051,11 +3419,14 @@ int main(int argc, char **argv) {
     test_offline_analyzer();
     test_shadow_replay();
     test_shadow_rgb_request();
+    rbw_setup();
+    test_rekordbox_guard();
+    test_rekordbox_wave();
     test_stems_processor_fallback();
     test_stems_processor_prefers_enginex();
     test_alsa_boot_hook();
     test_stems_rendered_log();
-    for (int i = 1; i < argc; i++) { test_patch_files(argv[i]); test_rec_stream(argv[i]); test_instant_double_track_length(argv[i]); }
+    for (int i = 1; i < argc; i++) { test_patch_files(argv[i]); test_rec_stream(argv[i]); test_instant_double_track_length(argv[i]); test_rekordbox_rows_site(argv[i]); }
     // rb-bridge also owns the bind site (the stage fill for a drive's rows): with all three off
     // it is left as Engine has it.
     static const struct { const char *off; int gateway, shadow, stage; } cases[] = {
@@ -3132,5 +3503,6 @@ int main(int argc, char **argv) {
         assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     }
     test_oa_is_shadow_path_edge_cases();
+    test_readonly_media_hooks();
     return 0;
 }

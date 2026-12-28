@@ -73,6 +73,16 @@ func RekordboxToEngine(f Facts, legacy int) Decision {
 	return d
 }
 
+// TraktorToEngine is the offset the Traktor import (#505) applies to the positions Traktor stored for the file
+// described by f: a Traktor time t is at t - Delta on Engine's timeline. There is no earlier behaviour to keep, so an
+// inferred Delta is used as it is; OK is false (nothing is imported) for an open class or a non-MP3 file.
+func TraktorToEngine(f Facts) Result {
+	if f.Format != "mp3" {
+		return Result{Class: f.Class(), Why: "Traktor import reads MP3 files only"}
+	}
+	return Resolve(Traktor, Engine53, f)
+}
+
 // possibleDelta reports whether some source behaviour in the atom lattice gives delta against a target trim.
 func possibleDelta(f Facts, targetTrim, delta int) bool {
 	var atoms []Atom

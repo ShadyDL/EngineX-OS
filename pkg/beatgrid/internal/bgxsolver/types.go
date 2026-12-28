@@ -20,20 +20,20 @@ type BarPhaseSegment struct {
 // DefaultV13Config() returns the v1.3 parameters.
 // DefaultV14Config() returns the v1.4 parameters.
 type Config struct {
-	FPS            float64
-	Meter          int
-	EpsMs          float64
-	KnotStep       int
-	LamTV          float64
-	FitThr         float64
-	AssignTol      float64
-	HuberDelta     float64
-	PeakMode       string // "frame" (v1.2/v1.3 default) or "parabolic" (v1.1 default)
-	OnsetFloor     float64
-	Prior4         float64
-	EpsTV          float64 // v1.3 Charbonnier smoothing (default 1e-6)
-	RhoRidge       float64 // v1.3 ridge regularization (default 1e-12)
-	GammaSlipBars  float64 // v1.3 dynamic bar-phase Viterbi penalty in clean-bar units (default 2.5)
+	FPS           float64
+	Meter         int
+	EpsMs         float64
+	KnotStep      int
+	LamTV         float64
+	FitThr        float64
+	AssignTol     float64
+	HuberDelta    float64
+	PeakMode      string // "frame" (v1.2/v1.3 default) or "parabolic" (v1.1 default)
+	OnsetFloor    float64
+	Prior4        float64
+	EpsTV         float64 // v1.3 Charbonnier smoothing (default 1e-6)
+	RhoRidge      float64 // v1.3 ridge regularization (default 1e-12)
+	GammaSlipBars float64 // v1.3 dynamic bar-phase Viterbi penalty in clean-bar units (default 2.5)
 }
 
 // DefaultV12Config returns the frozen BeatGridX solver v1.2 parameters (commit 55fc81c).

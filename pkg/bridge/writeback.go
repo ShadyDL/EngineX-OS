@@ -111,16 +111,25 @@ type noted struct {
 	written    []byte
 	hotColors  []byte
 	loopColors []byte
+	cuesOwed   bool // its cues have not been compared: the snapshot notes that they are owed, and the tags
 }
 
-type recordHashes map[string]map[rbstate.LibraryKind]string
+type recordUpdate struct {
+	hash string
+	tags bool
+}
+
+type recordHashes map[string]map[rbstate.LibraryKind]recordUpdate
 
 func applyRecordHashes(snap *rbstate.Snapshot, hashes recordHashes) {
 	for key, byKind := range hashes {
 		if t, ok := snap.Tracks[key]; ok {
 			for i := range t.Refs {
-				if hash, ok := byKind[t.Refs[i].Kind]; ok {
-					t.Refs[i].RecordHash = hash
+				if update, ok := byKind[t.Refs[i].Kind]; ok {
+					t.Refs[i].RecordHash = update.hash
+					if t.WriteBackPending != 0 && update.tags {
+						t.Refs[i].PartialTags = true
+					}
 				}
 			}
 		}
@@ -529,17 +538,34 @@ func (s *CueSession) add(rows map[string]noted) {
 	maps.Copy(s.rows, rows)
 }
 
-// take returns what the session kept, with rows over it, and forgets it.
+// take returns what the session kept, with rows over it, and forgets it. Only the rows that owe cues stay: the snapshot has no
+// edit time for them, and without one every pass would read rekordbox's library for them again.
 func (s *CueSession) take(rows map[string]noted) map[string]noted {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := s.rows
 	s.rows = nil
 	if out == nil {
-		return rows
+		out = rows
+	} else {
+		maps.Copy(out, rows)
 	}
-	maps.Copy(out, rows)
+	for key, n := range out {
+		if n.cuesOwed {
+			if s.rows == nil {
+				s.rows = map[string]noted{}
+			}
+			s.rows[key] = n
+		}
+	}
 	return out
+}
+
+// owes reports that the row was compared in this session and owes cues.
+func (s *CueSession) owes(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rows[key].cuesOwed
 }
 
 // State is the import stamp used by the write-back gate.
@@ -621,7 +647,13 @@ func noteWriteBackCtx(ctx context.Context, mount string, written map[string][]rb
 		}
 	}
 	for key, n := range rows {
-		if t, ok := snap.Tracks[key]; ok {
+		if t, ok := snap.Tracks[key]; ok && n.cuesOwed {
+			t.CuesOwed, t.CuesKept = true, false
+			snap.Header.CuesOwed = true // the next insert looks at the rows
+			if len(n.metaDigest) > 0 {
+				t.MetaDigest = n.metaDigest
+			}
+		} else if ok {
 			if t.Edit != n.edit || len(t.Synced) > 0 && !bytes.Equal(t.Synced, n.digest) || len(n.written) > 0 && len(t.Written) > 0 && !bytes.Equal(t.Written, n.written) {
 				t.ANLZDeckOwned = true
 			}
@@ -645,6 +677,11 @@ func noteWriteBackCtx(ctx context.Context, mount string, written map[string][]rb
 		for key, targets := range updates {
 			if t := snap.Tracks[key]; t != nil {
 				t.WriteBackPending = targets
+				if targets == 0 {
+					for i := range t.Refs {
+						t.Refs[i].PartialTags = false
+					}
+				}
 			}
 		}
 	}
@@ -827,6 +864,7 @@ type dbCandidate struct {
 	hasFilledActiveLoops bool
 	filledActiveLoops    int64
 	now                  noted // the row as this pass read it
+	cuesOwed             bool  // its cues and grid are left alone, both ways (cues_owed.go)
 }
 
 type trackChange struct {
@@ -1257,6 +1295,116 @@ func normalizeMainCueForWrittenDigest(raw []byte) []byte {
 	return out
 }
 
+// The rule for every cue and loop of rekordbox's that a row does not have: it is deleted from rekordbox's files only when a
+// deck is known to have had it on that track. What is not known is kept, and the row is noted as owed its cues.
+//
+// cueBase is what a deck is known to have had: everything (the row held rekordbox's analysis whole: it was filled here, or
+// an earlier pass on any deck saw it), or the cues that came with the insert.
+type cueBase struct {
+	all  bool
+	fast enginedb.DeckCues
+}
+
+func (p *cuePlanner) base(ctx context.Context, row dbCandidate) (cueBase, error) {
+	var b cueBase
+	filled := len(row.filledCues) > 0 || len(row.filledWritten) > 0 || len(row.filledWrittenNoMain) > 0
+	if len(row.track.Written) > 0 || filled {
+		// The bridge's own window filled the row before Engine saw the drive: Engine never read it empty.
+		if row.track.Perf == rbstate.PerfApplied {
+			return cueBase{all: true}, nil
+		}
+		own, err := p.engineGrid(ctx, row)
+		b.all = err == nil && !own
+		if err != nil || b.all {
+			return b, err
+		}
+	}
+	if t := row.track; len(t.FastCues) > 0 || len(t.FastLoops) > 0 {
+		if deck, err := enginedb.ParseDeckCuesAndLoops(row.trackData, t.FastCues, t.FastLoops, int64(t.FastActive)); err == nil {
+			b.fast = deck
+			for s, c := range b.fast.HotCues {
+				if c != nil && c.Samples < enginedb.EngineLoadShift {
+					b.fast.HotCues[s] = nil // Engine's correction moves it before the track's start: the pad was empty from the load on
+				}
+			}
+		}
+	}
+	return b, nil
+}
+
+// engineGrid reports that Engine worked out the row's grid itself. It does that only for a track it had read without
+// rekordbox's analysis, so without its cues too, whoever filled the row in between.
+func (p *cuePlanner) engineGrid(ctx context.Context, row dbCandidate) (bool, error) {
+	if !enginedb.StockShapedGrid(row.beatData) {
+		return false, nil
+	}
+	res, err := NewOnDemandBuilder().Build(ctx, OnDemandRequest{Mount: p.r.FullPath(""), EnginePath: "../" + row.track.Rel, EngineID: row.engineID, EngineKey: -1})
+	if errors.Is(err, ErrOnDemandDegraded) {
+		return true, nil // rekordbox has no grid for the track, now and at the next pass
+	}
+	if err != nil {
+		return false, err
+	}
+	perf, err := rbstate.DecodePerf(res.RBXA1)
+	if err != nil {
+		return false, err
+	}
+	_, _, ours, _, err := parseEngineBeatDataMarkers(perf.Beats)
+	if err != nil {
+		return false, err
+	}
+	_, _, has, _, err := parseEngineBeatDataMarkers(row.beatData)
+	return err != nil || !engineBeatMarkersEqual(has, ours), nil
+}
+
+// missingCues reports that the export has a hot cue on a pad, or more loops, than the row, that no deck is known to have
+// had.
+func (p *cuePlanner) missingCues(ctx context.Context, analysisPath string, one []rekordbox.Cue, row dbCandidate) (bool, error) {
+	sources := [][]rekordbox.Cue{one}
+	if base, ok := anlzBase(analysisPath); ok {
+		for i, ext := range anlzExts {
+			if cues, ok := readANLZVariantCues(p.r, base, ext, i == 2); ok {
+				sources = append(sources, cues)
+			}
+		}
+	}
+	deck, err := enginedb.ParseDeckCuesAndLoops(row.trackData, row.quickCues, row.loops, row.activeLoops)
+	if err != nil {
+		deck = enginedb.DeckCues{}
+	}
+	lacks := func(fast enginedb.DeckCues) bool {
+		have := 0
+		for i := range deck.Loops {
+			if deck.Loops[i] != nil || fast.Loops[i] != nil {
+				have++
+			}
+		}
+		for _, cues := range sources {
+			loops := 0
+			for _, c := range cues {
+				if c.Loop && c.EndMS > c.TimeMS {
+					loops++
+				}
+				// The loop slot of that number says nothing: a hot loop has its pad as well, and memory loops take the first free slots.
+				if s := int(c.HotCue) - 1; s >= 0 && s < 8 && deck.HotCues[s] == nil && fast.HotCues[s] == nil {
+					return true
+				}
+			}
+			if have < min(loops, len(deck.Loops)) {
+				return true
+			}
+		}
+		return false
+	}
+	if !lacks(enginedb.DeckCues{}) {
+		return false, nil
+	}
+	known, err := p.base(ctx, row)
+	return err == nil && !known.all && lacks(known.fast), err
+}
+
+type cuePlanner struct{ r *compat.Resolver }
+
 func filledActiveLoopsDiffer(row dbCandidate) bool {
 	if row.hasFilledActiveLoops {
 		return row.activeLoops != row.filledActiveLoops
@@ -1320,6 +1468,9 @@ func needsCueRead(row dbCandidate) bool {
 	if row.track.Synced != nil && len(row.now.digest) > 0 && bytes.Equal(row.track.Synced, row.now.digest) {
 		return false
 	}
+	if row.track.CuesKept {
+		return hasDeckCues(row) // the DJ worked on a row that never had rekordbox's cues: theirs are added (addOnly)
+	}
 	if len(row.filledCues) > 0 {
 		if filledActiveLoopsDiffer(row) {
 			return true
@@ -1357,6 +1508,12 @@ func needsCueRead(row dbCandidate) bool {
 		return false
 	}
 	return true
+}
+
+// hasDeckCues reports that the row has a hot cue or a loop.
+func hasDeckCues(row dbCandidate) bool {
+	deck, err := enginedb.ParseDeckCuesAndLoops(row.trackData, row.quickCues, row.loops, row.activeLoops)
+	return err == nil && (deck.HotCues != [8]*enginedb.DeckHotCue{} || deck.Loops != [8]*enginedb.DeckLoop{})
 }
 
 func beatDataBlobsEqual(a, b []byte) bool {
@@ -1441,8 +1598,16 @@ func sameCueOffset(ctx context.Context, dbDir, rel string) bool {
 }
 
 func appendCandidateRow(c dbCandidate, filled map[string]filledStageRow, out *candidateSet) {
-	out.read++
 	c.metaDigest = enginedb.MetadataDigest(c.metadata.Genre, c.metadata.Comment, c.metadata.Label)
+	if c.cuesOwed && c.track.WriteBackPending == 0 && len(c.track.MetaDigest) > 0 && bytes.Equal(c.track.MetaDigest, c.metaDigest) {
+		if !c.track.CuesOwed {
+			out.insync[c.key], out.needSaveSynced = noted{edit: c.now.edit, cuesOwed: true}, true
+		}
+		if !hasDeckCues(c) {
+			return // nothing of it to compare
+		}
+	}
+	out.read++
 	c.now.metaDigest = c.metaDigest
 	c.now.digest = enginedb.SyncedDigest(nil, c.quickCues, c.loops, c.activeLoops, c.metadata.Genre, c.metadata.Comment, c.metadata.Label)
 	c.writtenDigest = enginedb.WrittenDigest(c.beatData, c.quickCues, c.loops)
@@ -1452,7 +1617,7 @@ func appendCandidateRow(c dbCandidate, filled map[string]filledStageRow, out *ca
 		c.filledBeats, c.filledCues, c.filledLoops = f.beats, f.cues, f.loops
 		c.hasFilledActiveLoops, c.filledActiveLoops = f.hasActiveLoops, f.activeLoops
 	}
-	if c.track.WriteBackPending != 0 {
+	if c.track.WriteBackPending != 0 || c.cuesOwed {
 		out.rows = append(out.rows, c)
 		return
 	}
@@ -1460,7 +1625,8 @@ func appendCandidateRow(c dbCandidate, filled map[string]filledStageRow, out *ca
 		out.insync[c.key] = c.now
 		return
 	}
-	if len(c.track.MetaDigest) > 0 && bytes.Equal(c.track.MetaDigest, c.metaDigest) && !needsCueRead(c) && !needsGridRead(c) {
+	noBase := len(c.track.Written) == 0 && len(c.filledWritten) == 0 && len(c.filledWrittenNoMain) == 0 && len(c.trackData) > 0 && !c.track.CuesKept
+	if len(c.track.MetaDigest) > 0 && bytes.Equal(c.track.MetaDigest, c.metaDigest) && !needsCueRead(c) && !needsGridRead(c) && !noBase {
 		if len(c.track.Written) == 0 && len(c.trackData) > 0 && len(c.beatData) > 0 && len(c.quickCues) > 0 && len(c.loops) > 0 && len(c.writtenDigest) > 0 {
 			c.now.written = c.writtenDigest
 		}
@@ -1623,7 +1789,7 @@ func readCandidates(ctx context.Context, db *sql.DB, dbDir string, snap *rbstate
 		filtered := make([]int64, 0, len(unsettledIDs))
 		for _, id := range unsettledIDs {
 			tr := byID[id]
-			if tr == nil || tr.Native || tr.Synced != nil || dirtySet[id] || opts.Session.has(tr.Key, tr.Edit) {
+			if tr == nil || tr.Native || tr.Synced != nil || dirtySet[id] || opts.Session.has(tr.Key, tr.Edit) || opts.Session.owes(tr.Key) {
 				continue
 			}
 			filtered = append(filtered, id)
@@ -1679,6 +1845,7 @@ func readCandidates(ctx context.Context, db *sql.DB, dbDir string, snap *rbstate
 		}
 	}
 
+	owed := cuesOwedOn(dbDir, snap.LibraryUUID)
 	for start := 0; start < len(reads); start += candidateIDChunk {
 		if err := ctx.Err(); err != nil {
 			return out, err
@@ -1713,11 +1880,14 @@ func readCandidates(ctx context.Context, db *sql.DB, dbDir string, snap *rbstate
 			}
 			c.engineID, c.key, c.track = base.engineID, base.key, base.track
 			c.now = noted{edit: edit}
+			// Engine stored the row without rekordbox's cues: what is missing was never there, so nothing is deleted from
+			// rekordbox's files. The next insert puts the row right (cues_owed.go). Its tags go out as ever.
+			c.cuesOwed = owed[id] || c.track.CuesOwed && !c.track.CuesKept
 			// A hook journal is local to a deck. Without it or a durable
 			// Written/Built, a filled row on another deck could still be
 			// using Rules 7 positions. Do not even settle the cursor on an
 			// unresolved MP3/AAC. Never read headers on a clean load.
-			if snap.Mode == rbstate.ModeOnDemand && c.track.Built.Rules == 0 && len(c.track.Written) != 16 && len(c.trackData) > 0 && filled[c.key].id != id {
+			if !c.cuesOwed && snap.Mode == rbstate.ModeOnDemand && c.track.Built.Rules == 0 && len(c.track.Written) != 16 && len(c.trackData) > 0 && filled[c.key].id != id {
 				if !sameCueOffset(ctx, dbDir, c.track.Rel) {
 					continue
 				}
@@ -1917,6 +2087,7 @@ func planChanges(ctx context.Context, resolver *compat.Resolver, libs map[rbstat
 	var changes []trackChange
 	matched := make(map[string]bool, len(rows))
 	libIdx := indexSourceLibraries(libs)
+	planner := cuePlanner{r: resolver}
 	var unreadable uint8
 	for _, kind := range []rbstate.LibraryKind{rbstate.DeviceLibrary, rbstate.OneLibrary} {
 		if libs[kind].Lib == nil {
@@ -1941,11 +2112,19 @@ func planChanges(ctx context.Context, resolver *compat.Resolver, libs map[rbstat
 			continue
 		}
 		change := trackChange{candidate: row, refs: refs, metadata: map[rbstate.LibraryKind]bool{}}
+		// A retry of cues or grids must not reconcile independent export
+		// tags. If the DJ undid a partially published tag edit, restore only
+		// the record that received it (already ID/path/hash checked above).
+		unchangedMetadata := len(row.track.MetaDigest) > 0 && bytes.Equal(row.track.MetaDigest, row.metaDigest)
 		metaDiff := false
 		matchedAnyMeta := false
-		for _, kind := range []rbstate.LibraryKind{rbstate.DeviceLibrary, rbstate.OneLibrary, rbstate.LinkLibrary} {
+		for _, ref := range row.track.Refs {
+			kind := ref.Kind
 			tr, ok := change.refs[kind]
-			if !ok {
+			if !ok || tr.ID != ref.ID {
+				continue
+			}
+			if unchangedMetadata && (row.track.WriteBackPending == 0 || !ref.PartialTags || ref.RecordHash == "" || ref.RecordHash != tr.RecordHash) {
 				continue
 			}
 			diff := row.metadata != (rekordbox.Metadata{Genre: tr.Genre, Comment: tr.Comment, Label: tr.Label})
@@ -1954,16 +2133,13 @@ func planChanges(ctx context.Context, resolver *compat.Resolver, libs map[rbstat
 			}
 			change.metadata[kind], metaDiff = diff, metaDiff || diff
 		}
-		// A legacy baseline with no Synced digest is ambiguous unless
-		// the new metadata differs from what EngineX actually imported.
-		knownLocalMetadataEdit := row.track.WriteBackPending != 0 && len(row.track.MetaDigest) > 0 && !bytes.Equal(row.metaDigest, row.track.MetaDigest) && row.now.edit != row.track.Edit
-		// A cue or grid edit does not authorize reconciling divergent
-		// Device Library and OneLibrary tags by rebuilding export.pdb.
-		unchangedMetadata := len(row.track.MetaDigest) > 0 && bytes.Equal(row.track.MetaDigest, row.metaDigest) && row.track.WriteBackPending == 0
+		// A legacy baseline with no Synced digest is ambiguous, except
+		// for a proved partial undo or a freshly edited metadata digest.
+		knownLocalMetadataEdit := row.track.WriteBackPending != 0 && len(row.track.MetaDigest) > 0 && (unchangedMetadata || row.now.edit != row.track.Edit)
 		// Rebuilding the classic file would renumber pages without
 		// updating its extended companion. Keep those tags in Engine;
 		// cue and grid changes are still planned independently below.
-		skipTags := unchangedMetadata || (takeOver && matchedAnyMeta && !knownLocalMetadataEdit)
+		skipTags := takeOver && matchedAnyMeta && !knownLocalMetadataEdit
 		if protectPair && metaDiff && !skipTags {
 			*localOnly = true
 		}
@@ -1990,14 +2166,51 @@ func planChanges(ctx context.Context, resolver *compat.Resolver, libs map[rbstat
 		hasExplicitCueBase := len(row.track.Written) > 0 || len(row.filledCues) > 0 || len(row.filledWritten) > 0 || len(row.filledWrittenNoMain) > 0 || row.track.Perf == rbstate.PerfDeck
 		needsCue := needsCueRead(row) && !cueStateMatchesSynced(row, change.refs) && (hasExplicitCueBase || !syncedWasUnknownCues(row, change.refs))
 		needsGrid := needsGridRead(row)
+		// Engine stored the row without some of rekordbox's cues (it analysed the track itself, or the mark for it is on
+		// another deck). Noted as it is, the row would also become the baseline for the next edit.
+		owed := row.cuesOwed
+		if !owed && len(row.trackData) > 0 && (len(row.quickCues) > 0 || len(row.loops) > 0) && !row.track.CuesKept && (needsCueRead(row) || !hasExplicitCueBase) {
+			missing, err := planner.missingCues(ctx, primary.AnalysisPath, oneOrig, row)
+			if ctx.Err() != nil {
+				return nil, matched, ctx.Err()
+			}
+			if err != nil { // not known now: its cues and grid the next time
+				matched[row.key], needsCue, needsGrid = false, false, false
+			}
+			owed = missing
+		}
+		// A row that never had all of rekordbox's cues: what the DJ set on the deck is added to them, nothing is taken away.
+		merge := mergeEngineCuesWithBaseline
+		if owed {
+			merge, needsCue, needsGrid = addDeckCues, hasDeckCues(row), false
+			rows[i].now = noted{edit: row.now.edit, cuesOwed: true, metaDigest: row.metaDigest}
+		} else if row.track.CuesKept {
+			merge, needsCue = addDeckCues, needsCueRead(row)
+		}
 		// If the expected OneLibrary is unreadable, it might be a legacy
 		// djay export that we have not yet identified. DeviceLibrary metadata
 		// may proceed, but do not touch shared ANLZ or repair it in that pass.
 		if (needsCue || needsGrid) && primary.AnalysisPath != "" && pending&(1<<rbstate.OneLibrary) == 0 {
 			offset, offsetOK := trackRekordboxOffset(resolver, primary.Path)
-			if offsetOK && needsCue {
+			if !offsetOK {
+				// No timebase, no cue/grid comparison. Defer just this row,
+				// including its tags, until the next normal pass or eject.
+				// Do not clear a prior partial write on recovery of the
+				// source alone, or arm an idle timer for missing audio.
+				matched[row.key] = false
+				if pending == 0 && len(pendingOut) > 0 {
+					delete(pendingOut[0], row.key)
+				}
+				continue
+			}
+			if needsCue {
 				if deck, err := enginedb.ParseDeckCuesAndLoops(row.trackData, row.quickCues, row.loops, row.activeLoops); err == nil {
 					parsedDeck, parsedDeckOK = deck, true
+					if owed || row.track.CuesKept {
+						dropInsertCues(&deck, row, change.refs[rbstate.OneLibrary])
+					} else {
+						placeInsertCues(&deck, row, offset)
+					}
 					var anlzExists [3]bool
 					hasANLZCues := false
 					if base, baseOK := anlzBase(primary.AnalysisPath); baseOK {
@@ -2008,7 +2221,18 @@ func planChanges(ctx context.Context, resolver *compat.Resolver, libs map[rbstat
 								if len(cues) > 0 {
 									hasANLZCues = true
 								}
+							} else if _, there := resolveANLZVariant(resolver, base, ext); there && i < 2 && (owed || row.track.CuesKept) {
+								deck.QuickCuesUnknown, deck.LoopsUnknown = true, true // what rekordbox has in it is not known: nothing is added beside it
 							}
+						}
+						if missingCueSibling(base, row.track.Built.ANLZ, anlzExists) {
+							// Defer the row, not the whole volume. Keep prior pending
+							// receipts until the edit can actually be compared.
+							matched[row.key] = false
+							if pending == 0 && len(pendingOut) > 0 {
+								delete(pendingOut[0], row.key)
+							}
+							continue
 						}
 					}
 					cuesMatchedLegacy := false
@@ -2045,7 +2269,7 @@ func planChanges(ctx context.Context, resolver *compat.Resolver, libs map[rbstat
 							if !anlzExists[i] {
 								continue
 							}
-							merged := mergeEngineCuesWithBaseline(anlzOrig[i], deck, offset, legacyMP3, colorEdits, cueSources...)
+							merged := merge(anlzOrig[i], deck, offset, legacyMP3, colorEdits, cueSources...)
 							var changed bool
 							if i == 0 {
 								changed = !cuesEquivalent(projectDATCues(anlzOrig[i]), projectDATCues(merged))
@@ -2053,7 +2277,7 @@ func planChanges(ctx context.Context, resolver *compat.Resolver, libs map[rbstat
 								changed = !cuesEquivalentExactColor(anlzOrig[i], merged)
 							}
 							if takeOver && changed {
-								mergedZero := mergeEngineCuesWithBaseline(anlzOrig[i], deck, 0, true, colorEdits, cueSources...)
+								mergedZero := merge(anlzOrig[i], deck, 0, true, colorEdits, cueSources...)
 								if i == 0 && cuesEquivalent(projectDATCues(anlzOrig[i]), projectDATCues(mergedZero)) {
 									changed = false
 								} else if i > 0 && cuesEquivalentExactColor(anlzOrig[i], mergedZero) {
@@ -2067,9 +2291,9 @@ func planChanges(ctx context.Context, resolver *compat.Resolver, libs map[rbstat
 							}
 						}
 						if _, hasOne := change.refs[rbstate.OneLibrary]; hasOne {
-							oneMerged := mergeEngineCuesWithBaseline(oneOrig, deck, offset, legacyMP3, colorEdits, cueSources...)
+							oneMerged := merge(oneOrig, deck, offset, legacyMP3, colorEdits, cueSources...)
 							oneChanged := !cuesEquivalent(oneOrig, oneMerged)
-							if takeOver && oneChanged && cuesEquivalent(oneOrig, mergeEngineCuesWithBaseline(oneOrig, deck, 0, true, colorEdits, cueSources...)) {
+							if takeOver && oneChanged && cuesEquivalent(oneOrig, merge(oneOrig, deck, 0, true, colorEdits, cueSources...)) {
 								oneChanged = false
 							}
 							if oneChanged && (anlzDiff || !hasANLZCues || (!takeOver && len(oneOrig) > 0 && !cuesValuesMatchIgnoringMinimalMissing(oneOrig, oneMerged))) {
@@ -2086,21 +2310,44 @@ func planChanges(ctx context.Context, resolver *compat.Resolver, libs map[rbstat
 					}
 				}
 			}
-			if offsetOK && needsGrid {
+			if needsGrid {
 				if deckBeats, adjDiff, err := decodeEngineBeatGrid(row.beatData, offset); err == nil && len(deckBeats) > 0 {
 					origPair := readANLZPair(resolver, primary.AnalysisPath)
 					if origPair != nil {
 						origBeats = origPair.Beats
 					}
 					hasSubUS := origPair != nil && len(origPair.BeatSubUS) == len(origBeats) && len(origBeats) > 0
-					var gridChanged bool
-					if adjDiff {
-						gridChanged = !beatsEquivalentAdjusted(origBeats, deckBeats, hasSubUS)
-					} else {
-						gridChanged = !beatsEquivalent(origBeats, deckBeats, 2.5, 0.05)
+					baselineBeats := origBeats
+					haveConvertedBaseline := false
+					if converted, berr := decodeEngineBeatGridDefault(row.beatData, offset); berr == nil && len(converted) > 0 {
+						baselineBeats = converted
+						haveConvertedBaseline = true
 					}
-					if takeOver && gridChanged && !adjDiff {
-						if deckZero, _, zerr := decodeEngineBeatGrid(row.beatData, 0); zerr == nil && beatsEquivalent(origBeats, deckZero, 2.5, 0.05) {
+					var gridChanged bool
+					// Once an adjusted grid has been written back, the export itself
+					// becomes the new baseline. Keep the saved-again path quiet before
+					// consulting the converted default grid used for a fresh import.
+					sameExportGrid := len(origBeats) > 0
+					if sameExportGrid {
+						if adjDiff {
+							sameExportGrid = beatsEquivalentAdjusted(origBeats, deckBeats, hasSubUS)
+						} else {
+							sameExportGrid = beatsEquivalent(origBeats, deckBeats, 2.5, 0.05)
+						}
+					}
+					if sameExportGrid {
+						gridChanged = false
+					} else if adjDiff {
+						gridChanged = !beatsEquivalentAdjusted(baselineBeats, deckBeats, hasSubUS)
+					} else {
+						gridChanged = !beatsEquivalent(baselineBeats, deckBeats, 2.5, 0.05)
+					}
+					if takeOver && gridChanged && !adjDiff && !haveConvertedBaseline {
+						baselineZero := origBeats
+						if converted, berr := decodeEngineBeatGridDefault(row.beatData, 0); berr == nil && len(converted) > 0 {
+							baselineZero = converted
+						}
+						if deckZero, zerr := decodeEngineBeatGridDefault(row.beatData, 0); zerr == nil && beatsEquivalent(baselineZero, deckZero, 2.5, 0.05) {
 							gridChanged = false
 						}
 					}
@@ -2256,6 +2503,23 @@ func anlzHasCueSection(raw []byte) bool {
 			return true
 		}
 		off += sn
+	}
+	return false
+}
+
+// A DAT or EXT that was actually present at this analysis path must
+// participate before settling the edit. A missing optional format is not
+// evidence of a failure; in particular a 2EX need not carry cue sections.
+func missingCueSibling(base string, prior []rbstate.FileSig, have [3]bool) bool {
+	if have[0] && have[1] || len(prior) == 0 {
+		return false
+	}
+	key := strings.TrimPrefix(rbstate.FoldPath(base), ".")
+	for _, sig := range prior {
+		rel := strings.TrimPrefix(rbstate.FoldPath(sig.Rel), ".")
+		if !have[0] && rel == key+".dat" || !have[1] && rel == key+".ext" {
+			return true
+		}
 	}
 	return false
 }
@@ -2809,10 +3073,25 @@ func decodeEngineBeatGrid(blob []byte, offsetSamples float64) ([]rekordbox.Beat,
 		return nil, false, err
 	}
 	adjustedDiffers := len(adj) >= 2 && !engineBeatMarkersEqual(def, adj)
-	m := adj
-	if len(m) < 2 {
-		m = def
+	if adjustedDiffers {
+		return decodeEngineBeatGridMarkers(sr, adj, offsetSamples, adjustedDiffers)
 	}
+	return decodeEngineBeatGridMarkers(sr, def, offsetSamples, false)
+}
+
+// decodeEngineBeatGridDefault expands the bridge's converted baseline even
+// when the adjusted grid differs. Write-back compares deck edits with this
+// baseline, so a new conversion rule cannot make an untouched track look dirty.
+func decodeEngineBeatGridDefault(blob []byte, offsetSamples float64) ([]rekordbox.Beat, error) {
+	sr, _, def, _, err := parseEngineBeatDataMarkers(blob)
+	if err != nil {
+		return nil, err
+	}
+	beats, _, err := decodeEngineBeatGridMarkers(sr, def, offsetSamples, false)
+	return beats, err
+}
+
+func decodeEngineBeatGridMarkers(sr float64, m []engineBeatMarker, offsetSamples float64, adjustedDiffers bool) ([]rekordbox.Beat, bool, error) {
 	if len(m) < 2 {
 		return nil, adjustedDiffers, nil
 	}
@@ -3263,9 +3542,10 @@ func buildCueColorEdits(row dbCandidate, deck enginedb.DeckCues, offset float64,
 	if !haveBase {
 		return out
 	}
+	noColour := [4]byte{255, 0, 0, 0} // what the import gives a named cue rekordbox has no colour for; no DJ can choose it
 	for s := 0; s < 8; s++ {
 		hc, lp := deck.HotCues[s], deck.Loops[s]
-		if !deck.QuickCuesUnknown && hc != nil && hc.Color != ([4]byte{}) && hasHot[s] && !sameDeckCueColor(baseHot[s], hc.Color) {
+		if !deck.QuickCuesUnknown && hc != nil && hc.Color != ([4]byte{}) && canonicalCueRGB(hc.Color) != noColour && hasHot[s] && !sameDeckCueColor(baseHot[s], hc.Color) {
 			out.hot[s] = true
 		}
 		if !deck.LoopsUnknown && lp != nil {
@@ -3277,7 +3557,7 @@ func buildCueColorEdits(row dbCandidate, deck enginedb.DeckCues, offset float64,
 			if !ok {
 				baseRGB, ok = baseHot[s], hasHot[s]
 			}
-			if rgb != ([4]byte{}) && ok && !sameDeckCueColor(baseRGB, rgb) {
+			if rgb != ([4]byte{}) && canonicalCueRGB(rgb) != noColour && ok && !sameDeckCueColor(baseRGB, rgb) {
 				out.loop[s] = true
 			}
 		}
@@ -3326,19 +3606,159 @@ func mergeEngineCues(orig []rekordbox.Cue, deck enginedb.DeckCues, offset float6
 	return mergeEngineCuesWithBaseline(orig, deck, offset, legacy, cueColorEdits{})
 }
 
+// dropInsertCues takes out of deck what is not the DJ's: the cues and loops the row still has from the insert. They stand where
+// the insert put them, which knows no encoder delay and sometimes not the file's rate, or where Engine moved them when it
+// loaded the track: beside rekordbox's own they look like new ones. Only the samples say it, so nothing is converted here. one
+// is the track in the OneLibrary, the only library with cues: it gives the insert's cues where the snapshot has no note of them.
+func dropInsertCues(deck *enginedb.DeckCues, row dbCandidate, one rekordbox.Track) {
+	base := enginedb.FastBaseData{Cues: row.track.FastCues, Loops: row.track.FastLoops, Active: row.track.FastActive}
+	if !row.track.FastKnown {
+		base = enginedb.FastBaseForTrack(one)
+	}
+	fast, err := enginedb.ParseDeckCuesAndLoops(row.trackData, base.Cues, base.Loops, int64(base.Active))
+	if err != nil { // what the insert put there cannot be told: nothing of the row is taken for the DJ's
+		deck.QuickCuesUnknown, deck.LoopsUnknown = true, true
+		return
+	}
+	for s := range deck.HotCues {
+		if f, c := fast.HotCues[s], deck.HotCues[s]; f != nil && c != nil && enginedb.AtInsertPlace(f.Samples, c.Samples) {
+			deck.HotCues[s] = nil
+		}
+		if f, l := fast.Loops[s], deck.Loops[s]; f != nil && l != nil && enginedb.AtInsertPlace(f.StartSamples, l.StartSamples) && enginedb.AtInsertPlace(f.EndSamples, l.EndSamples) {
+			deck.Loops[s] = nil
+		}
+	}
+}
+
+// placeInsertCues puts the cues and loops a row still has from the insert where they belong in this file. They stand without
+// its encoder delay, or where Engine moved them: an edit of another cue would move them all by the difference.
+func placeInsertCues(deck *enginedb.DeckCues, row dbCandidate, offset float64) {
+	fast, err := enginedb.ParseDeckCuesAndLoops(row.trackData, row.track.FastCues, row.track.FastLoops, int64(row.track.FastActive))
+	if err != nil {
+		return
+	}
+	rate := 44100.0 // of the insert (mergeFastCues)
+	if sr := row.track.SampleRate; sr >= 8000 && sr <= 384000 {
+		rate = float64(sr)
+	}
+	place := func(samples float64) float64 { return max(samples*deck.SampleRate/rate-offset, 0) }
+	for s := range deck.HotCues {
+		if f, c := fast.HotCues[s], deck.HotCues[s]; f != nil && c != nil && enginedb.AtInsertPlace(f.Samples, c.Samples) {
+			c := *c
+			c.Samples = place(f.Samples)
+			deck.HotCues[s] = &c
+		}
+		if f, l := fast.Loops[s], deck.Loops[s]; f != nil && l != nil && enginedb.AtInsertPlace(f.StartSamples, l.StartSamples) && enginedb.AtInsertPlace(f.EndSamples, l.EndSamples) {
+			l := *l
+			l.StartSamples, l.EndSamples = place(f.StartSamples), place(f.EndSamples)
+			deck.Loops[s] = &l
+		}
+	}
+}
+
+// addDeckCues is orig with the deck's cues that go beside them: a hot cue on a pad rekordbox has nothing on, in none of its
+// files, and a loop it does not have. For a row that never held all of rekordbox's cues: what it lacks says nothing, and
+// where both have something, rekordbox's stays. A loop that is not further from one of rekordbox's than an encoder delay
+// cannot be told from it: it is not added.
+func addDeckCues(orig []rekordbox.Cue, deck enginedb.DeckCues, offset float64, legacy bool, colorEdits cueColorEdits, cueSources ...[]rekordbox.Cue) []rekordbox.Cue {
+	within := func(a, b, ms uint32) bool { return max(a, b)-min(a, b) <= ms }
+	taken := func(c rekordbox.Cue) bool {
+		same := func(o rekordbox.Cue) bool {
+			return c.HotCue > 0 && o.HotCue == c.HotCue || c.Loop && o.Loop && within(o.TimeMS, c.TimeMS, 60) && within(o.EndMS, c.EndMS, 60)
+		}
+		if slices.ContainsFunc(orig, same) {
+			return true
+		}
+		for _, cues := range cueSources { // the DJ's own of an earlier pass that did not reach this file yet is still to be added
+			if slices.ContainsFunc(cues, func(o rekordbox.Cue) bool { return same(o) && !near(o.TimeMS, c.TimeMS) }) {
+				return true
+			}
+		}
+		return false
+	}
+	out := slices.Clone(orig)
+	for _, c := range mergeEngineCuesWithBaseline(orig, deck, offset, legacy, colorEdits, cueSources...) {
+		if (c.HotCue > 0 || c.Loop) && !taken(c) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// moreLoopsThanSlots reports that rekordbox has more loops for the track than Engine has loop slots. The import leaves the
+// last ones out (enginedb.EncodePerformance), and nothing tells them from loops the DJ deleted: the track's memory loops
+// stay as rekordbox has them.
+func moreLoopsThanSlots(sources [][]rekordbox.Cue) bool {
+	var hot [9]bool
+	memory := 0
+	for _, cues := range sources {
+		n := 0
+		for _, c := range cues {
+			if !c.Loop || c.EndMS <= c.TimeMS {
+				continue
+			}
+			if c.HotCue == 0 {
+				n++
+			} else if c.HotCue <= 8 {
+				hot[c.HotCue] = true
+			}
+		}
+		memory = max(memory, n)
+	}
+	for _, used := range hot {
+		if used {
+			memory++
+		}
+	}
+	return memory > 8
+}
+
+// wholeCueNames gives the deck's pads and loops rekordbox's whole comment where the row holds its cut: Engine's row
+// keeps 255 bytes of a cue's name (about 85 Hangul or Chinese letters), and writing that back cut the DJ's comment in
+// rekordbox at the next edit of any cue of the track. A name the DJ changed on the deck is not the cut and stays.
+func wholeCueNames(deck enginedb.DeckCues, sources [][]rekordbox.Cue) enginedb.DeckCues {
+	whole := map[string]string{}
+	for _, cues := range sources {
+		for _, c := range cues {
+			if cut := enginedb.CueLabelText(c.Name); cut != c.Name {
+				whole[cut] = c.Name
+			}
+		}
+	}
+	if len(whole) == 0 {
+		return deck
+	}
+	for i, c := range deck.HotCues {
+		if c != nil && whole[c.Name] != "" {
+			named := *c
+			named.Name = whole[c.Name]
+			deck.HotCues[i] = &named
+		}
+	}
+	for i, l := range deck.Loops {
+		if l != nil && whole[l.Name] != "" {
+			named := *l
+			named.Name = whole[l.Name]
+			deck.Loops[i] = &named
+		}
+	}
+	return deck
+}
+
 func mergeEngineCuesWithBaseline(orig []rekordbox.Cue, deck enginedb.DeckCues, offset float64, legacy bool, colorEdits cueColorEdits, cueSources ...[]rekordbox.Cue) []rekordbox.Cue {
 	if deck.QuickCuesUnknown && deck.LoopsUnknown {
 		return append([]rekordbox.Cue(nil), orig...)
 	}
+	deck = wholeCueNames(deck, append([][]rekordbox.Cue{orig}, cueSources...))
 	origHot := map[uint32]rekordbox.Cue{}
 	var memPoints, memLoops []rekordbox.Cue
 	for _, c := range orig {
 		switch {
 		case c.HotCue > 0:
 			origHot[c.HotCue] = c
-		case c.Loop:
+		case c.Loop && c.EndMS > c.TimeMS:
 			memLoops = append(memLoops, c)
-		default:
+		default: // a loop without a length too: the import gives Engine its point only
 			memPoints = append(memPoints, c)
 		}
 	}
@@ -3478,7 +3898,7 @@ func mergeEngineCuesWithBaseline(orig []rekordbox.Cue, deck enginedb.DeckCues, o
 			out = append(out, rekordbox.Cue{HotCue: pad, TimeMS: start, Name: name, Color: rgb, ColorCode: code, Extended: true})
 		}
 	}
-	if deck.LoopsUnknown {
+	if deck.LoopsUnknown || moreLoopsThanSlots(cueSources) {
 		out = append(out, memLoops...)
 	} else {
 		for s, lp := range deck.Loops {

@@ -56,6 +56,10 @@ type aacLink struct {
 	verdict     atomic.Value // the hook's answer: "V" (Engine writes the renderer's packets) or "F<reason>"
 	verdictCh   chan struct{}
 	verdictOnce sync.Once
+	last        sync.Once     // closes q
+	left        chan struct{} // closed when the hook gives the packets up after its "V" (#576)
+	leftWhy     atomic.Value
+	leftOnce    sync.Once
 	once        sync.Once
 
 	// below: only the response reader and the pipeline (under its lock) touch these
@@ -80,7 +84,7 @@ func dialHook() *aacLink {
 }
 
 func newLink(c *net.UnixConn) *aacLink {
-	l := &aacLink{conn: c, q: make(chan []byte, 4096), sent: make(chan struct{}), verdictCh: make(chan struct{}), lastEnd: -1024}
+	l := &aacLink{conn: c, q: make(chan []byte, 4096), sent: make(chan struct{}), verdictCh: make(chan struct{}), left: make(chan struct{}), lastEnd: -1024}
 	go l.send()
 	go l.read()
 	return l
@@ -91,6 +95,7 @@ func (l *aacLink) send() {
 	for m := range l.q {
 		if !l.gone.Load() {
 			if _, err := l.conn.Write(m); err != nil {
+				l.leave()
 				l.giveUp()
 			}
 		}
@@ -100,10 +105,32 @@ func (l *aacLink) send() {
 
 func (l *aacLink) read() {
 	b := make([]byte, 256)
-	if n, err := l.conn.Read(b); err == nil && n > 0 {
+	n, err := l.conn.Read(b)
+	if err == nil && n > 0 {
 		l.verdict.Store(string(b[:n]))
 	}
 	l.verdictOnce.Do(func() { close(l.verdictCh) })
+	if !l.verified() {
+		return
+	}
+	// The hook has taken the packets. It can still give them up (one came too late, one was not as it should be): it says why and
+	// closes, and from there on Engine encodes what it is given. Nobody listened, and what it was given were placeholders (#576).
+	// At the end of a render it closes, too.
+	for err == nil && n > 0 {
+		if n, err = l.conn.Read(b); err == nil && n > 1 {
+			l.leftWhy.Store(string(b[1:n]))
+			l.leave()
+		}
+	}
+	l.leave()
+}
+
+// leave is called by whoever notices first that the hook has hung up, the one that listens to it or the one that sends to it. When it
+// was this helper that hung up, nothing has happened.
+func (l *aacLink) leave() {
+	if l.verified() && !l.gone.Load() {
+		l.leftOnce.Do(func() { close(l.left) })
+	}
 }
 
 // verified reports whether the hook has already answered "V".
@@ -142,6 +169,16 @@ func (l *aacLink) giveUp() {
 		l.conn.Close()
 		l.verdictOnce.Do(func() { close(l.verdictCh) })
 	})
+}
+
+// finish says that no more packets come: the hook gets those that are here and then the end, and lets Engine encode from there on. The
+// frames they belong to may already be with Engine, as placeholders: thrown away with the connection, they were silence at the seam.
+func (l *aacLink) finish() {
+	l.last.Do(func() { close(l.q) })
+	go func() {
+		<-l.sent
+		l.giveUp()
+	}()
 }
 
 // enqueue never blocks the response reader: past the limit the helper gives up instead.
@@ -316,7 +353,7 @@ func (l *aacLink) close() {
 	if l == nil {
 		return
 	}
-	close(l.q)
+	l.last.Do(func() { close(l.q) })
 	t := time.NewTimer(aacDrainWait)
 	defer t.Stop()
 	select {
@@ -331,6 +368,9 @@ func (l *aacLink) result() string {
 		return ""
 	}
 	if v, _ := l.verdict.Load().(string); v == "V" {
+		if why, _ := l.leftWhy.Load().(string); why != "" {
+			return ", encode=renderer, then engine (" + why + ")"
+		}
 		return ", encode=renderer"
 	} else if len(v) > 1 {
 		return ", encode=engine (" + v[1:] + ")"

@@ -300,7 +300,14 @@ func trackNeedsExportRefresh(ctx context.Context, mount string, res **compat.Res
 		}
 		return true
 	}
-	return false
+	// Never filled: the row has the insert's cues alone, and a load takes what the analysis files lack from the note of them.
+	// Cues rekordbox has changed or deleted since would come back, and go into its files with the DJ's next one. t.Row does
+	// not say it: earlier versions brought it up to date and left the cues.
+	if !t.FastKnown {
+		return false
+	}
+	base := enginedb.FastBaseForTrack(vt.Track)
+	return !bytes.Equal(base.Cues, t.FastCues) || !bytes.Equal(base.Loops, t.FastLoops) || base.Active != t.FastActive
 }
 
 func (w *window) markExportRefresh() {
@@ -406,7 +413,9 @@ func dropStaleStageKeys(ctx context.Context, mount string, view *View, uuid stri
 
 // A rules bump clears Built and the export stamp in window.open. Do not
 // require ExportRefresh: it describes a different event (a re-export).
-const previousOffsetRules = rbstate.Rules - 1
+// Rules 7 is the last coordinate migration. Rules 9 changes grid conversion,
+// so Rules 8 rows must not be mistaken for the old offset coordinate system.
+const previousOffsetRules = 7
 
 type migrateOutcome uint8
 
@@ -447,7 +456,10 @@ func (c rulesCandidate) oldCoordinates() bool {
 // .DAT/.EXT/.2EX in order, with the same OneLibrary-only cue fallback.
 // Transient I/O / partial-mount failures return migrateRetry so a later clean
 // mount retries instead of permanently deferring write-back.
-func (w *window) renderRulePair(t *rbstate.Track, vt *ViewTrack) (old, next enginedb.Performance, outcome migrateOutcome) {
+//
+// exact renders the grid as 5.4.0.4 and 5.4.0.5 did, every beat at its whole millisecond: a row they filled is known by
+// that alone.
+func (w *window) renderRulePair(t *rbstate.Track, vt *ViewTrack, exact bool) (old, next enginedb.Performance, outcome migrateOutcome) {
 	if w.partial || w.ctx.Err() != nil {
 		return enginedb.Performance{}, enginedb.Performance{}, migrateRetry
 	}
@@ -554,10 +566,16 @@ func (w *window) renderRulePair(t *rbstate.Track, vt *ViewTrack) (old, next engi
 	if len(t.FastCues) != 0 || len(t.FastLoops) != 0 {
 		mergeFastCues(a, t, rt.SampleRate, rt.SampleCount, rt.Duration)
 	}
+	if exact && len(a.BeatSubUS) == 0 {
+		a.BeatSubUS = make([]uint16, len(a.Beats))
+	}
 	// The legacy trim is only a hypothesis. migrateKept must verify the
 	// old render against the recorded digest AND the grid in SQLite.
 	rt.StartOffsetSamples = info.RekordboxOffset()
-	old, err = enginedb.EncodePerformance(rt, a)
+	// The encoder of the load that filled the row, as in 5.4.0.3 and before: a steady
+	// grid in whole milliseconds is straight in both renders. Rules 9's fits must not
+	// extend a UI-facing mount request.
+	old, err = enginedb.EncodePerformanceOnDemand(rt, a)
 	if err != nil {
 		return enginedb.Performance{}, enginedb.Performance{}, migrateDeferred
 	}
@@ -570,7 +588,7 @@ func (w *window) renderRulePair(t *rbstate.Track, vt *ViewTrack) (old, next engi
 		}
 	}
 	rt.StartOffsetSamples = nextOffset
-	next, err = enginedb.EncodePerformance(rt, a)
+	next, err = enginedb.EncodePerformanceOnDemand(rt, a)
 	if err != nil {
 		return enginedb.Performance{}, enginedb.Performance{}, migrateDeferred
 	}
@@ -582,19 +600,33 @@ func (w *window) migrateKept(b *enginedb.Batch, c rulesCandidate, vt *ViewTrack,
 	if c.fill != nil && c.fill.W != "" && c.fill.W != t.Row {
 		return migrateDeferred, nil
 	}
-	old, next, outcome := w.renderRulePair(t, vt)
+	old, next, outcome := w.renderRulePair(t, vt, false)
 	if outcome != migrateDone {
 		return outcome, w.ctx.Err()
+	}
+	wrote := func(p enginedb.Performance) bool {
+		return bridgeWroteRow(c, enginedb.ImportRow{Beats: p.Beats, QuickCues: p.QuickCues, Loops: p.Loops, ActiveLoops: int64(p.ActiveLoops)})
 	}
 	synced := enginedb.SyncedDigest(nil, row.QuickCues, row.Loops, row.ActiveLoops, row.Genre, row.Comment, row.Label)
 	// A previous write-back may have added pads absent from the original
 	// hook fill. Only a fully settled, unchanged row earns the ms tolerance.
 	settled := t.ANLZDeckOwned && t.WriteBackPending == 0 && bytes.Equal(t.Synced, synced) &&
 		bytes.Equal(t.Written, enginedb.WrittenDigest(row.Beats, row.QuickCues, row.Loops))
-	if !settled && !bridgeWroteRow(c, enginedb.ImportRow{Beats: old.Beats, QuickCues: old.QuickCues, Loops: old.Loops, ActiveLoops: int64(old.ActiveLoops)}) {
-		return migrateDeferred, nil
+	if !settled && !wrote(old) {
+		if old, next, outcome = w.renderRulePair(t, vt, true); outcome != migrateDone {
+			return outcome, w.ctx.Err()
+		}
+		if !wrote(old) {
+			return migrateDeferred, nil
+		}
 	}
 	ok, err := b.RealignImport(w.ctx, t.EngineID, row, old, next, locked, settled)
+	if err == nil && !ok && settled { // nothing waits in it, so only its grid can say that 5.4.0.4 or 5.4.0.5 filled it
+		if old, next, outcome = w.renderRulePair(t, vt, true); outcome != migrateDone {
+			return outcome, w.ctx.Err()
+		}
+		ok, err = b.RealignImport(w.ctx, t.EngineID, row, old, next, locked, settled)
+	}
 	if err != nil {
 		return migrateRetry, err
 	}
@@ -741,6 +773,7 @@ func (w *window) refreshStaleRules() error {
 				return err
 			}
 			t.Perf, t.Written = rbstate.PerfNone, nil
+			t.CuesOwed, t.CuesKept = false, false
 			t.ExportRefresh = false
 			reset++
 		default: // the deck's

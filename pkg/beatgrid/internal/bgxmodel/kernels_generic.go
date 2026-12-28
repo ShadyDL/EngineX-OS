@@ -50,8 +50,8 @@ func diagSSMFwdBwdGeluFast(x, buf, fwParams, bwParams, fwState, bwState []float3
 	}
 }
 
-func hasDotProd() bool         { return false }
-func hasHardwareDotProd() bool { return false }
+func hasDotProd() bool           { return false }
+func hasHardwareDotProd() bool   { return false }
 func setSDOTForTest(bool) func() { return func() {} }
 
 func sgemmPackedI8Fast(a []float32, m, lda int, w *packedMatrix, c []float32, ldc int, _ *sgemmI8Scratch) {

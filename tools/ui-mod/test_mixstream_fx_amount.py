@@ -22,6 +22,7 @@ REPO = Path(__file__).resolve().parents[2]
 BUILD_PACKS = REPO / "tools/ui-mod/build_packs.py"
 sys.path.insert(0, str(REPO / "tools/az01-packer"))
 import legacy_names as legacy
+import packs_once
 
 LAB = Path(legacy.LAB)
 SPEC = importlib.util.spec_from_file_location("ui_mod_build_packs_424", BUILD_PACKS)
@@ -226,7 +227,7 @@ console.log('OK');
             self.skipTest(f"{qrc} not found (run on a host with 5.4.0 qrc)")
         with tempfile.TemporaryDirectory(prefix="mixstream-fx-amount-") as tmp:
             out = Path(tmp) / "packs"
-            r = subprocess.run(
+            r = packs_once.run(
                 [sys.executable, str(BUILD_PACKS), "--qrc", str(qrc), "--out", str(out)],
                 capture_output=True,
                 text=True,

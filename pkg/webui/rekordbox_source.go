@@ -45,7 +45,8 @@ const (
 	rbxCacheDir      = ".rekordbox-cache"
 	rbxMaxFile       = 1 << 30
 	rbxProbeTime     = 3 * time.Second
-	rbxPresenceEvery = 2 * time.Second // shorter than the UI poll, so timer jitter never skips a check
+	rbxPresenceEvery = 2 * time.Second  // shorter than the UI poll, so timer jitter never skips a check
+	rbxPresenceKeep  = 30 * time.Second // a player that is on the link and too busy to answer keeps its medium for so long
 	rbxCopyTime      = 15 * time.Minute
 	rbxPortmap       = 50111
 	rbxArtTime       = 3 * time.Second
@@ -141,6 +142,8 @@ func (s *Server) rekordboxAvailable(ip string) bool {
 type rbxPresence struct {
 	checked, seen time.Time
 	checking      bool
+	found         bool // at the last look that got an answer
+	silent        bool // the last look got none
 }
 
 // rekordboxReady never waits on the network in a UI/browse request. Polls refresh
@@ -174,10 +177,11 @@ func (s *Server) rekordboxReady(ip string) bool {
 			if err == nil {
 				p.seen = time.Now()
 			}
-			p.checking = false
+			p.found, p.checking = err == nil, false
 		}()
 	}
-	return !p.seen.IsZero() && now.Sub(p.seen) <= prolink.DeviceTimeout
+	// Nobody asks while Engine starts again: a computer that answered last time keeps its place until this look is back.
+	return !p.seen.IsZero() && (now.Sub(p.seen) <= prolink.DeviceTimeout || p.checking && p.found)
 }
 
 // rbxName is the computer's name, from the network's reverse lookup of its address. The
@@ -263,6 +267,9 @@ func (g *tidalGateway) rbxPlaylists(ctx context.Context, loc rbxLocation, add fu
 	if host == nil && len(players) == 0 {
 		notice("none")
 		return rbxLocation{}
+	}
+	if host != nil { // for a search, once the page is answered (#580)
+		defer g.rbxIndexStart(host.IP)
 	}
 	defer rbxClaim()()
 	rbxSession.Lock()
@@ -361,8 +368,9 @@ func rbxPlaylistTitle(prefix, label string) string {
 	return title
 }
 
-// rbxRows reads a list of the computer's tracks, and where the first one's file is.
-func (g *tidalGateway) rbxRows(ctx context.Context, ip, list string) ([]prolink.RekordboxTrack, string, error) {
+// rbxRows reads a list of the computer's tracks, and where the first one's file is. role is what the list will be sorted
+// by: a computer is only asked for the ratings, or one of the values of rbxFillColumn, when it is that.
+func (g *tidalGateway) rbxRows(ctx context.Context, ip, list, role string) ([]prolink.RekordboxTrack, string, error) {
 	rbxSession.Lock()
 	defer rbxSession.Unlock()
 	link, err := g.s.rbxDial(ctx, ip)
@@ -381,7 +389,44 @@ func (g *tidalGateway) rbxRows(ctx context.Context, ip, list string) ([]prolink.
 		return nil, "", err
 	}
 	first, _ := link.Path(rows[0].ID)
+	if l, ok := link.(interface {
+		Ratings(playlist uint32, collection bool) (map[uint32]int, error)
+	}); ok && role == "rating" { // a player's medium has them in its rows
+		id, _ := strconv.ParseUint(list, 10, 32)
+		stars, _ := l.Ratings(uint32(id), list == "all")
+		for i := range rows {
+			rows[i].Rating = stars[rows[i].ID]
+		}
+	}
+	if l, ok := link.(rbxColumnLink); ok {
+		rbxFillColumn(l, list, role, rows)
+	}
 	return rows, first, err
+}
+
+// sortRbxRows puts the rows of a player's or a computer's list in the order chosen in the sort menu (#579). Its own order can be turned round
+// as well, as Engine does it with a playlist of a drive.
+func sortRbxRows(ip string, slot byte, rows []prolink.RekordboxTrack, role, order string) []prolink.RekordboxTrack {
+	switch role {
+	case "default", "playorder":
+		if order == "desc" {
+			slices.Reverse(rows)
+		}
+		return rows
+	case "genre", "comment", "year", "dateimported":
+		sortRbxValues(rows, role, order == "desc")
+		return rows
+	}
+	refs, byID := make([]trackRef, len(rows)), make(map[string]prolink.RekordboxTrack, len(rows))
+	for i, t := range rows {
+		refs[i] = rbxTrackRef(ip, slot, t)
+		byID[refs[i].track.ID] = t
+	}
+	sortStreamingTracks(refs, role, order)
+	for i := range refs {
+		rows[i] = byID[refs[i].track.ID]
+	}
+	return rows
 }
 
 // rbxBackgroundPrefetchMax bounds how many tracks a browse's background analysis
@@ -407,6 +452,7 @@ func rbxTrackRef(ip string, slot byte, t prolink.RekordboxTrack) trackRef {
 		BPM:        t.BPM,
 		Key:        key,
 		DurationMS: t.DurationMS,
+		Rating:     t.Rating,
 		Provider:   rekordboxScope,
 	}}
 	if slot == 0 && t.Art != 0 { // a computer's cover; a player's medium is left as it was
@@ -427,7 +473,7 @@ func (g *tidalGateway) rbxRegisterRows(ip string, slot byte, rows []prolink.Reko
 		}
 		admitted = append(admitted, ref)
 		targets = append(targets, rbxPrefetchTarget{id: id, tid: t.ID})
-		v := g.trackJSON(id, ref.track)
+		v := g.rowJSON(id, ref.track)
 		flat := map[string]any{"item": v, "type": "track"}
 		for k, f := range v {
 			flat[k] = f
@@ -449,7 +495,8 @@ func (g *tidalGateway) rbxTracks(w http.ResponseWriter, r *http.Request, ref pla
 	}
 	defer rbxClaim()() // the rows, the file check and the analysis prefetch go before covers
 	prefetch := g.rbxBrowse.begin()
-	rows, first, err := g.rbxRows(r.Context(), ip, list)
+	role, order := g.streamSort(r)
+	rows, first, err := g.rbxRows(r.Context(), ip, list, role)
 	if err != nil && len(rows) == 0 {
 		openErr := errors.New(g.s.rbxText("unreadable"))
 		g.logPlaylistOpenFailure(r, http.StatusBadGateway, ref.list.ID, &ref, openErr)
@@ -480,7 +527,9 @@ func (g *tidalGateway) rbxTracks(w http.ResponseWriter, r *http.Request, ref pla
 	rowStart := max(0, offset-noticeCount)
 	rowEnd := max(rowStart, end-noticeCount)
 	_, slot := rbxMedia(ip)
+	rows = sortRbxRows(ip, slot, rows, role, order)
 	trackItems, pageTargets := g.rbxRegisterRows(ip, slot, rows[rowStart:rowEnd])
+	g.rbxShown.note(ip+"\x00"+list, list != "all", slot != 0, role, rbxShownRows(rows[rowStart:rowEnd], pageTargets))
 	pageItems = append(pageItems, trackItems...)
 	dropped := (rowEnd - rowStart) - len(pageTargets)
 	result := map[string]any{
@@ -586,7 +635,12 @@ func (g *tidalGateway) rbxArt(ctx context.Context, address string) []byte {
 		return nil
 	}
 	defer rekordboxCovers.release()
-	for !rbxArtTake(cancel) {
+	for waits := false; !rbxArtTake(cancel); {
+		if !waits { // the search's read of the collection steps aside for a cover too
+			waits = true
+			rbxArtWaiters.Add(1)
+			defer rbxArtWaiters.Add(-1)
+		}
 		select {
 		case <-ctx.Done():
 			return nil
@@ -618,12 +672,57 @@ func validRekordboxShare(p string) bool {
 	return len(p) <= 512 && !strings.ContainsFunc(p, unicode.IsControl)
 }
 
-// rbxShareRel maps a computer path into the folder shown by its configured share.
-func (s *Server) rbxShareRel(rbPath string) (string, bool) {
-	s.uiMu.Lock()
-	prefix := rbxPath(s.loadUI().RekordboxShare)
-	s.uiMu.Unlock()
-	p := rbxPath(rbPath)
+// rbxSplitDrive extracts a Windows drive letter ("J:\Music\a.mp3", "J:/Music/a.mp3",
+// or "/J:/Music/a.mp3") as uppercase ASCII letter ('J') and clean slash-rooted relative
+// path ("/Music/a.mp3"). Non-Windows paths return hasDrive=false.
+func rbxSplitDrive(p string) (drive byte, rel string, hasDrive bool) {
+	s := strings.ReplaceAll(strings.TrimSpace(p), `\`, "/")
+	s = strings.TrimLeft(s, "/")
+	if len(s) >= 2 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':' && (len(s) == 2 || s[2] == '/') {
+		d := s[0]
+		if d >= 'a' && d <= 'z' {
+			d -= 'a' - 'A'
+		}
+		return d, path.Clean("/" + s[2:]), true
+	}
+	return 0, rbxPath(p), false
+}
+
+// rbxExportDrive returns the Windows drive letter represented by an NFS export directory
+// such as "/J/", "/J", "/J:/", "J:/", "J:\", or "J:" (case-insensitive).
+func rbxExportDrive(ex string) (byte, bool) {
+	s := strings.TrimSpace(strings.ReplaceAll(ex, `\`, "/"))
+	s = strings.Trim(s, "/")
+	if len(s) == 2 && s[1] == ':' {
+		s = s[:1]
+	}
+	if len(s) == 1 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) {
+		d := s[0]
+		if d >= 'a' && d <= 'z' {
+			d -= 'a' - 'A'
+		}
+		return d, true
+	}
+	return 0, false
+}
+
+// rbxCanonicalDrivePath normalizes a Windows drive letter in a cleaned rbxPath to uppercase
+// ("/j:/Music/a.mp3" -> "/J:/Music/a.mp3") so prefix comparisons do not fail on drive case.
+func rbxCanonicalDrivePath(p string) string {
+	if d, rel, ok := rbxSplitDrive(p); ok {
+		if rel == "/" {
+			return fmt.Sprintf("/%c:", d)
+		}
+		return fmt.Sprintf("/%c:%s", d, rel)
+	}
+	return rbxPath(p)
+}
+
+// rbxCutSharePrefix strips one configured folder prefix from rbPath, allowing Windows
+// drive-letter case differences ("j:\Music" vs "J:\Music").
+func rbxCutSharePrefix(rbPath, rawPrefix string) (string, bool) {
+	prefix := rbxCanonicalDrivePath(rawPrefix)
+	p := rbxCanonicalDrivePath(rbPath)
 	if prefix != "/" {
 		rest, ok := strings.CutPrefix(p, prefix)
 		if !ok || !strings.HasPrefix(rest, "/") {
@@ -634,30 +733,233 @@ func (s *Server) rbxShareRel(rbPath string) (string, bool) {
 	return prolink.SafeRel(p)
 }
 
+// rbxShareRels maps a computer path into candidate relative paths inside configured shares.
+// Multiple folders may be separated with ';' (for example "J:\Music; C:\Music" on Windows);
+// the full setting is tried verbatim first so a folder containing ';' keeps working.
+func (s *Server) rbxShareRels(rbPath string) []string {
+	s.uiMu.Lock()
+	raw := strings.TrimSpace(s.loadUI().RekordboxShare)
+	s.uiMu.Unlock()
+	var out []string
+	add := func(prefix string) {
+		if rel, ok := rbxCutSharePrefix(rbPath, prefix); ok && !slices.Contains(out, rel) {
+			out = append(out, rel)
+		}
+	}
+	if raw == "" {
+		add("")
+		return out
+	}
+	add(raw)
+	if strings.Contains(raw, ";") {
+		for _, part := range strings.Split(raw, ";") {
+			if part = strings.TrimSpace(part); part != "" {
+				add(part)
+			}
+		}
+	}
+	return out
+}
+
+// rbxShareRel maps a computer path into the folder shown by its configured share.
+func (s *Server) rbxShareRel(rbPath string) (string, bool) {
+	rels := s.rbxShareRels(rbPath)
+	if len(rels) == 0 {
+		return "", false
+	}
+	return rels[0], true
+}
+
 func (s *Server) rbxShareFile(rbPath string) (file, root string) {
-	rel, ok := s.rbxShareRel(rbPath)
-	if !ok {
+	rels := s.rbxShareRels(rbPath)
+	if len(rels) == 0 {
 		return "", ""
 	}
-	for _, m := range s.loadMounts() {
-		if !mountedAt(m.MountPoint) {
-			continue
-		}
-		// macOS keeps names in either Unicode form; the share may show the other one.
-		for _, name := range []string{rel, norm.NFC.String(rel), norm.NFD.String(rel)} {
-			if st, err := os.Stat(filepath.Join(m.MountPoint, name)); err == nil && st.Mode().IsRegular() {
-				return filepath.Join(m.MountPoint, name), m.MountPoint
+	mounts := s.loadMounts()
+	for _, rel := range rels {
+		for _, m := range mounts {
+			if !mountedAt(m.MountPoint) {
+				continue
+			}
+			// macOS keeps names in either Unicode form; the share may show the other one.
+			for _, name := range []string{rel, norm.NFC.String(rel), norm.NFD.String(rel)} {
+				if st, err := os.Stat(filepath.Join(m.MountPoint, name)); err == nil && st.Mode().IsRegular() {
+					return filepath.Join(m.MountPoint, name), m.MountPoint
+				}
 			}
 		}
 	}
 	return "", ""
 }
 
+type rbxNFSTarget struct {
+	export string
+	path   string
+	utf8   bool
+}
+
 type rbxRemote struct {
-	nfs   *prolink.NFSClient
-	mount RemoteMount
-	path  string
-	info  os.FileInfo
+	nfs     *prolink.NFSClient
+	export  string
+	utf8    bool
+	nfsInfo *prolink.NFSFile
+	mount   RemoteMount
+	path    string
+	info    os.FileInfo
+}
+
+// rbxMatchExport checks whether an NFS export from MOUNTPROC_EXPORT covers rbPath, returning
+// the relative lookup path inside that export and a specificity score (higher = more specific).
+func rbxMatchExport(rbPath string, ex prolink.NFSExport) (rel string, score int, ok bool) {
+	dir := strings.TrimSpace(ex.Dir)
+	if dir == "" {
+		return "", 0, false
+	}
+	drive, driveRel, hasDrive := rbxSplitDrive(rbPath)
+	if dir == "/" {
+		return rbxPath(rbPath), 1, true
+	}
+	if hasDrive {
+		if exDrive, isDriveRoot := rbxExportDrive(dir); isDriveRoot {
+			if exDrive == drive {
+				return driveRel, 10, true
+			}
+			return "", 0, false
+		}
+	}
+	// Subdirectory export, e.g. "/Users/dj/Music", "J:\Music", or "/J/Music".
+	normEx := rbxCanonicalDrivePath(dir)
+	normPath := rbxCanonicalDrivePath(rbPath)
+	if rest, matched := strings.CutPrefix(normPath, normEx); matched && strings.HasPrefix(rest, "/") {
+		return rest, len(normEx) + 100, true
+	}
+	// Pioneer-style "/J/Music" export matched against "J:\Music\track.mp3".
+	if hasDrive {
+		slashEx := path.Clean("/" + strings.ReplaceAll(dir, `\`, "/"))
+		drivePrefix := fmt.Sprintf("/%c/", drive)
+		if len(slashEx) > 3 && strings.EqualFold(slashEx[:3], drivePrefix) {
+			sub := slashEx[2:] // "/Music"
+			if rest, matched := strings.CutPrefix(driveRel, sub); matched && strings.HasPrefix(rest, "/") {
+				return rest, len(slashEx) + 100, true
+			}
+		}
+	}
+	return "", 0, false
+}
+
+// rbxResolveNFS finds the NFS export, lookup path, and wire encoding (UTF-16LE vs UTF-8)
+// that reach rbPath on a rekordbox computer. macOS rekordbox exports "/"; Windows rekordbox
+// (e.g. 7.3.0) rejects MOUNT "/" with NFS error 13 (EACCES) and exports per-drive roots (#512).
+func rbxResolveNFS(ctx context.Context, c *prolink.NFSClient, rbPath string) (rbxNFSTarget, prolink.NFSFile, error) {
+	p := rbxPath(rbPath)
+	// Explicit non-root export override (e.g. tests mounting "/C/"): try it first.
+	if rbxExport != "/" {
+		if _, info, err := c.Lookup(ctx, rbxExport, p); err == nil {
+			return rbxNFSTarget{export: rbxExport, path: p, utf8: c.UTF8}, info, nil
+		} else {
+			return rbxNFSTarget{}, prolink.NFSFile{}, err
+		}
+	}
+	drive, driveRel, hasDrive := rbxSplitDrive(rbPath)
+	var candidates []rbxNFSTarget
+	seen := map[rbxNFSTarget]bool{}
+	add := func(t rbxNFSTarget) {
+		if t.export == "" || t.path == "" || t.path == "/" || seen[t] {
+			return
+		}
+		seen[t] = true
+		candidates = append(candidates, t)
+	}
+
+	// Ask MOUNTPROC_EXPORT first so we match the server's exact export strings and encoding.
+	var exportedNames []string
+	exports, expErr := c.Exports(ctx)
+	if expErr == nil && len(exports) > 0 {
+		type scored struct {
+			t     rbxNFSTarget
+			score int
+		}
+		var matched []scored
+		for _, ex := range exports {
+			exportedNames = append(exportedNames, ex.Dir)
+			if rel, sc, ok := rbxMatchExport(rbPath, ex); ok {
+				matched = append(matched, scored{rbxNFSTarget{export: ex.Dir, path: rel, utf8: ex.UTF8}, sc})
+			}
+		}
+		slices.SortStableFunc(matched, func(a, b scored) int { return b.score - a.score })
+		for _, m := range matched {
+			add(m.t)
+		}
+	} else if expErr != nil {
+		// Fall through to drive-letter / root candidates when mountd answered proc 5 with an
+		// RPC error (e.g. PROC_UNAVAIL) or an unparseable export list, but abort immediately
+		// when portmapper or mountd did not reply at all (network unreachable / host silent).
+		msg := expErr.Error()
+		if !strings.Contains(msg, "RPC program 100005") &&
+			!strings.Contains(msg, "NFS call rejected") &&
+			!strings.Contains(msg, "short NFS reply") &&
+			!strings.Contains(msg, "oversized NFS field") {
+			return rbxNFSTarget{}, prolink.NFSFile{}, expErr
+		}
+	}
+
+	// Fallback candidates when MOUNTPROC_EXPORT is unimplemented, empty, or did not match.
+	addFallback := func(utf8 bool) {
+		if hasDrive {
+			for _, ex := range []string{
+				fmt.Sprintf("/%c/", drive),
+				fmt.Sprintf("/%c:/", drive),
+				fmt.Sprintf("%c:/", drive),
+				fmt.Sprintf(`%c:\`, drive),
+				fmt.Sprintf("%c:", drive),
+				fmt.Sprintf("/%c/", drive+'a'-'A'),
+			} {
+				add(rbxNFSTarget{export: ex, path: driveRel, utf8: utf8})
+			}
+			add(rbxNFSTarget{export: "/", path: p, utf8: utf8})
+			add(rbxNFSTarget{export: "/", path: fmt.Sprintf("/%c%s", drive, driveRel), utf8: utf8})
+		} else {
+			add(rbxNFSTarget{export: "/", path: p, utf8: utf8})
+		}
+	}
+	addFallback(false)
+	// Keep UTF-8 fallbacks behind UTF-16LE so Pioneer servers are queried natively first.
+	utf16Count := len(candidates)
+	addFallback(true)
+
+	var lastErr error
+	mountAnswered := false
+	for i, cand := range candidates {
+		if i >= utf16Count && !mountAnswered && len(exports) == 0 {
+			break
+		}
+		c.UTF8 = cand.utf8
+		_, info, err := c.Lookup(ctx, cand.export, cand.path)
+		if err == nil {
+			return cand, info, nil
+		}
+		lastErr = err
+		var me *prolink.NFSMountError
+		if errors.As(err, &me) {
+			mountAnswered = true
+			continue
+		}
+		// LOOKUP returned an NFS error (e.g. ENOENT inside a mounted export): try other candidates
+		// in case a more specific export or alternative path layout succeeds, but abort immediately
+		// on network/timeout/portmap errors.
+		if strings.Contains(err.Error(), ": NFS error ") {
+			mountAnswered = true
+			continue
+		}
+		break
+	}
+	if lastErr == nil {
+		lastErr = errors.New("prolink: no matching NFS export")
+	}
+	if len(exportedNames) > 0 {
+		lastErr = fmt.Errorf("%w (exports: %s)", lastErr, strings.Join(exportedNames, ", "))
+	}
+	return rbxNFSTarget{}, prolink.NFSFile{}, lastErr
 }
 
 // rbxFind checks a kernel-mounted share, Go SMB, then the computer's NFS export.
@@ -670,10 +972,12 @@ func (g *tidalGateway) rbxFind(ctx context.Context, ip, rbPath string) (file, ro
 		ctx, cancel := context.WithTimeout(ctx, rbxProbeTime)
 		defer cancel()
 		c := rbxPlayerNFS(net.ParseIP(host))
-		if _, _, err = c.Lookup(ctx, export, rbxPath(rbPath)); err != nil {
+		p := rbxPath(rbPath)
+		_, info, err := c.Lookup(ctx, export, p)
+		if err != nil {
 			return "", "", nil, err
 		}
-		return "", "", &rbxRemote{nfs: c}, nil
+		return "", "", &rbxRemote{nfs: c, export: export, path: p, nfsInfo: &info}, nil
 	}
 	if file, root = g.s.rbxShareFile(rbPath); file != "" {
 		return file, root, nil, nil
@@ -684,25 +988,30 @@ func (g *tidalGateway) rbxFind(ctx context.Context, ip, rbPath string) (file, ro
 	ctx, cancel := context.WithTimeout(ctx, rbxProbeTime)
 	defer cancel()
 	c := rbxNFS(net.ParseIP(ip))
-	if _, _, err = c.Lookup(ctx, rbxExport, rbxPath(rbPath)); err != nil {
+	target, info, err := rbxResolveNFS(ctx, c, rbPath)
+	if err != nil {
 		return "", "", nil, err
 	}
-	return "", "", &rbxRemote{nfs: c}, nil
+	return "", "", &rbxRemote{nfs: c, export: target.export, path: target.path, utf8: target.utf8, nfsInfo: &info}, nil
 }
 
 func (g *tidalGateway) rbxFindSMB(ctx context.Context, rbPath string) *rbxRemote {
-	if rel, ok := g.s.rbxShareRel(rbPath); ok {
-		probe, cancel := context.WithTimeout(ctx, rbxProbeTime)
-		defer cancel()
-		for _, m := range g.s.loadMounts() {
-			if !m.Enabled || (m.Protocol != "smb" && m.Protocol != "cifs") || mountedAt(m.MountPoint) {
-				continue
-			}
-			c, e := smbclient.Dial(probe, m.smbURL(), m.Username, m.Password, nil)
-			if e != nil {
-				log.Printf("stream-sync: provider=rekordbox step=find via=smb result=failed error=%v", e)
-				continue
-			}
+	rels := g.s.rbxShareRels(rbPath)
+	if len(rels) == 0 {
+		return nil
+	}
+	probe, cancel := context.WithTimeout(ctx, rbxProbeTime)
+	defer cancel()
+	for _, m := range g.s.loadMounts() {
+		if !m.Enabled || (m.Protocol != "smb" && m.Protocol != "cifs") || mountedAt(m.MountPoint) {
+			continue
+		}
+		c, e := smbclient.Dial(probe, m.smbURL(), m.Username, m.Password, nil)
+		if e != nil {
+			log.Printf("stream-sync: provider=rekordbox step=find via=smb result=failed error=%v", e)
+			continue
+		}
+		for _, rel := range rels {
 			for _, name := range []string{rel, norm.NFC.String(rel), norm.NFD.String(rel)} {
 				p := path.Join(c.Root, name)
 				if info, e := c.Share.Stat(p); e == nil && info.Mode().IsRegular() {
@@ -710,8 +1019,8 @@ func (g *tidalGateway) rbxFindSMB(ctx context.Context, rbPath string) *rbxRemote
 					return &rbxRemote{mount: m, path: p, info: info}
 				}
 			}
-			c.Close()
 		}
+		c.Close()
 	}
 	return nil
 }
@@ -719,7 +1028,12 @@ func (g *tidalGateway) rbxFindSMB(ctx context.Context, rbPath string) *rbxRemote
 // rbxPrepare gives a rekordbox row the audio file it plays from, as a drive row has one.
 func (g *tidalGateway) rbxPrepare(ctx context.Context, id int64, ref trackRef) (trackRef, error) {
 	if st, err := os.Stat(ref.file); err == nil && st.Mode().IsRegular() {
-		return ref, nil
+		if !g.rbxOwnerKindStale(ctx, id, ref) {
+			g.rbxLoadAgain(ctx, id, ref)
+			return ref, nil
+		}
+		// The owner's library row changed grid kind since this track was analysed: prepare again
+		// (the copy is reused) so this load gets the row's grid (rekordbox_owner_grid.go).
 	}
 	parts := strings.Split(ref.track.ID, "\x00")
 	tid, err := strconv.ParseUint(parts[len(parts)-1], 10, 32)
@@ -752,7 +1066,7 @@ func (g *tidalGateway) rbxPrepare(ctx context.Context, id int64, ref trackRef) (
 	if remote != nil {
 		if remote.nfs != nil {
 			via = "nfs"
-			file, root, err = g.rbxStage(ctx, remote.nfs, parts[1], rbPath)
+			file, root, err = g.rbxStageRemote(ctx, remote, parts[1], rbPath)
 		} else {
 			via = "smb"
 			file, root, err = g.rbxStageCopy(remote.mount.smbURL()+" "+remote.mount.Username, rbPath, remote.info.Size(), remote.info.ModTime().Unix(), func(ctx context.Context, w io.Writer) error {
@@ -785,15 +1099,12 @@ func (g *tidalGateway) rbxPrepare(ctx context.Context, id int64, ref trackRef) (
 	// ready for most tracks; a load it did not reach waits for its own, within bounds.
 	rbxAnalysisJobs.Add(1)
 	written := make(chan struct{})
+	overNFS := via == "nfs" // decided here: the job never reads the share and mount state
 	go func() {
 		defer close(written)
-		g.rbxWriteAnalysis(id, parts[1], uint32(tid), rbPath, file)
+		g.rbxWriteAnalysis(id, parts[1], uint32(tid), rbPath, file, overNFS)
 	}()
-	select {
-	case <-written:
-	case <-time.After(rbxAnalysisWait):
-	case <-ctx.Done():
-	}
+	rbxAwaitAnalysis(ctx, written)
 	ref.file, ref.drive = file, root
 	g.mu.Lock()
 	g.tracks[id] = ref
@@ -801,19 +1112,92 @@ func (g *tidalGateway) rbxPrepare(ctx context.Context, id int64, ref trackRef) (
 	return ref, nil
 }
 
+// rbxAwaitAnalysis holds a load's answer for its analysis, within bounds.
+func rbxAwaitAnalysis(ctx context.Context, written <-chan struct{}) {
+	select {
+	case <-written:
+	case <-time.After(rbxAnalysisWait):
+	case <-ctx.Done():
+	}
+}
+
+// rbxLoadAgain is the load of a track whose audio is already here. The hook is let in again
+// (Engine's row may still be empty, and a player's track has no other mark), and a track with no
+// analysis at all, because its first read failed or is still running, is read now (#434). One
+// that is cached stays as it is: Engine fills only an empty row. The load never fails here.
+func (g *tidalGateway) rbxLoadAgain(ctx context.Context, id int64, ref trackRef) {
+	parts := strings.Split(ref.track.ID, "\x00")
+	if len(parts) != 3 {
+		return
+	}
+	tid, err := strconv.ParseUint(parts[2], 10, 32)
+	if err != nil {
+		return
+	}
+	rbxMarkLoading()
+	if rbxAnalysisReady(id) || rbxRunning(ref.file) != nil { // a copy still arriving has its own read
+		return
+	}
+	key := parts[1]
+	if ip, slot := rbxMedia(key); slot == 0 && !g.s.rekordboxReady(ip) || slot != 0 && !rbxMediaReady(ip) {
+		return // the source is gone: nothing to wait for
+	}
+	rbxAnalysisJobs.Add(1) // rbxWriteAnalysis takes it over
+	written := make(chan struct{})
+	go func() {
+		defer close(written)
+		dial, cancel := context.WithTimeout(context.Background(), rbxProbeTime)
+		defer cancel()
+		release := rbxClaim()
+		rbxSession.Lock()
+		link, err := g.s.rbxDial(dial, key)
+		var rbPath string
+		if err == nil {
+			rbPath, err = link.Path(uint32(tid))
+			link.Close()
+		}
+		rbxSession.Unlock()
+		release()
+		if err != nil {
+			rbxAnalysisJobs.Done()
+			return
+		}
+		_, slot := rbxMedia(key)
+		g.rbxWriteAnalysis(id, key, uint32(tid), rbPath, ref.file, slot != 0)
+	}()
+	rbxAwaitAnalysis(ctx, written)
+}
+
 // rbxStage starts the copy of a track from the computer's NFS export into a drive's cache
 // folder, within the Pro DJ Link staging budget (the oldest copies make room), and returns
 // the file it will be: the copy goes on while the manifest and stream requests are answered.
 func (g *tidalGateway) rbxStage(ctx context.Context, c *prolink.NFSClient, ip, rbPath string) (file, root string, err error) {
-	p, export := rbxPath(rbPath), rbxExport
-	if _, slot := rbxMedia(ip); slot != 0 {
+	return g.rbxStageRemote(ctx, &rbxRemote{nfs: c}, ip, rbPath)
+}
+
+func (g *tidalGateway) rbxStageRemote(ctx context.Context, remote *rbxRemote, ip, rbPath string) (file, root string, err error) {
+	c := remote.nfs
+	export, p := remote.export, remote.path
+	var info prolink.NFSFile
+	if export != "" && p != "" && remote.nfsInfo != nil {
+		c.UTF8 = remote.utf8
+		info = *remote.nfsInfo
+	} else if _, slot := rbxMedia(ip); slot != 0 {
 		export, _ = prolink.SlotExport(slot)
+		p = rbxPath(rbPath)
+		_, info, err = c.Lookup(ctx, export, p)
+		if err != nil {
+			return "", "", err
+		}
+	} else {
+		target, got, rerr := rbxResolveNFS(ctx, c, rbPath)
+		if rerr != nil {
+			return "", "", rerr
+		}
+		export, p, info = target.export, target.path, got
+		c.UTF8 = target.utf8
 	}
-	_, info, err := c.Lookup(ctx, export, p)
-	if err != nil {
-		return "", "", err
-	}
-	return g.rbxStageCopy(ip, p, int64(info.Size), int64(info.MTime), func(ctx context.Context, w io.Writer) error {
+	return g.rbxStageCopy(ip, rbxPath(rbPath), int64(info.Size), int64(info.MTime), func(ctx context.Context, w io.Writer) error {
 		_, err := c.FetchTo(ctx, export, p, w, rbxMaxFile)
 		return err
 	})

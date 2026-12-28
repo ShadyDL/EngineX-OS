@@ -926,7 +926,7 @@ func TestAAC2ResumeSilentAcceptFallsBackWithinResumeHeaderTimeout(t *testing.T) 
 		lanResumeHeaderTimeout = oldHdr
 	})
 
-	sockPath := filepath.Join(t.TempDir(), "stems-aac-silent.sock")
+	sockPath := filepath.Join(t.TempDir(), "aac-silent.sock")
 	ln, err := net.ListenUnix("unixpacket", &net.UnixAddr{Name: sockPath, Net: "unixpacket"})
 	if err != nil {
 		t.Fatal(err)
@@ -1119,7 +1119,7 @@ func TestAAC2ResumeHeaderTimeoutIsOneBudgetAcrossBusyRetries(t *testing.T) {
 		lanResumeHeaderTimeout = oldHdr
 	})
 
-	sockPath := filepath.Join(t.TempDir(), "stems-aac-silent.sock")
+	sockPath := filepath.Join(t.TempDir(), "aac-silent.sock")
 	ln, err := net.ListenUnix("unixpacket", &net.UnixAddr{Name: sockPath, Net: "unixpacket"})
 	if err != nil {
 		t.Fatal(err)
@@ -1320,7 +1320,7 @@ func TestAAC2ResumeRejectsPackedStemsMismatch(t *testing.T) {
 		lanResumeHeaderTimeout = oldHdr
 	})
 
-	sockPath := filepath.Join(t.TempDir(), "stems-aac-silent.sock")
+	sockPath := filepath.Join(t.TempDir(), "aac-silent.sock")
 	ln, err := net.ListenUnix("unixpacket", &net.UnixAddr{Name: sockPath, Net: "unixpacket"})
 	if err != nil {
 		t.Fatal(err)

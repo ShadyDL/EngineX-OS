@@ -160,3 +160,18 @@ var Rekordbox7 = Timeline{Name: "rekordbox-7", Version: 2, Rules: []Rule{
 	{"wav", 0, Measured, "#178 reference WAV"},
 	{"aiff", 0, Inferred, "lossless"},
 }}
+
+const evTraktor = "reasoning, not a measurement (#505): Traktor is not a gapless player, so it keeps the encoder " +
+	"delay and the 529-sample decoder delay, and it is taken to skip the Xing/Info/VBRI tag frame; DJ-software " +
+	"conversion reports of a one-frame Traktor-rekordbox shift on files with a tag frame and none without one fit " +
+	"this rule next to Rekordbox7 (not verified here); to be measured on a Traktor-prepared file"
+
+// Traktor is Traktor Pro's MP3 timeline, used to place the cues and grids Traktor embeds in an MP3 (#505).
+// Every rule is Inferred: no Traktor decode was measured here. Junk before the first frame stays Open.
+var Traktor = Timeline{Name: "traktor", Version: 1, Rules: []Rule{
+	{"mp3:Xing:*", AtomF, Inferred, evTraktor},
+	{"mp3:Info:*", AtomF, Inferred, evTraktor},
+	{"mp3:VBRI:*", AtomF, Inferred, evTraktor},
+	{"mp3:none:*", 0, Inferred, evTraktor},
+	{"mp3:*", 0, Open, "junk before the first frame: not known for Traktor"},
+}}

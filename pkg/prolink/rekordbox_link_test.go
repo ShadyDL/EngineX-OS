@@ -153,7 +153,7 @@ func (f *fakeRekordbox) serve(c net.Conn) {
 			start, n := m.args[1].n, m.args[2].n
 			c.Write(compactWire(m.tx, 0x4001, dbNumber(0x3000), dbNumber(n)))
 			for _, it := range pending[start : start+n] {
-				c.Write(compactWire(m.tx, 0x4101, it.fields()...))
+				c.Write(compactWire(m.tx, 0x4101, it.row(false)...))
 			}
 			c.Write(compactWire(m.tx, 0x4201, dbNumber(0x3000), dbNumber(0)))
 		case 0x2204, 0x2004, 0x2904, 0x2104, 0x2b04, 0x2c04, 0x2003:
@@ -503,6 +503,40 @@ func TestRekordboxTracksJoinArtistTempoAndKeyByIDInTheListsOrder(t *testing.T) {
 	f.mu.Unlock()
 	if lists != 4 { // plain, artist, tempo/key and duration: never one request per row
 		t.Fatalf("%d track list requests", lists)
+	}
+}
+
+// #579: the stars are in the order "by rating", in the row's parent. A track without any is not named with one.
+func TestRekordboxRatingsAreAskedWithTheRatingOrder(t *testing.T) {
+	f := newFakeRekordbox(t, map[uint16][]dbItem{0x1004: {{id: 1, kind: 4, label: "A"}}, 0x1105: {{id: 1, kind: 4, label: "A"}}})
+	f.sorted = map[uint32][]dbItem{5: {{parent: 0, id: 3, kind: 0x0a04, label: "C"}, {parent: 2, id: 1, kind: 0x0a04, label: "A"}, {parent: 5, id: 2, kind: 0x0a04, label: "B"},
+		{parent: 12800, id: 4, kind: 0x0d04, label: "another column"}, {parent: 200, id: 5, kind: 0x0a04, label: "no number of stars"}}}
+	l, err := dialRekordbox(context.Background(), net.IPv4(127, 0, 0, 1), f.port(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	want := map[uint32]int{1: 2, 2: 5}
+	if got, err := l.Ratings(9, false); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("a playlist's stars: %v %v", got, err)
+	}
+	if got, err := l.Ratings(0, true); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("the collection's stars: %v %v", got, err)
+	}
+	var lists [][]uint32
+	f.mu.Lock()
+	for _, m := range f.seen {
+		if m.kind == 0x1105 || m.kind == 0x1004 {
+			var args []uint32
+			for _, a := range m.args[1:] {
+				args = append(args, a.n)
+			}
+			lists = append(lists, args)
+		}
+	}
+	f.mu.Unlock()
+	if !reflect.DeepEqual(lists, [][]uint32{{5, 9, 0}, {5}}) {
+		t.Fatalf("asked as %v", lists)
 	}
 }
 

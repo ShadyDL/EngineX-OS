@@ -51,11 +51,19 @@ var ErrUnsupportedOverviewFormat = errors.New("analyzer: overview peaks: unsuppo
 type OverviewPeaks struct {
 	Raw        [OverviewRawSize]byte
 	Compressed []byte
-	SampleRate int
-	Channels   int
-	Samples    int64
-	Format     string
-	Trailer    [3]byte
+	// Scaled reports that a band passed the fixed grid (127 for a peak of 1.0) and was scaled so its loudest bin
+	// is 127 for drawing; such bytes are not levels, so Track Gain must not estimate from them (see Loudness).
+	Scaled bool
+	// Loudness is the BS.1770-4 reading of the same decode, made with Track Gain's own stereo meter (what
+	// MeasureFileLoudness gives for the file); HasLoudness is false where it would not be that reading (a decoder
+	// that only gives a mono mix of a stereo source) or the track has no loudness (below the gates).
+	Loudness    FileLoudness
+	HasLoudness bool
+	SampleRate  int
+	Channels    int
+	Samples     int64
+	Format      string
+	Trailer     [3]byte
 }
 
 // OverviewFileFingerprint hashes the exact file size plus the first and last
@@ -288,6 +296,7 @@ func pruneOverviewSidecars(dir, keepPath string, maxEntries int) {
 		_ = os.Remove(base + ".replay")
 		_ = os.Remove(base + ".replay.arm")
 		_ = os.Remove(base + ".replay.run")
+		_ = os.Remove(base + ".lufs")
 	}
 }
 
@@ -370,6 +379,14 @@ type peakFilterBank struct {
 	bucketWidth         int64
 	bucketIdx           int
 	nextBucketStart     int64
+
+	// Track Gain's stereo meter on the same samples (a mono source feeds both sides, as MeasureFileLoudness
+	// does). loudExact is false for a mono mix of a stereo source, which is not the reading Track Gain makes.
+	meter     *LoudnessMeter
+	meterL    [1024]float32
+	meterR    [1024]float32
+	meterN    int
+	loudExact bool
 }
 
 func newPeakFilterBank(sr, ch, bps int, total int64) (*peakFilterBank, error) {
@@ -400,6 +417,7 @@ func newPeakFilterBank(sr, ch, bps int, total int64) (*peakFilterBank, error) {
 		hpL:   makeButterworthHP2(highCut, float64(sr)),
 		hpR:   makeButterworthHP2(highCut, float64(sr)),
 	}
+	b.meter, b.loudExact = NewStereoLoudnessMeter(sr), ch <= 2
 	if total > 0 {
 		b.nextBinStart = (total + OverviewEntries - 1) / OverviewEntries
 		if b.nextBinStart < 1 {
@@ -452,6 +470,13 @@ func (b *peakFilterBank) feedInt32(s0, s1 []int32) {
 		return
 	}
 
+	for i := 0; i < bs; i++ { // the kernel below filters the samples itself: give the meter the same frames
+		var xR float32
+		if s1 != nil {
+			xR = float32(s1[i]) * b.scale
+		}
+		b.meterPush(float32(s0[i])*b.scale, xR, s1 != nil)
+	}
 	lb0, lb1, lb2, la1, la2 := b.lpL.b0, b.lpL.b1, b.lpL.b2, b.lpL.a1, b.lpL.a2
 	lz1L, lz2L, lz1R, lz2R := b.lpL.z1, b.lpL.z2, b.lpR.z1, b.lpR.z2
 	m1b0, m1b2, m1a1, m1a2 := b.bp1L.b0, b.bp1L.b2, b.bp1L.a1, b.bp1L.a2
@@ -599,7 +624,35 @@ func (b *peakFilterBank) feedInt32(s0, s1 []int32) {
 	b.hpL.z1, b.hpL.z2, b.hpR.z1, b.hpR.z2 = hz1L, hz2L, hz1R, hz2R
 }
 
+// meterPush feeds one frame to the loudness meter (buffered); a mono frame feeds both sides.
+func (b *peakFilterBank) meterPush(xL, xR float32, stereo bool) {
+	if !stereo {
+		xR = xL
+	}
+	b.meterL[b.meterN], b.meterR[b.meterN] = xL, xR
+	if b.meterN++; b.meterN == len(b.meterL) {
+		b.meterFlush()
+	}
+}
+
+func (b *peakFilterBank) meterFlush() {
+	if b.meterN > 0 {
+		b.meter.WriteStereo(b.meterL[:b.meterN], b.meterR[:b.meterN])
+		b.meterN = 0
+	}
+}
+
+// meterBlock feeds a block of frames (right nil: mono, both sides) after any buffered frames.
+func (b *peakFilterBank) meterBlock(left, right []float32) {
+	b.meterFlush()
+	if right == nil {
+		right = left
+	}
+	b.meter.WriteStereo(left, right)
+}
+
 func (b *peakFilterBank) pushFloatSample(xL, xR float32, stereo bool) {
+	b.meterPush(xL, xR, stereo)
 	y := b.lpL.b0*xL + b.lpL.z1
 	b.lpL.z1 = b.lpL.b1*xL - b.lpL.a1*y + b.lpL.z2
 	b.lpL.z2 = b.lpL.b2*xL - b.lpL.a2*y
@@ -759,27 +812,28 @@ func (b *peakFilterBank) finish(format string) (*OverviewPeaks, error) {
 	step := float64(b.sampleIdx) / float64(OverviewEntries)
 	binary.BigEndian.PutUint64(out.Raw[16:24], math.Float64bits(step))
 
+	// The deck's Half and Tri-Band strips draw each bin divided by its band's trailer byte, so only a bin's
+	// ratio to the band's loudest bin is ever seen. The bytes are the peaks on a fixed grid (127 for a peak of
+	// 1.0), and they used to be clamped at 127: the filtered peaks of a loud master pass 1.0 in nearly every bin,
+	// so every bin equalled the trailer and the strip was one flat full-height band (maintainer's photo,
+	// 2026-12-20). A band that stays within the grid keeps its bytes exactly; only a band that passes 127 is
+	// scaled so its loudest bin is 127 (Scaled), and Track Gain then gets the measured Loudness instead.
+	var l, m, h [OverviewEntries]byte
+	sl, sm, sh := peakBandBytes(&b.pkL, &l), peakBandBytes(&b.pkM, &m), peakBandBytes(&b.pkH, &h)
+	out.Scaled = sl || sm || sh
 	var maxL, maxM, maxH byte
 	for i := 0; i < OverviewEntries; i++ {
-		l := clampPeakByte(b.pkL[i])
-		m := clampPeakByte(b.pkM[i])
-		h := clampPeakByte(b.pkH[i])
 		off := 24 + i*3
-		out.Raw[off] = l
-		out.Raw[off+1] = m
-		out.Raw[off+2] = h
-		if l > maxL {
-			maxL = l
-		}
-		if m > maxM {
-			maxM = m
-		}
-		if h > maxH {
-			maxH = h
-		}
+		out.Raw[off], out.Raw[off+1], out.Raw[off+2] = l[i], m[i], h[i]
+		maxL, maxM, maxH = max(maxL, l[i]), max(maxM, m[i]), max(maxH, h[i])
 	}
 	out.Trailer = [3]byte{maxL, maxM, maxH}
 	copy(out.Raw[OverviewRawSize-3:], out.Trailer[:])
+	b.meterFlush()
+	if lr, ok := b.meter.Result(); ok && b.loudExact {
+		out.Loudness = FileLoudness{LUFS: lr.LUFS, PeakDB: lr.PeakDBFS(), Stereo: true}
+		out.HasLoudness = true
+	}
 	z, err := enginedb.QCompress(out.Raw[:])
 	if err != nil {
 		return nil, err
@@ -788,15 +842,38 @@ func (b *peakFilterBank) finish(format string) (*OverviewPeaks, error) {
 	return out, nil
 }
 
-func clampPeakByte(v float32) byte {
-	iv := int(math.Round(float64(v) * 127.0))
-	if iv < 0 {
+// peakQuantumCap bounds a bin on the peak grid: 64 times full scale, which no decoded peak reaches.
+const peakQuantumCap = 127 * 64
+
+// peakQuantum is a bin's peak on the old fixed grid (127 for a peak of 1.0) without the old clamp at 127;
+// 0 for a negative, NaN or infinite value. Rounding on this grid first keeps the NEON and scalar filter paths,
+// which differ in the last float bits, on the same integers (TestBiquadSIMD*OverviewMatchesLegacyBins).
+func peakQuantum(v float32) int32 {
+	if !(v > 0) || math.IsInf(float64(v), 1) {
 		return 0
 	}
-	if iv > 127 {
-		return 127
+	return int32(min(math.Round(float64(v)*127), peakQuantumCap))
+}
+
+// peakBandBytes writes one band's bytes: every bin's peakQuantum, unchanged while the band's loudest bin is within
+// 127, so such a band is byte for byte what it always was; past 127 every bin is scaled so the loudest is 127
+// (integer rounding) and the band keeps its shape instead of clamping flat. It reports whether it scaled. A band
+// with no peak on the grid stays at zero.
+func peakBandBytes(pk *[OverviewEntries]float32, out *[OverviewEntries]byte) bool {
+	var q [OverviewEntries]int32
+	var top int32
+	for i, v := range pk {
+		q[i] = peakQuantum(v)
+		top = max(top, q[i])
 	}
-	return byte(iv)
+	for i := range out {
+		if top > 127 {
+			out[i] = byte((q[i]*127 + top/2) / top)
+		} else {
+			out[i] = byte(q[i])
+		}
+	}
+	return top > 127
 }
 
 type ctxTicker struct{ ctx context.Context }
@@ -942,6 +1019,9 @@ func consumePeakStream(ctx context.Context, s MonoStream) (*OverviewPeaks, error
 	if err != nil {
 		return nil, err
 	}
+	// A mono mix of more channels is not Track Gain's stereo reading. The ffmpeg fallback forces -ac 1 and reports
+	// that output count, not the source's, so it never gives a reading.
+	bank.loudExact = meta.Channels == 1 && meta.Decoder != "ffmpeg"
 	buf := make([]float32, 4096)
 	return runPeakConsumeLoop(ctx, bank, meta.Format, func() (int, error) {
 		n, err := s.ReadMono(buf)
@@ -960,6 +1040,10 @@ func consumeStereoPeakStream(ctx context.Context, s *AVDecStereoStream) (*Overvi
 	if err != nil {
 		return nil, err
 	}
+	// The helper downmixes a source of more than two channels to L/R (meta.Channels is the source's count). Track
+	// Gain's own measurement of such a file is no stereo reading (measureAVDecStereo: Stereo=false), so the pass
+	// gives none; mono and stereo sources reach the meter as Track Gain's measurement reads them.
+	bank.loudExact = meta.Channels >= 1 && meta.Channels <= 2
 	left := make([]float32, 4096)
 	var right []float32
 	if outCh == 2 {
@@ -1115,6 +1199,7 @@ func (b *peakFilterBank) feedPeakChannels(left, right []float32) {
 	if len(left) == 0 {
 		return
 	}
+	b.meterBlock(left, right)
 	// Each channel keeps independent state. Both kernels accumulate into
 	// the same three maxima only after filtering, never by downmixing.
 	lstate := makePeakChannel(&b.lpL, &b.bp1L, &b.bp2L, &b.hpL)
@@ -1202,6 +1287,9 @@ func computeFLACPeaksSlow(f *os.File, ticker Ticker) (ov *OverviewPeaks, err err
 		} else {
 			bank.feedInt32(fr.Subframes[0].Samples[:n], fr.Subframes[1].Samples[:n])
 		}
+	}
+	if info.NSamples != 0 && uint64(bank.sampleIdx) != info.NSamples {
+		return nil, fmt.Errorf("analyzer: FLAC decoded %d samples; STREAMINFO declares %d", bank.sampleIdx, info.NSamples)
 	}
 	return bank.finish("flac")
 }
@@ -1316,6 +1404,9 @@ func computeWAVPeaks(r io.Reader, ticker Ticker) (ov *OverviewPeaks, err error) 
 					}
 				}
 				if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
+					if total > 0 && bank.sampleIdx != total {
+						return nil, fmt.Errorf("analyzer: WAV decoded %d samples; data chunk declares %d", bank.sampleIdx, total)
+					}
 					return bank.finish("wav")
 				}
 				if rerr != nil {

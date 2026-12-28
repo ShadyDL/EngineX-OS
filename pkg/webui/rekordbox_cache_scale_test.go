@@ -28,7 +28,7 @@ func TestRekordboxCachePublicationScale(t *testing.T) {
 		for id := 1; id <= n; id++ {
 			a := rbxAnalysis(analysedRbxLink{}, uint32(id))
 			track := rekordbox.Track{ID: uint32(id), Path: fmt.Sprintf("/Music/%d.flac", id), SampleRate: 48000, SampleCount: 3 * 48000, Duration: 3, BPM: 120}
-			rbxStoreAnalysis(int64(id), track, a, rbxFingerprint{}, true)
+			rbxStoreAnalysis(int64(id), track, a, rbxFingerprint{}, true, false)
 			if !rbxAnalysisReady(int64(id)) {
 				t.Fatalf("did not publish track %d", id)
 			}

@@ -177,10 +177,15 @@ static void test_engine(const char *filename) {
             expected[0x54] = 1; // existing #152
             if (build->bt_send) expected[3] = 1; // Config.audio.hasBluetoothOutput: Engine's own A2DP source
             uint32_t zoom = 30; memcpy(expected + build->config_zoom, &zoom, sizeof zoom);
-            if (nh) expected[0xe1] = expected[0x19c] = expected[0x19d] = expected[0x4fd] = 1;
+            if (nh) {
+                expected[0x12d] = 0; // NH Touch FX uses the full stock list
+                expected[0xe1] = expected[0x19c] = expected[0x19d] = expected[0x4fd] = 1;
+            }
             configure(config);
             assert(!memcmp(config, expected, sizeof config));
             assert(config[0x12e] == nh); // Main FX remains NH
+            assert(config[0x12d] == (nh ? 0 : expected[0x12d])); // board-only Touch FX limit
+            assert(config[0x12a] == expected[0x12a]); // hasDJFx stays untouched
         }
     }
     munmap((void *)(uintptr_t)config_jump[1], page);

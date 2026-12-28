@@ -58,6 +58,7 @@ PRELUDE = r"""
 const assert = require('node:assert/strict');
 const Prompt = {Info: 1, Warning: 2, Ok: 4, RejectRole: 10, AcceptRole: 12};
 let scReFlow = null, scReFlowPin = null;
+let scPerfBlocksOptional = false;   // root property: Performance Mode Standard, nothing paused (scReRoute checks it first)
 let scReRender = null, scReAsking = '', scReAskSeq = 0, scReOpenAt = {}, scReStaleUid = '';
 let timerArmed = false, renderTimerArmed = false;
 const scReTimeout = {restart() { timerArmed = true; }, stop() { timerArmed = false; }};
@@ -114,7 +115,9 @@ function idle() { for (const d of [1, 2, 3, 4]) decks[d] = {loaded: false, loadi
 idle();
 const row = (stems, extra) => Object.assign({index: 5, stemState: stems, isStreamingTrack: false, streamingProviderName: '',
   modelData: {trackId: 42, stems}}, extra || {});
-const notices = () => prompts.filter(p => p.msg.options === Prompt.Ok).map(p => p.msg.message);
+// A notice has one acknowledgement: Prompt.Ok, or (since Performance Mode's translated buttons) one OK button.
+const isNotice = o => o === Prompt.Ok || (Array.isArray(o) && o.length === 1 && o[0].role === Prompt.AcceptRole && o[0].text === 'OK');
+const notices = () => prompts.filter(p => isNotice(p.msg.options)).map(p => p.msg.message);
 const asks = () => prompts.filter(p => p.msg.id === 'EngineXAnalyzeAgain');
 """
 
@@ -295,7 +298,7 @@ scReRoute(row(3), false); asks()[0].cb(Prompt.AcceptRole);
 renderThrows = true;
 scReRemoved([42]);
 assert.equal(scReFlow, null); assert.equal(timerArmed, false);
-assert.match(notices().pop(), /could not start\. Tap Stems to analyze/);
+assert.match(notices().pop(), /could not start\. The track keeps its old Stems/);
 // Engine's own state is now "no Stems": the next tap is the stock path.
 assert.equal(scReRoute(row(0), false), false);
 // The track was loaded on a deck between removal and render: no render, same message.
@@ -373,7 +376,7 @@ Planck.librarianController.collectionController.getTrackUrisFromUniversalIds = (
 scReRemoved([42]);                                      // must not throw out of the signal handler
 assert.deepEqual(log, [['remove', '42']]);              // nothing rendered
 assert.equal(scReFlow, null); assert.equal(timerArmed, false); assert.equal(renderTimerArmed, false);
-assert.match(notices().pop(), /could not start\. Tap Stems to analyze/);
+assert.match(notices().pop(), /could not start\. The track keeps its old Stems/);
 """)
 
     def test_S2b_render_the_engine_refuses_without_naming_a_track_ends_with_a_message(self):
@@ -391,7 +394,7 @@ assert.equal(renderTimerArmed, true);
 scReRenderLate();                                       // 10 s without Engine naming the track (the timer fired)
 assert.equal(scReRender, null);
 assert.equal(notices().length, 1);
-assert.match(notices()[0], /could not start\. Tap Stems to analyze/);
+assert.match(notices()[0], /could not start\. The track keeps its old Stems/);
 scReRenderLate(); scReQueued('lib/42 u');               // late repeats change nothing
 assert.equal(notices().length, 1);
 """)

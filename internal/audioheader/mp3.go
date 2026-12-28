@@ -171,6 +171,17 @@ func decodeMPEGHeader(h uint32) (mpegHeader, bool) {
 	return m, true
 }
 
+// LayerIIIFrame reads the bitrate (kbps), sample rate (Hz) and total size
+// (bytes) from one MPEG-1, MPEG-2 or MPEG-2.5 Layer III frame header.
+// It does not scan for sync or validate the audio payload.
+func LayerIIIFrame(h uint32) (kbps, sampleRate, frameSize int, ok bool) {
+	m, ok := decodeMPEGHeader(h)
+	if !ok || m.layer != 3 {
+		return 0, 0, 0, false
+	}
+	return m.bitrate, m.sampleRate, m.frameSize, true
+}
+
 // OpenMP3 inspects the MP3 header at path without decoding audio frames.
 func OpenMP3(path string) (MP3Info, error) {
 	f, err := os.Open(path)

@@ -64,7 +64,7 @@ func TestSoundCloudRenewsExpiredLoginWithFormCredentials(t *testing.T) {
 	for _, p := range lists {
 		got = append(got, p.ID+":"+p.Title)
 	}
-	want := "likes:Liked Tracks & Sets（我点赞的音乐）,5:Mine,6:【收藏】Saved,7:【收藏】Flat"
+	want := "likes:Liked Tracks & Sets,5:Mine,6:【收藏】Saved,7:【收藏】Flat"
 	if strings.Join(got, ",") != want {
 		t.Fatalf("got %v", got)
 	}

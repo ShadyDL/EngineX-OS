@@ -8,9 +8,9 @@ import (
 	"fmt"
 	"math"
 	"net"
-	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -79,17 +79,20 @@ type mixerMod struct {
 	rightTransport string
 	rightCapName   string
 	rightErr       string
-	rightFill      float64
-	rightDriftPPM  float64
-	leftFill       float64
-	leftDriftPPM   float64
 
-	tap4Status        Tap4Status
-	activeToneChannel string
-	devices           []PCMDevice
-	activeRole        string
-	activeHost        bool
-	hostSide          string
+	tap4Status Tap4Status
+	devices    []PCMDevice
+	activeRole string
+	activeHost bool
+	hostSide   string
+
+	// Telemetry the audio loops publish lock-free (float64 bits, tone label index, peer packet source).
+	leftFillBits  atomic.Uint64
+	leftPPMBits   atomic.Uint64
+	rightFillBits atomic.Uint64
+	rightPPMBits  atomic.Uint64
+	activeTone    atomic.Int32
+	rightPeer     atomic.Uint64
 
 	framesWritten atomic.Uint64
 	mixerXruns    atomic.Uint64
@@ -121,7 +124,7 @@ type mixerMod struct {
 	readDeckSide      func() string
 	clockPollFunc     func() *engineClockDeck
 	discoverDevices   func() []PCMDevice
-	openPlaybackFunc  func(card, dev, channels, rate, format, wantPeriod, wantPeriods int) (*PCMStream, error)
+	openPlaybackFunc  func(card, dev, channels, rate, format, wantPeriod, wantPeriods int) (pcmPlayback, error)
 	openCaptureFunc   func(card, dev, channels, rate, format, wantPeriod, wantPeriods int) (*PCMStream, error)
 }
 
@@ -155,7 +158,6 @@ func newMixerMod(env modkit.Env) (*mixerMod, error) {
 		captureDevice:     "auto",
 		testTone:          "off",
 		mixerCard:         -1,
-		activeToneChannel: "off",
 		activeRole:        "standby",
 		leftQueue:         NewDriftQueue(driftTargetFill),
 		rightQueue:        NewDriftQueue(driftTargetFillEthernet),
@@ -166,7 +168,7 @@ func newMixerMod(env modkit.Env) (*mixerMod, error) {
 		autoProbeInterval: 1 * time.Second,
 		readDeckSide:      detectDeckSide,
 		discoverDevices:   DiscoverUSBDevices,
-		openPlaybackFunc:  OpenPCMPlayback,
+		openPlaybackFunc:  openPlayback,
 		openCaptureFunc:   OpenPCMCapture,
 	}
 	f.testToneState.Store("off")
@@ -203,6 +205,23 @@ func newMixerMod(env modkit.Env) (*mixerMod, error) {
 	f.devices = f.discoverDevices()
 	f.probeTap4Locked()
 	return f, nil
+}
+
+// pcmPlayback is the DJM-450 playback device as runHost uses it (*PCMStream; a fake in tests).
+type pcmPlayback interface {
+	pcmOut
+	PeriodFrames() int
+	BufferFrames() int
+	Format() int
+	Close() error
+}
+
+func openPlayback(card, dev, channels, rate, format, wantPeriod, wantPeriods int) (pcmPlayback, error) {
+	s, err := OpenPCMPlayback(card, dev, channels, rate, format, wantPeriod, wantPeriods)
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 func parseDeckSide(raw string) string {
@@ -369,16 +388,20 @@ func (f *mixerMod) statusLocked() object {
 	rOver, rUnder := f.rightQueue.Stats()
 	alsaAvgFrames := float64(f.bufferFrames) * 0.75
 	localLatencyMs := 0.0
-	if f.mixerConnected && f.leftFill > 0 {
-		localLatencyMs = math.Round(((f.leftFill+alsaAvgFrames)/SampleRate)*10000) / 10
+	leftFill := math.Float64frombits(f.leftFillBits.Load())
+	rightFill := math.Float64frombits(f.rightFillBits.Load())
+	leftPPM := math.Float64frombits(f.leftPPMBits.Load())
+	rightPPM := math.Float64frombits(f.rightPPMBits.Load())
+	if f.mixerConnected && leftFill > 0 {
+		localLatencyMs = math.Round(((leftFill+alsaAvgFrames)/SampleRate)*10000) / 10
 	}
 	rightLatencyMs := 0.0
-	if f.mixerConnected && rightLive && f.rightFill > 0 {
+	if f.mixerConnected && rightLive && rightFill > 0 {
 		wireExtra := 0.35
 		if f.rightTransport == "wifi" {
 			wireExtra = 4.0
 		}
-		rightLatencyMs = math.Round((((f.rightFill+alsaAvgFrames)/SampleRate)*1000+wireExtra)*10) / 10
+		rightLatencyMs = math.Round((((rightFill+alsaAvgFrames)/SampleRate)*1000+wireExtra)*10) / 10
 	}
 	f.quantize.SetControlContext(f.usbModeActiveLocked(), f.effectiveQuantizeRoleLocked(), f.rightSource)
 	qSnap := f.quantize.Snapshot()
@@ -395,7 +418,7 @@ func (f *mixerMod) statusLocked() object {
 		"captureDevice":     f.captureDevice,
 		"peerHost":          f.peerHost,
 		"testTone":          f.testTone,
-		"activeToneChannel": f.activeToneChannel,
+		"activeToneChannel": toneLabel(f.activeTone.Load()),
 		"channelOrder":      []string{"Left A (CH1)", "Right A (CH2)", "Left B (CH3/AUX)", "Right B (CH4/MIC)"},
 		"streamFormat":      "8ch · 48 kHz · S24_3LE (packed 24-bit)",
 		"mixer": object{
@@ -413,9 +436,9 @@ func (f *mixerMod) statusLocked() object {
 		"tap4": f.tap4Status,
 		"localClock": object{
 			"targetFrames": math.Round(f.leftQueue.TargetFill()*10) / 10,
-			"bufferFrames": math.Round(f.leftFill*10) / 10,
+			"bufferFrames": math.Round(leftFill*10) / 10,
 			"latencyMs":    localLatencyMs,
-			"driftPpm":     math.Round(f.leftDriftPPM*10) / 10,
+			"driftPpm":     math.Round(leftPPM*10) / 10,
 			"overruns":     lOver,
 			"underruns":    lUnder,
 		},
@@ -429,9 +452,9 @@ func (f *mixerMod) statusLocked() object {
 			"packetsTx":    f.rightTxPkts.Load(),
 			"seqLost":      f.rightLost.Load(),
 			"targetFrames": math.Round(f.rightQueue.TargetFill()*10) / 10,
-			"bufferFrames": math.Round(f.rightFill*10) / 10,
+			"bufferFrames": math.Round(rightFill*10) / 10,
 			"latencyMs":    rightLatencyMs,
-			"driftPpm":     math.Round(f.rightDriftPPM*10) / 10,
+			"driftPpm":     math.Round(rightPPM*10) / 10,
 			"overruns":     rOver,
 			"underruns":    rUnder,
 			"error":        f.rightErr,
@@ -443,6 +466,7 @@ func (f *mixerMod) statusLocked() object {
 			"ch4RightB": meterObj(3, "CH4 · Right B (MIC)", FreqRightB),
 		},
 		"quantize": qSnap,
+		"realtime": currentRTReport(),
 		"devices":  f.devices,
 		"error":    errText,
 	}
@@ -470,7 +494,7 @@ func (f *mixerMod) Action(req map[string]any) (any, error) {
 			f.enabled = false
 			f.testTone = "off"
 			f.testToneState.Store("off")
-			f.activeToneChannel = "off"
+			f.activeTone.Store(0)
 			restartNeeded = true
 		}
 	case "set_role":
@@ -554,7 +578,7 @@ func (f *mixerMod) Action(req map[string]any) (any, error) {
 			restartNeeded = true
 		}
 		if mode == "off" {
-			f.activeToneChannel = "off"
+			f.activeTone.Store(0)
 		}
 	case "refresh_devices":
 		f.devices = f.discoverDevices()
@@ -666,12 +690,47 @@ func (f *mixerMod) stopWorkers() {
 	f.activeHost = false
 	f.hostSide = ""
 	f.activeRole = "standby"
-	f.activeToneChannel = "off"
+	f.activeTone.Store(0)
 	for i := range f.meterBits {
 		f.meterBits[i].Store(0)
 	}
 	f.quantize.SetControlContext(false, f.effectiveQuantizeRoleLocked(), f.rightSource)
 	f.mu.Unlock()
+}
+
+// loopPacer paces a real-time audio loop with a nanosleep on its own thread (sleepThread). After a
+// stall of more than 50 ms it restarts from now instead of bursting through the missed ticks.
+type loopPacer struct {
+	period time.Duration
+	next   time.Time
+}
+
+func newLoopPacer(period time.Duration) *loopPacer {
+	return &loopPacer{period: period, next: time.Now()}
+}
+
+func (p *loopPacer) Wait() time.Time {
+	p.next = p.next.Add(p.period)
+	if d := time.Until(p.next); d > 0 {
+		sleepThread(d)
+	}
+	now := time.Now()
+	if now.Sub(p.next) > 50*time.Millisecond {
+		p.next = now
+	}
+	return now
+}
+
+// realtimeAudioLoop pins the calling goroutine to its OS thread and runs that thread at
+// SCHED_FIFO (rt_linux.go) until the returned function is called. Use it at the top of each
+// audio loop: defer realtimeAudioLoop()().
+func realtimeAudioLoop() func() {
+	runtime.LockOSThread()
+	tok, _ := enterRealtimeAudioThread()
+	return func() {
+		leaveRealtimeAudioThread(tok)
+		runtime.UnlockOSThread()
+	}
 }
 
 func (f *mixerMod) setRightErr(msg string) {
@@ -756,84 +815,12 @@ func (f *mixerMod) pickCaptureDevice(mixerCard int) (PCMDevice, bool) {
 	return PCMDevice{}, false
 }
 
-// localTap4Drainer drains local Engine Layer A + Layer B SHM directly on the
-// ALSA playback goroutine (zero extra goroutine, zero timer jitter, zero mutex contention).
-type localTap4Drainer struct {
-	mod         *mixerMod
-	reader      *Tap4Reader
-	buf         []float32
-	lastHB      time.Time
-	lastOpenTry time.Time
-}
-
-func newLocalTap4Drainer(m *mixerMod) *localTap4Drainer {
-	return &localTap4Drainer{
-		mod: m,
-		buf: make([]float32, 512*4),
-	}
-}
-
-func (d *localTap4Drainer) Close() {
-	if d.reader != nil {
-		d.reader.Close()
-		d.reader = nil
-	}
-}
-
-func (d *localTap4Drainer) Disarm() {
-	if d.reader != nil {
-		d.reader.Disarm()
-	}
-}
-
-func (d *localTap4Drainer) Drain(now time.Time) {
-	if d.reader == nil {
-		if !d.lastOpenTry.IsZero() && now.Sub(d.lastOpenTry) < 1*time.Second {
-			return
-		}
-		d.lastOpenTry = now
-		r, err := OpenTap4(d.mod.tap4Path)
-		if err != nil {
-			d.mod.mu.Lock()
-			d.mod.tap4Status = Tap4Status{
-				Available: false,
-				Hint:      "4ch Engine SHM tap not found; update libengine-ui-hook.so (4-Tone Test works without it).",
-			}
-			d.mod.mu.Unlock()
-			return
-		}
-		d.reader = r
-		d.reader.Arm()
-		d.lastHB = now
-	}
-	for {
-		n := d.reader.ReadAvailable(d.buf, 512)
-		if n <= 0 {
-			break
-		}
-		d.mod.leftQueue.Push(d.buf[:n*4])
-		if n < 512 {
-			break
-		}
-	}
-	if now.Sub(d.lastHB) >= 400*time.Millisecond {
-		d.reader.Heartbeat()
-		st := d.reader.Status()
-		d.mod.mu.Lock()
-		d.mod.tap4Status = st
-		d.mod.mu.Unlock()
-		d.lastHB = now
-		if !st.WriterAlive {
-			// Engine restarted and recreated the shm inode: reopen cleanly.
-			d.reader.Close()
-			d.reader = nil
-			d.lastOpenTry = time.Time{}
-		}
-	}
-}
-
 // runUSBCapture reads 4ch (or 2ch) external USB audio into f.rightQueue (strict zero-LAN-PCM path).
 func (f *mixerMod) runUSBCapture(stop <-chan struct{}, mixerCard int) {
+	// Discovery, opening and status here at normal priority; captureStream.run reads on a
+	// real-time thread.
+	capStop, releaseStop := stopFlag(stop)
+	defer releaseStop()
 	for {
 		select {
 		case <-stop:
@@ -885,45 +872,12 @@ func (f *mixerMod) runUSBCapture(stop <-chan struct{}, mixerCard int) {
 		if pFrames < 32 {
 			pFrames = 128
 		}
-		raw := make([]byte, pFrames*chans*4)
-		tmp := make([]float32, pFrames*chans)
-		out4 := make([]float32, pFrames*4)
-
-		for {
-			n, err := stream.ReadFrames(raw, pFrames, stop)
-			if err != nil {
-				f.setRightErr("USB capture error: " + err.Error())
-				break
-			}
-			select {
-			case <-stop:
-				stream.Close()
-				return
-			default:
-			}
-			if n <= 0 {
-				continue
-			}
-			switch stream.Format() {
-			case sndPcmFormatS24_3LE:
-				S24_3LEToFloat32(raw[:n*chans*3], tmp[:n*chans])
-			case sndPcmFormatS32LE:
-				S32LEToFloat32(raw[:n*chans*4], tmp[:n*chans])
-			default:
-				S16LEToFloat32(raw[:n*chans*2], tmp[:n*chans])
-			}
-			if chans == 4 {
-				f.rightQueue.Push(tmp[:n*4])
-			} else {
-				for i := 0; i < n; i++ {
-					out4[i*4+0] = tmp[i*2+0]
-					out4[i*4+1] = tmp[i*2+1]
-					out4[i*4+2] = 0
-					out4[i*4+3] = 0
-				}
-				f.rightQueue.Push(out4[:n*4])
-			}
-			f.rightPackets.Add(1)
+		cs := newCaptureStream(f, stream, capStop, stream.Format(), chans, pFrames)
+		if err := cs.run(); err != nil {
+			f.setRightErr("USB capture error: " + err.Error())
+		} else if capStop.Load() {
+			stream.Close()
+			return
 		}
 		stream.Close()
 		f.mu.Lock()
@@ -1061,6 +1015,8 @@ func (f *mixerMod) runAuto(stop <-chan struct{}, rightSrc string) {
 }
 
 func (f *mixerMod) runHost(stop <-chan struct{}, rightSrc, hostSide string, exitOnDisconnect bool) {
+	// Setup, discovery and status run here at normal priority; only hostStream.run (rtloops.go)
+	// streams on a real-time thread.
 	boostProcessNice(-15)
 	debug.SetGCPercent(200)
 	if hostSide != "right" {
@@ -1085,8 +1041,14 @@ func (f *mixerMod) runHost(stop <-chan struct{}, rightSrc, hostSide string, exit
 		subWG.Wait()
 	}()
 
-	tapDrainer := newLocalTap4Drainer(f)
-	defer tapDrainer.Close()
+	tap := &tapLink{}
+	subWG.Add(1)
+	go func() {
+		defer subWG.Done()
+		f.tapKeeper(tap, subStop, "4ch Engine SHM tap not found; update libengine-ui-hook.so (4-Tone Test works without it).")
+	}()
+	streamStop, releaseStop := stopFlag(stop)
+	defer releaseStop()
 
 	// Optional LAN UDP receiver (only when rightSrc == "lan-peer").
 	if rightSrc == RightSourceLANPeer {
@@ -1104,7 +1066,6 @@ func (f *mixerMod) runHost(stop <-chan struct{}, rightSrc, hostSide string, exit
 		f.runQuantizeLeftHost(subStop, rightSrc)
 	}()
 
-	var toneGen ToneGen
 	var usbCapStarted bool
 
 	for {
@@ -1116,7 +1077,7 @@ func (f *mixerMod) runHost(stop <-chan struct{}, rightSrc, hostSide string, exit
 		dev, ok := f.pickMixerDevice()
 		if !ok {
 			f.mixerActive.Store(false)
-			tapDrainer.Disarm()
+			tap.wantArm.Store(false)
 			f.mu.Lock()
 			f.mixerConnected = false
 			f.mixerCard = -1
@@ -1150,7 +1111,7 @@ func (f *mixerMod) runHost(stop <-chan struct{}, rightSrc, hostSide string, exit
 
 		// Negotiate 256-frame (5.33 ms) x 4 periods (21.3 ms ALSA ring):
 		// cuts syscalls 4x vs 64f and absorbs simultaneous dual-deck Play/Load/shadow/GC spikes with 0 xruns.
-		var pcm *PCMStream
+		var pcm pcmPlayback
 		var err error
 		for _, cfg := range [][2]int{{256, 4}, {192, 5}, {128, 6}, {128, 4}} {
 			pcm, err = f.openPlaybackFunc(dev.Card, 0, 8, SampleRate, sndPcmFormatS24_3LE, cfg[0], cfg[1])
@@ -1207,84 +1168,20 @@ func (f *mixerMod) runHost(stop <-chan struct{}, rightSrc, hostSide string, exit
 		}
 		f.rightQueue.Reset()
 		f.mixerActive.Store(true)
-		tapDrainer.Drain(time.Now())
+		tap.wantArm.Store(true)
 
-		left4 := make([]float32, period*4)
-		right4 := make([]float32, period*4)
-		mix8 := make([]float32, period*8)
-		pcmBytes := make([]byte, period*8*3)
-
-		var prevTone string
-		statTick := 0
-		for {
-			select {
-			case <-stop:
-				f.mixerActive.Store(false)
-				pcm.Close()
-				return
-			default:
-			}
-			toneMode, _ := f.testToneState.Load().(string)
-			if toneMode == "" {
-				toneMode = "off"
-			}
-			if toneMode != prevTone {
-				toneGen.Reset()
-				prevTone = toneMode
-			}
-
-			// Drain local Engine tap4 SHM directly on the playback cadence (0 timer jitter).
-			tapDrainer.Drain(time.Now())
-
-			var activeTone string
-			var lFill, lPPM, rFill, rPPM float64
-			if toneMode != "off" {
-				activeTone = toneGen.Fill8(toneMode, mix8, period)
-				// Drain queues silently so they stay fresh when returning from test mode.
-				_, lFill, lPPM = f.leftQueue.Pop(left4, period)
-				if rightSrc != RightSourceOff {
-					_, rFill, rPPM = f.rightQueue.Pop(right4, period)
-				}
-			} else {
-				activeTone = "off"
-				_, lFill, lPPM = f.leftQueue.Pop(left4, period)
-				if rightSrc != RightSourceOff {
-					_, rFill, rPPM = f.rightQueue.Pop(right4, period)
-				} else {
-					for i := range right4 {
-						right4[i] = 0
-					}
-				}
-				mixHost8(hostSide, left4, right4, mix8, period)
-			}
-
-			f.updateMeters8(mix8, period)
-			Float32ToS24_3LE(mix8, pcmBytes)
-			n, err := pcm.WriteFrames(pcmBytes, period, stop)
-			if n > 0 {
-				f.framesWritten.Add(uint64(n))
-			}
-			f.mixerXruns.Store(pcm.Xruns())
-			if err != nil {
-				f.mixerActive.Store(false)
-				f.mu.Lock()
-				f.mixerConnected = false
-				f.mixerErr = "DJM-450 stream stopped: " + err.Error()
-				f.quantize.SetUSBMode(false)
-				f.mu.Unlock()
-				break
-			}
-			statTick += period
-			if statTick >= 2048 {
-				statTick = 0
-				f.mu.Lock()
-				f.activeToneChannel = activeTone
-				f.leftFill = lFill
-				f.leftDriftPPM = lPPM
-				f.rightFill = rFill
-				f.rightDriftPPM = rPPM
-				f.mu.Unlock()
-			}
+		hs := newHostStream(f, pcm, streamStop, tap, hostSide, rightSrc == RightSourceOff, period)
+		if err := hs.run(); err != nil {
+			f.mixerActive.Store(false)
+			f.mu.Lock()
+			f.mixerConnected = false
+			f.mixerErr = "DJM-450 stream stopped: " + err.Error()
+			f.quantize.SetUSBMode(false)
+			f.mu.Unlock()
+		} else if streamStop.Load() {
+			f.mixerActive.Store(false)
+			pcm.Close()
+			return
 		}
 		f.mixerActive.Store(false)
 		pcm.Close()
@@ -1311,6 +1208,8 @@ func (f *mixerMod) runHost(stop <-chan struct{}, rightSrc, hostSide string, exit
 // (or generates 2-tone verification signals) and streams packed 24-bit 4ch UDP packets to the peer USB Host.
 // Automatically prefers wired Ethernet/USB links over Wi-Fi and binds the sender socket to the matching interface.
 func (f *mixerMod) runSender(stop <-chan struct{}, senderSide string, exitOnMixerPlugged bool) {
+	// Route, socket, tap and status work runs here and in senderControl at normal priority; only
+	// lanTx.run (rtloops.go) sends on a real-time thread.
 	boostProcessNice(-15)
 	debug.SetGCPercent(200)
 	if senderSide != "left" {
@@ -1407,71 +1306,78 @@ func (f *mixerMod) runSender(stop <-chan struct{}, senderSide string, exitOnMixe
 		<-quantDone
 	}()
 
-	openSenderConn := func(localIP string) (*net.UDPConn, error) {
-		var laddr *net.UDPAddr
-		if ip := net.ParseIP(localIP); ip != nil {
-			laddr = &net.UDPAddr{IP: ip, Port: 0}
-		} else {
-			laddr = &net.UDPAddr{Port: 0}
-		}
-		c, err := net.ListenUDP("udp4", laddr)
-		if err != nil && laddr.IP != nil {
-			c, err = net.ListenUDP("udp4", &net.UDPAddr{Port: 0})
-		}
-		if err != nil {
-			return nil, err
-		}
-		_ = c.SetWriteBuffer(262144)
-		setUDPAudioQoS(c)
-		return c, nil
-	}
+	tap := &tapLink{}
+	tap.wantArm.Store(true)
+	sendStop, releaseStop := stopFlag(localStop)
+	defer releaseStop()
+	tx := newLANTx(f, sockSink{}, sendStop, tap, senderSide)
 
-	conn, err := openSenderConn("")
+	ctrlStop := make(chan struct{})
+	var ctrlWG sync.WaitGroup
+	ctrlWG.Add(2)
+	go func() {
+		defer ctrlWG.Done()
+		f.tapKeeper(tap, ctrlStop, "4ch Engine SHM tap not found; update libengine-ui-hook.so (2-Tone Test works standalone).")
+	}()
+	go func() {
+		defer ctrlWG.Done()
+		f.senderControl(tx, ctrlStop, manualPeer, &discoveredRoute, exitOnMixerPlugged)
+	}()
+	tx.run()
+	close(ctrlStop)
+	ctrlWG.Wait()
+}
+
+// openSenderConn opens the sender's UDP socket, bound to localIP when it is set and usable.
+func openSenderConn(localIP string) (*net.UDPConn, error) {
+	var laddr *net.UDPAddr
+	if ip := net.ParseIP(localIP); ip != nil {
+		laddr = &net.UDPAddr{IP: ip, Port: 0}
+	} else {
+		laddr = &net.UDPAddr{Port: 0}
+	}
+	c, err := net.ListenUDP("udp4", laddr)
+	if err != nil && laddr.IP != nil {
+		c, err = net.ListenUDP("udp4", &net.UDPAddr{Port: 0})
+	}
 	if err != nil {
-		f.setRightErr("UDP sender init failed: " + err.Error())
-		return
+		return nil, err
 	}
-	boundLocalIP := ""
-	defer func() {
-		if conn != nil {
-			_ = conn.Close()
-		}
-	}()
+	_ = c.SetWriteBuffer(262144)
+	setUDPAudioQoS(c)
+	return c, nil
+}
 
-	var reader *Tap4Reader
-	defer func() {
-		if reader != nil {
-			reader.Close()
-		}
-	}()
-
-	var toneGen ToneGen
-	var seq uint32
-	var acc []float32
-	readBuf := make([]float32, 512*4)
-	toneBuf := make([]float32, lanChunkFrames*4)
-	pktBuf := make([]byte, lanHeaderBytes+lanMaxPayload)
-	lastHB := time.Time{}
-	lastOpenTry := time.Time{}
-	lastManualCheck := time.Time{}
-	prevTone := ""
-	prevPeerIP := ""
-	prevTransport := ""
+// senderControl resolves the route to the peer host, (re)binds the sender socket to the matching
+// local interface and publishes each new senderTarget to the real-time loop. A replaced socket is
+// closed only once the loop has moved to the new target, or after the loop has ended.
+func (f *mixerMod) senderControl(tx *lanTx, stop <-chan struct{}, manualPeer string, discovered *atomic.Value, exitOnMixerPlugged bool) {
+	var cur *senderTarget
 	var manualRoute peerRoute
-	var dstAddrPort netip.AddrPort
-	nextToneTick := time.Now()
-
-	// 1.5 ms SHM poll (~0.75 ms avg wake, 3x fewer wakeups than 500 us): wired Ethernet flushes
-	// every Engine 225f burst immediately in <=113f non-fragmented packets; Wi-Fi packs 96f (2 ms).
-	const toneDuration = 2 * time.Millisecond
-	tick := time.NewTicker(1500 * time.Microsecond)
-	defer tick.Stop()
-
+	var lastManualCheck time.Time
+	prevPeerIP, prevTransport := "", ""
+	retire := func(old *senderTarget) {
+		if old == nil || old.conn == nil || (cur != nil && cur.conn == old.conn) {
+			return
+		}
+		for i := 0; i < 200 && tx.inUse.Load() == old; i++ {
+			time.Sleep(5 * time.Millisecond)
+		}
+		_ = old.conn.Close()
+	}
+	defer func() { // the loop has ended
+		tx.target.Store(nil)
+		if cur != nil && cur.conn != nil {
+			_ = cur.conn.Close()
+		}
+	}()
+	t := time.NewTicker(50 * time.Millisecond)
+	defer t.Stop()
 	for {
 		select {
-		case <-localStop:
+		case <-stop:
 			return
-		case now := <-tick.C:
+		case now := <-t.C:
 			var route peerRoute
 			if manualPeer != "" {
 				if manualRoute.PeerIP != manualPeer || now.Sub(lastManualCheck) >= 2*time.Second {
@@ -1483,184 +1389,68 @@ func (f *mixerMod) runSender(stop <-chan struct{}, senderSide string, exitOnMixe
 				}
 				route = manualRoute
 			} else {
-				route, _ = discoveredRoute.Load().(peerRoute)
+				route, _ = discovered.Load().(peerRoute)
 			}
-
-			var pktFlags uint16
-			if route.PeerIP != "" {
-				if route.Wired {
-					pktFlags = lanFlagSenderWired
-				} else {
-					pktFlags = lanFlagSenderWiFi
-				}
-				if route.LocalIP != boundLocalIP {
-					if newConn, err := openSenderConn(route.LocalIP); err == nil {
-						_ = conn.Close()
-						conn = newConn
-						boundLocalIP = route.LocalIP
-					}
-				}
-				if route.PeerIP != prevPeerIP || route.Transport != prevTransport {
-					if addr, err := netip.ParseAddr(route.PeerIP); err == nil {
-						dstAddrPort = netip.AddrPortFrom(addr.Unmap(), LANAudioPort)
-					} else {
-						dstAddrPort = netip.AddrPort{}
-					}
-					prevPeerIP = route.PeerIP
-					prevTransport = route.Transport
-					f.mu.Lock()
-					f.rightPeerAddr = route.PeerIP
-					f.rightTransport = route.Transport
-					f.rightErr = ""
-					f.mu.Unlock()
-				}
-			} else if prevPeerIP != "" || prevTransport != "waiting" {
-				dstAddrPort = netip.AddrPort{}
-				prevPeerIP = ""
-				prevTransport = "waiting"
-				waitMsg := "Waiting for Left Host SC5000 beacon on Ethernet/Wi-Fi (or set Peer IP)..."
-				if exitOnMixerPlugged {
-					waitMsg = "Waiting for DJM-450 USB or peer host on Ethernet/Wi-Fi..."
-				}
-				f.mu.Lock()
-				f.rightPeerAddr = ""
-				f.rightTransport = ""
-				f.rightErr = waitMsg
-				f.mu.Unlock()
-			}
-
-			if reader == nil && now.Sub(lastOpenTry) >= 1*time.Second {
-				lastOpenTry = now
-				if r, err := OpenTap4(f.tap4Path); err == nil {
-					reader = r
-					reader.Arm()
-					lastHB = now
-				} else {
-					f.mu.Lock()
-					f.tap4Status = Tap4Status{
-						Available: false,
-						Hint:      "4ch Engine SHM tap not found; update libengine-ui-hook.so (2-Tone Test works standalone).",
-					}
-					f.mu.Unlock()
-				}
-			}
-			if reader != nil && now.Sub(lastHB) >= 400*time.Millisecond {
-				reader.Heartbeat()
-				st := reader.Status()
-				f.mu.Lock()
-				f.tap4Status = st
-				f.mu.Unlock()
-				lastHB = now
-				if !st.WriterAlive {
-					reader.Close()
-					reader = nil
-					lastOpenTry = time.Time{}
-				}
-			}
-
-			toneMode, _ := f.testToneState.Load().(string)
-			if toneMode == "" {
-				toneMode = "off"
-			}
-			if toneMode != prevTone {
-				toneGen.Reset()
-				prevTone = toneMode
-				nextToneTick = now
-				acc = acc[:0]
-			}
-
-			if toneMode != "off" {
-				// Drain live tap silently while sending test tones.
-				if reader != nil {
-					for reader.ReadAvailable(readBuf, 512) > 0 {
-					}
-				}
-				// Pace 96 frames every 2.0 ms (48,000 Hz).
-				for !now.Before(nextToneTick) {
-					var active string
-					if senderSide == "left" {
-						active = toneGen.FillLeft4(toneMode, toneBuf, lanChunkFrames)
-					} else {
-						active = toneGen.FillRight4(toneMode, toneBuf, lanChunkFrames)
-					}
-					f.updateMetersSender4(toneBuf, lanChunkFrames, senderSide)
-					if dstAddrPort.IsValid() {
-						seq++
-						if n, err := EncodeLANPacketWithFlags(seq, pktFlags, toneBuf, pktBuf); err == nil {
-							if _, err := conn.WriteToUDPAddrPort(pktBuf[:n], dstAddrPort); err == nil {
-								f.rightTxPkts.Add(1)
-								f.rightLastTxNs.Store(now.UnixNano())
-							}
-						}
+			if route.PeerIP == "" {
+				if prevPeerIP != "" || prevTransport != "waiting" {
+					prevPeerIP, prevTransport = "", "waiting"
+					old := cur
+					cur = nil
+					tx.target.Store(nil)
+					retire(old)
+					waitMsg := "Waiting for Left Host SC5000 beacon on Ethernet/Wi-Fi (or set Peer IP)..."
+					if exitOnMixerPlugged {
+						waitMsg = "Waiting for DJM-450 USB or peer host on Ethernet/Wi-Fi..."
 					}
 					f.mu.Lock()
-					f.activeToneChannel = active
+					f.rightPeerAddr = ""
+					f.rightTransport = ""
+					f.rightErr = waitMsg
 					f.mu.Unlock()
-					nextToneTick = nextToneTick.Add(toneDuration)
-					if now.Sub(nextToneTick) > 20*time.Millisecond {
-						nextToneTick = now.Add(toneDuration)
-						break
-					}
 				}
 				continue
 			}
-
-			if reader == nil {
-				continue
-			}
-			for {
-				n := reader.ReadAvailable(readBuf, 512)
-				if n <= 0 {
-					break
-				}
-				acc = append(acc, readBuf[:n*4]...)
-				if n < 512 {
-					break
-				}
-			}
+			flags := uint16(lanFlagSenderWiFi)
 			if route.Wired {
-				// Wired Ethernet/USB fast path: flush all available frames immediately in <=113-frame
-				// non-fragmented packets with zero accumulator remainder (<1 ms relative to Host deck).
-				for len(acc) >= 4 {
-					frames := len(acc) / 4
-					if frames > lanWiredMaxChunk {
-						// Split e.g. 225 frames evenly into 113 + 112 instead of 113 + 112.
-						frames = (frames + 1) / 2
-						if frames > lanWiredMaxChunk {
-							frames = lanWiredMaxChunk
-						}
-					}
-					chunk := acc[:frames*4]
-					f.updateMetersSender4(chunk, frames, senderSide)
-					if dstAddrPort.IsValid() {
-						seq++
-						if n, err := EncodeLANPacketWithFlags(seq, pktFlags, chunk, pktBuf); err == nil {
-							if _, err := conn.WriteToUDPAddrPort(pktBuf[:n], dstAddrPort); err == nil {
-								f.rightTxPkts.Add(1)
-								f.rightLastTxNs.Store(now.UnixNano())
-							}
-						}
-					}
-					copy(acc, acc[frames*4:])
-					acc = acc[:len(acc)-frames*4]
+				flags = lanFlagSenderWired
+			}
+			ip := net.ParseIP(route.PeerIP).To4()
+			if ip == nil {
+				continue
+			}
+			var conn *net.UDPConn
+			fd := -1
+			localIP := ""
+			if cur != nil {
+				conn, fd, localIP = cur.conn, cur.fd, cur.localIP
+			}
+			if conn == nil || localIP != route.LocalIP {
+				c, err := openSenderConn(route.LocalIP)
+				if err != nil {
+					f.setRightErr("UDP sender init failed: " + err.Error())
+					continue
 				}
-			} else {
-				// Wi-Fi path: pack fixed 96-frame (2.0 ms, 1168 B) packets to minimize airtime contention.
-				for len(acc) >= lanChunkFrames*4 {
-					chunk := acc[:lanChunkFrames*4]
-					f.updateMetersSender4(chunk, lanChunkFrames, senderSide)
-					if dstAddrPort.IsValid() {
-						seq++
-						if n, err := EncodeLANPacketWithFlags(seq, pktFlags, chunk, pktBuf); err == nil {
-							if _, err := conn.WriteToUDPAddrPort(pktBuf[:n], dstAddrPort); err == nil {
-								f.rightTxPkts.Add(1)
-								f.rightLastTxNs.Store(now.UnixNano())
-							}
-						}
-					}
-					copy(acc, acc[lanChunkFrames*4:])
-					acc = acc[:len(acc)-lanChunkFrames*4]
+				fd = -1
+				if rc, err := c.SyscallConn(); err == nil {
+					_ = rc.Control(func(s uintptr) { fd = int(s) })
 				}
+				conn, localIP = c, route.LocalIP
+			}
+			if cur == nil || cur.conn != conn || cur.flags != flags || cur.wired != route.Wired || cur.peerIP != route.PeerIP {
+				next := &senderTarget{fd: fd, dst: newUDPDest(ip, LANAudioPort), flags: flags, wired: route.Wired,
+					conn: conn, localIP: localIP, peerIP: route.PeerIP}
+				old := cur
+				cur = next
+				tx.target.Store(next)
+				retire(old)
+			}
+			if route.PeerIP != prevPeerIP || route.Transport != prevTransport {
+				prevPeerIP, prevTransport = route.PeerIP, route.Transport
+				f.mu.Lock()
+				f.rightPeerAddr = route.PeerIP
+				f.rightTransport = route.Transport
+				f.rightErr = ""
+				f.mu.Unlock()
 			}
 		}
 	}

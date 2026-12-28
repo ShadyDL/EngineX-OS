@@ -1,7 +1,7 @@
 /* Live Stream tap (#50): the master pair that hook_master_output leaves for the DAC,
  * as 48 kHz s16le stereo on a FIFO that stream-sync's broadcaster reads.
  *
- * Audio thread (sc_tap_push): one relaxed load while nobody listens; otherwise two
+ * Audio thread (sc_tap_push): one load while nobody listens; otherwise two
  * memcpy into planar ring halves and one release store. Never a lock, an allocation,
  * a syscall or a wait. The ring overruns harmlessly: the drain thread notices and skips.
  *
@@ -22,6 +22,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include "hook_mem.h"
 
 #define SC_TAP_FRAMES 65536u /* power of two; 0.68 s at 96 kHz */
 #define SC_TAP_OUT_RATE 48000u
@@ -34,7 +35,7 @@
 _Static_assert(SC_TAP_CHUNK * 4 <= PIPE_BUF, "a live tap write must be atomic");
 
 struct sc_tap {
-    float l[SC_TAP_FRAMES], r[SC_TAP_FRAMES];
+    float *l, *r;   /* SC_TAP_FRAMES each, one block, taken for the first listener; there whenever `on` is 1 */
     uint32_t head;  /* frames ever pushed (wraps); audio thread writes, release */
     int on;         /* a reader is connected; drain thread writes */
     int writer;     /* one lock-free producer at a time (master or ALSA capture) */
@@ -65,7 +66,7 @@ static inline void sc_tap_set_source_rate(struct sc_tap *t, unsigned rate) {
 
 static inline int sc_tap_push_rate(struct sc_tap *t, const float *l, const float *r,
                                    uint32_t frames, unsigned rate) {
-    if (!__atomic_load_n(&t->on, __ATOMIC_RELAXED) || !l || !frames) return 0;
+    if (!__atomic_load_n(&t->on, __ATOMIC_ACQUIRE) || !l || !frames) return 0;
     sc_tap_set_source_rate(t, rate);
     if (!sc_tap_writer_enter(t)) return 0;
     if (!r) r = l;
@@ -131,7 +132,7 @@ static inline int sc_tap_capture_has_signal(const void *buffer, uint32_t frames,
 
 static inline int sc_tap_push_capture(struct sc_tap *t, const void *buffer, uint32_t frames,
                                       unsigned frame_bytes, int format) {
-    if (!__atomic_load_n(&t->on, __ATOMIC_RELAXED) || !buffer || !frames || frame_bytes < 2u)
+    if (!__atomic_load_n(&t->on, __ATOMIC_ACQUIRE) || !buffer || !frames || frame_bytes < 2u)
         return 0;
     if (!sc_tap_writer_enter(t)) return 0;
     if (frames > SC_TAP_FRAMES) {
@@ -189,6 +190,17 @@ static inline void sc_tap_off(struct sc_tap *t) {
     t->fd = -1;
 }
 
+/* Drain thread, before `on`: 0 = no memory, the tap stays off. */
+static inline int sc_tap_memory(struct sc_tap *t) {
+    static int said;
+    if (t->l) return 1;
+    float *ring = sc_mem_take(2u * SC_TAP_FRAMES * sizeof *ring, "the Live Stream tap", &said);
+    if (!ring) return 0;
+    t->l = ring;
+    t->r = ring + SC_TAP_FRAMES;
+    return 1;
+}
+
 /* Opens the FIFO if a reader waits. Creates it when missing; never replaces another file. */
 static inline int sc_tap_connect(struct sc_tap *t, const char *path) {
     struct stat st;
@@ -197,16 +209,18 @@ static inline int sc_tap_connect(struct sc_tap *t, const char *path) {
     } else if (!S_ISFIFO(st.st_mode)) {
         return 0;
     }
-    int fd = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    int fd;
+    while ((fd = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)) < 0 &&
+           errno == EINTR) {}
     if (fd < 0) return 0; /* ENXIO: no reader yet */
-    if (fstat(fd, &st) || !S_ISFIFO(st.st_mode)) { close(fd); return 0; } /* swapped since lstat */
+    if (fstat(fd, &st) || !S_ISFIFO(st.st_mode) || !sc_tap_memory(t)) { close(fd); return 0; } /* swapped since lstat, or no memory */
     t->fd = fd;
     t->rate = 0;
     t->phase = 0;
     t->probe_head = __atomic_load_n(&t->head, __ATOMIC_ACQUIRE);
     __atomic_store_n(&t->tail, t->probe_head, __ATOMIC_RELEASE);
     t->probe_ns = sc_tap_now_ns();
-    __atomic_store_n(&t->on, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&t->on, 1, __ATOMIC_RELEASE); /* the ring is there */
     return 1;
 }
 
@@ -263,7 +277,10 @@ static inline uint32_t sc_tap_drain_once(struct sc_tap *t, const char *path) {
         __atomic_store_n(&t->tail, t->tail + used, __ATOMIC_RELEASE);
         t->phase -= used;
         if (!n) return written;
-        ssize_t w = write(t->fd, out, (size_t)n * 4);
+        /* Interrupted before transfer: the reader is still present and the
+         * ring tail has advanced. Retry this exact chunk on the drain worker. */
+        ssize_t w;
+        while ((w = write(t->fd, out, (size_t)n * 4)) < 0 && errno == EINTR) {}
         if (w < 0) {
             if (errno == EAGAIN) { t->dropped += n; return written; } /* reader is slow: drop */
             sc_tap_off(t); /* EPIPE: reader gone */

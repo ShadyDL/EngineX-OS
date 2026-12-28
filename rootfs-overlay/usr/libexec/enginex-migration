@@ -73,7 +73,12 @@ migrate_values() {
         # Only complete synthetic credential values are changed, including nested JSON strings.
         sed -e 's|\(["\\]\)'"$legacy_unit"'-token\(["\\]\)|\1enginex\2|g' \
             -e 's|\(["\\]\)'"$legacy_unit"'-refresh\(["\\]\)|\1enginex\2|g' "$mv_accounts" > "$mv_tmp" || return 1
-        if cmp -s "$mv_accounts" "$mv_tmp"; then rm -f "$mv_tmp"; else mv "$mv_tmp" "$mv_accounts"; fi
+        # migrate_values is tested with ||, so errexit does not protect its writes.
+        if cmp -s "$mv_accounts" "$mv_tmp"; then
+            rm -f "$mv_tmp" || return 1
+        else
+            mv "$mv_tmp" "$mv_accounts" || { rm -f "$mv_tmp"; return 1; }
+        fi
     fi
     # Installed ALSA configuration is converted before the data alias disappears.
     for mv_dir in /data/system/var/overlay/lib/alsa/conf.d /data/system/var-lib/alsa/conf.d; do
@@ -83,8 +88,14 @@ migrate_values() {
         mv_tmp="$mv_dir/.enginex-alsa.$$"
         cp -p "$mv_old" "$mv_tmp" || return 1
         sed -e "s|$legacy_data|/data/enginex|g" -e "s|$legacy_unit|enginex|g" "$mv_old" > "$mv_tmp" || return 1
-        [ -e "$mv_dir/99-enginex.conf" ] || mv "$mv_tmp" "$mv_dir/99-enginex.conf"
-        rm -f "$mv_tmp" "$mv_old"
+        # Never remove the legacy boot hook or stamp this migration on a failed publish.
+        mv_final="$mv_dir/99-enginex.conf"
+        if [ ! -e "$mv_final" ] && [ ! -L "$mv_final" ]; then
+            mv "$mv_tmp" "$mv_final" || { rm -f "$mv_tmp"; return 1; }
+        fi
+        rm -f "$mv_tmp" || return 1
+        [ ! -L "$mv_final" ] && [ -f "$mv_final" ] && [ -s "$mv_final" ] || return 1
+        rm -f "$mv_old" || return 1
     done
     : > "$new/.migrated-5.3.0.5"
 }

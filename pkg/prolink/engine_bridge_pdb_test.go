@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"testing"
 
+	"github.com/Cd1s/EngineX-OS/pkg/enginedb"
 	"github.com/Cd1s/EngineX-OS/pkg/rekordbox"
 )
 
@@ -29,5 +30,19 @@ func TestBuildPDBUsesRekordboxEntryHeaders(t *testing.T) {
 	}
 	if !foundTrack || !foundArtist {
 		t.Fatalf("PDB rows lack rekordbox entry headers: track=%v artist=%v", foundTrack, foundArtist)
+	}
+}
+
+// A rekordbox stick's stars go into Engine's library (enginedb.EngineRating) and out of it to a CDJ again: the same number of them.
+func TestStarsGoToEngineAndBack(t *testing.T) {
+	for stars := range 6 {
+		if got := engineStars(int64(enginedb.EngineRating(stars))); got != stars {
+			t.Errorf("%d stars are %d in Engine and %d on a CDJ", stars, enginedb.EngineRating(stars), got)
+		}
+	}
+	for rating, want := range map[int64]int{0: 0, 1: 1, 5: 5, 9: 0, 10: 1, 20: 1, 29: 1, 30: 2, 50: 3, 69: 3, 70: 4, 89: 4, 90: 5, 100: 5, 101: 5, 1000: 5, -20: 0} {
+		if got := engineStars(rating); got != want {
+			t.Errorf("a rating of %d: %d stars, want %d", rating, got, want)
+		}
 	}
 }

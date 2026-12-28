@@ -2,6 +2,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools/az01-packer'))
 import legacy_names as legacy
+import packs_once
 import subprocess
 import tempfile
 import unittest
@@ -26,7 +27,7 @@ class WifiSuppressionTest(unittest.TestCase):
             self.skipTest(f"{qrc} not found")
 
         out = self.tmp / "packs_540"
-        res = subprocess.run(
+        res = packs_once.run(
             ["python3", str(BUILD_PACKS), "--qrc", str(qrc), "--out", str(out)],
             capture_output=True,
             text=True,
@@ -46,6 +47,10 @@ class WifiSuppressionTest(unittest.TestCase):
         self.assertTrue(streaming_qml.is_file(), f"{streaming_qml} missing")
         s_content = streaming_qml.read_text(encoding="utf-8")
         self.assertIn("function onShowNoNetwork() {\n\t\t\treturn", s_content)
+        # #570: only the DJ's own tap on a service brings Engine's message, and it is Engine's whole message then.
+        self.assertIn("return root.scServiceAsked() ? scTellNoNetwork() : undefined\n\t\t}\n\t\tfunction scTellNoNetwork() {\n            let messageObject = {", s_content)
+        main = (out / "en" / "Skins" / "Embedded" / "EmbeddedMain.qml").read_text(encoding="utf-8")
+        self.assertIn("function scServiceAsked() { return Date.now() - scAskedAt < 10000 }", main)
         self.assertIn("function onShowLostConnection() {\n\t\t\treturn", s_content)
         self.assertIn("isLoginVisible", s_content)
         self.assertIn("cancelLogoutSpinner", s_content)
@@ -58,7 +63,9 @@ class WifiSuppressionTest(unittest.TestCase):
         self.assertIn("readonly property bool isStreamingProviderWithSort: Boolean(collectionController && collectionController.isCurrentCollectionStreaming)", sort_content)
         self.assertIn("if (isStreamingProviderWithSort) return showPlayOrderRole ? [\"song\", \"bpm\", \"artist\", \"key\", \"rating\", \"length\", \"playOrder\"] : [\"song\", \"bpm\", \"artist\", \"key\", \"rating\", \"length\"]", sort_content)
         self.assertIn("scPostSortSettings()", sort_content)
-        self.assertIn("onSortOrderChanged:", sort_content)
+        # #579: a sort is saved (an entry, the arrow, Engine saying that it sorted), never the value of a property: another list on show changes that.
+        self.assertNotIn("onSortOrderChanged:", sort_content)
+        self.assertIn("sortRow.sortRole = role\n                sortRow.sortOrder = sortOrder\n                if (collectionController.isCurrentCollectionStreaming) sortRow.scPostSortSettings()\n", sort_content)
         self.assertIn("dialog.sortRow = sortRow", sort_content)
 
         sort_dialog_qml = out / "en" / "Skins" / "Embedded" / "Views" / "BrowseView" / "Components" / "SortMenu" / "SortMenuDialog.qml"

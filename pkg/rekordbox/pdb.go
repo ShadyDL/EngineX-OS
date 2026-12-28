@@ -66,10 +66,12 @@ func parsePDBWithFilter(r io.ReaderAt, size int64, wantIDs map[uint32]bool) (*Li
 		bitDepth, duration                 uint16
 		colorID, rating                    byte
 		analysisPath, comment, title, path string
+		dateAdded                          string
 	}
 	tracks := make([]trackRow, 0, trackCapacity)
 	type entry struct{ index, track uint32 }
-	entries := map[uint32][]entry{}
+	entries, played := map[uint32][]entry{}, map[uint32][]entry{}
+	categories := map[uint16]uint16{} // number in the menu -> place
 	artists, albums, genres, labels := map[uint32]string{}, map[uint32]string{}, map[uint32]string{}, map[uint32]string{}
 	seen := map[uint32]bool{}
 	p := make([]byte, ps)
@@ -106,6 +108,10 @@ func parsePDBWithFilter(r io.ReaderAt, size int64, wantIDs map[uint32]bool) (*Li
 			}
 			if path == "" {
 				return nil
+			}
+			dateAdded, err := readTrackString(10)
+			if err != nil {
+				dateAdded = "" // only a list's sort order reads it: an odd value is no reason to refuse the export
 			}
 			// Row offsets do not encode sizes and the heap may have deleted holes.
 			// Hash through the last referenced string, excluding unrelated padding.
@@ -156,6 +162,7 @@ func parsePDBWithFilter(r io.ReaderAt, size int64, wantIDs map[uint32]bool) (*Li
 				comment:      comment,
 				title:        title,
 				path:         path,
+				dateAdded:    dateAdded,
 			})
 		case 1, 4, 5, 13:
 			if len(b) < 5 {
@@ -249,6 +256,25 @@ func parsePDBWithFilter(r io.ReaderAt, size int64, wantIDs map[uint32]bool) (*Li
 				return nil
 			}
 			l.Columns = append(l.Columns, append([]byte(nil), b...))
+		case 11: // what a player played from this medium: a list for each evening. A damaged row costs that list, not the songs.
+			if wantIDs == nil && len(b) >= 5 {
+				if name, err := readDeviceSQLString(b, 4); err == nil {
+					l.Histories = append(l.Histories, Playlist{ID: le.Uint32(b), Name: name})
+				}
+			}
+		case 12:
+			if wantIDs == nil && len(b) >= 12 {
+				id := le.Uint32(b[4:])
+				played[id] = append(played[id], entry{le.Uint32(b[8:]), le.Uint32(b)})
+			}
+		case 17: // rekordbox's setting "Category": column, number in the player's menu, flags (0x100: not shown), place
+			if len(b) >= 8 && le.Uint16(b[4:])&0x100 == 0 && le.Uint16(b[6:]) != 0 {
+				categories[le.Uint16(b[2:])] = le.Uint16(b[6:])
+			}
+		case 19:
+			if day, err := readDeviceSQLString(b, 12); err == nil && len(day) == len("2006-01-02") {
+				l.Exported = day
+			}
 		}
 		return nil
 	}
@@ -256,7 +282,7 @@ func parsePDBWithFilter(r io.ReaderAt, size int64, wantIDs map[uint32]bool) (*Li
 	for ti := 0; ti < nt; ti++ {
 		t := tables[ti*16:]
 		typ, first, last := le.Uint32(t), le.Uint32(t[8:]), le.Uint32(t[12:])
-		if wantIDs != nil && ((typ == 7 || typ == 8 || typ == 16) || (typ == 0 && len(wantIDs) == 0)) {
+		if wantIDs != nil && (typ == 7 || typ == 8 || typ == 11 || typ == 12 || typ >= 16 || typ == 0 && len(wantIDs) == 0) {
 			continue
 		}
 		for n := first; n != 0; {
@@ -323,7 +349,7 @@ func parsePDBWithFilter(r io.ReaderAt, size int64, wantIDs map[uint32]bool) (*Li
 		if row.bpmRaw != 0 && row.bpmRaw != 0x7fffffff && row.bpmRaw != 0xffffffff && row.bpmRaw <= 100000 {
 			bpm = float64(row.bpmRaw) / 100
 		}
-		t := Track{ID: row.trackID, Path: row.path, AnalysisPath: row.analysisPath, Title: row.title, Comment: row.comment, Artist: artists[row.artistID], Album: albums[row.albumID], Genre: genres[row.genreID], Label: labels[row.labelID], Composer: artists[row.composerID], Remixer: artists[row.remixerID], Key: l.Keys[row.keyID], ArtworkPath: l.Artwork[row.artworkID], BPM: bpm, SampleRate: int(row.sampleRate), FileSize: int64(row.fileSize), Bitrate: int(row.bitrate), Year: int(row.year), BitDepth: int(row.bitDepth), Duration: float64(row.duration), ColorID: row.colorID, Rating: int(row.rating), RecordHash: row.recordHash}
+		t := Track{ID: row.trackID, Path: row.path, AnalysisPath: row.analysisPath, Title: row.title, Comment: row.comment, Artist: artists[row.artistID], Album: albums[row.albumID], Genre: genres[row.genreID], Label: labels[row.labelID], Composer: artists[row.composerID], Remixer: artists[row.remixerID], Key: l.Keys[row.keyID], ArtworkPath: l.Artwork[row.artworkID], BPM: bpm, SampleRate: int(row.sampleRate), FileSize: int64(row.fileSize), Bitrate: int(row.bitrate), Year: int(row.year), BitDepth: int(row.bitDepth), Duration: float64(row.duration), ColorID: row.colorID, Rating: int(row.rating), RecordHash: row.recordHash, DateAdded: row.dateAdded}
 		normalizeParsedAudioMetadata(&t)
 		l.Tracks = append(l.Tracks, t)
 		knownTracks[t.ID] = true
@@ -341,6 +367,26 @@ func parsePDBWithFilter(r io.ReaderAt, size int64, wantIDs map[uint32]bool) (*Li
 			}
 		}
 	}
+	for i := range l.Histories {
+		h := &l.Histories[i]
+		h.SortOrder = h.ID
+		es := played[h.ID]
+		delete(played, h.ID)
+		sort.SliceStable(es, func(i, j int) bool { return es[i].index < es[j].index })
+		for _, e := range es {
+			if knownTracks[e.track] {
+				h.Tracks = append(h.Tracks, e.track)
+			}
+		}
+	}
+	sort.SliceStable(l.Histories, func(i, j int) bool { return l.Histories[i].ID < l.Histories[j].ID })
+	for n := range categories {
+		l.Categories = append(l.Categories, n)
+	}
+	sort.Slice(l.Categories, func(i, j int) bool {
+		a, b := l.Categories[i], l.Categories[j]
+		return categories[a] < categories[b] || categories[a] == categories[b] && a < b
+	})
 	// Rekordbox leaves entries of deleted playlists behind; ignore them.
 	if err := l.Validate(); err != nil {
 		return nil, err

@@ -37,7 +37,7 @@ func TestAnalyzerChecklistRowRunsItsTests(t *testing.T) {
 		"TestEngineAddedRowsWithZeroPdbImportKeyAreAnalyzedAndRekordboxRowsAreNot",
 		"TestFolderAndPlaylistAnalyzeTreatPdbImportKeyZeroAsAnEngineRow",
 		"TestConsoleAnalyzeNamesTheFormatsAndKeepsTitleAndIDApart",
-		"TestBeatGridXFallbackToDSPDecodesHelperFormats",
+		"TestBeatGridXFailureLeavesTheTrackToThePlayer",
 		"TestPlaylistTracksTitleFoldsUnicodeCase",
 		"TestPlaylistAnalyzeBlankPlaylistIsABadRequest",
 		"TestAnalyzerSocketServesRowsEngineAddedWithZeroPdbImportKey",

@@ -39,6 +39,9 @@ type Report struct {
 	PlaylistsPersisted       int       `json:"playlists_persisted,omitempty"`
 	Waveforms                int       `json:"waveforms_replaced"`
 	Loops                    int       `json:"loops_aligned"`
+	OwnAnalyses              int       `json:"own_analyses_given_back"` // giveBackOwnAnalysis
+	Stars                    int       `json:"stars_shown,omitempty"`   // healStars
+	history                  bool      // the history database: its tracks are not loaded from there
 	Artwork                  int       `json:"artwork_resized"`
 	ArtworkReconciled        int       `json:"artwork_reconciled,omitempty"`
 	OrphanArtwork            int       `json:"orphan_artwork_references"`
@@ -530,11 +533,20 @@ func healWithHooksAndResizedContextPreChecked(
 				return err
 			}
 		}
+		txReport.history = isHistory
 		if err = healPerformance(ctx, tx, &txReport); err != nil {
 			return err
 		}
 		if err = healArtworkMetadata(ctx, tx, &txReport); err != nil {
 			return err
+		}
+		if isHistory { // the library's own rows are pkg/bridge's (stars.go there), in portions: they can be thousands
+			if err = healStars(ctx, tx, &txReport); err != nil {
+				return err
+			}
+			if txReport.Stars > 0 {
+				txReport.Warnings = append(txReport.Warnings, fmt.Sprintf("the history shows the stars of %d rekordbox songs now", txReport.Stars))
+			}
 		}
 		if !dataOnly {
 			if resized, err = resizeOversizedArtworkBlobsTx(ctx, tx, &txReport); err != nil {
@@ -685,7 +697,32 @@ type MountOptions struct {
 	DeferSnapshot                 bool
 	ExtractEmbeddedArtwork        func(audioPath string) ([]byte, error)
 	ExtractEmbeddedArtworkContext func(ctx context.Context, audioPath string) ([]byte, error)
+	// QueuedEdits are the library edits the DJ asked for while the library was in use (#505).
+	QueuedEdits *QueuedEdits
 }
+
+// QueuedEdits lets a mount heal apply edits that wait for the library. They come once the library
+// is known to be sound (checked, or restored) and before the upkeep, which can take all the time
+// there is: behind it they waited for many insertions.
+type QueuedEdits struct {
+	Waiting func() bool
+	// Apply writes them. An error is the mount's: the library must not be worked on.
+	Apply func(ctx context.Context) error
+	// NotApplied is told when the library was not fit for them, and why.
+	NotApplied func(why QueuedEditsWhy)
+	// PutBack is called before an older copy of the library takes the place of the one Apply wrote to,
+	// and once more after it when it failed.
+	PutBack func() error
+}
+
+// QueuedEditsWhy is why queued edits were not applied to a mounted library.
+type QueuedEditsWhy int
+
+const (
+	QueuedEditsNoTime     QueuedEditsWhy = iota // the check of the library took the time there was
+	QueuedEditsDamaged                          // it failed its check and could not be restored
+	QueuedEditsNotChecked                       // it could not be read, or not compared with its verified snapshot
+)
 
 func resolveEmbeddedArtworkExtractor(opts MountOptions) func(context.Context, string) ([]byte, error) {
 	if opts.ExtractEmbeddedArtworkContext != nil {
@@ -743,6 +780,12 @@ func healLockWait(ctx context.Context) time.Duration {
 // a resumed or large pass leaves the base heal to the next mount. A variable so a test
 // can take that order on any host.
 var mountShortBudget = 250 * time.Millisecond
+
+// shortOfTime reports whether ctx's deadline is closer than mountShortBudget.
+func shortOfTime(ctx context.Context) bool {
+	dl, ok := ctx.Deadline()
+	return ctx.Err() != nil || ok && time.Until(dl) < mountShortBudget
+}
 
 // shortBudgetCheckStart, when a test sets it, runs before the check a short budget put
 // behind the track pass.
@@ -1137,6 +1180,21 @@ func healMountChecked(ctx context.Context, mount string, opts MountOptions, lc *
 		return ierr == nil && info.Corrupt
 	}
 
+	editsApplied := false
+	// restoreSnapshot is restoreMainSnapshot, for a library that may hold queued edits by now: they
+	// go back into the queue before it is replaced, and the next attempt applies them. A drive that
+	// does not take the queue then (full, or busy with the damaged file) is asked again behind the restore:
+	// the edits stand nowhere else any more.
+	restoreSnapshot := func(reason string) (string, dbSnapshotMeta, bool, error) {
+		back := !editsApplied || opts.QueuedEdits.PutBack() == nil
+		editsApplied = false
+		quarantined, meta, ok, err := restoreMainSnapshot(ctx, mount, path, reason)
+		if !back {
+			_ = opts.QueuedEdits.PutBack() // says in the journal what it could not keep
+		}
+		return quarantined, meta, ok, err
+	}
+
 	var lastManifestLoaded bool
 	var lastHasManifest bool
 	var lastManifest dbSnapshotManifest
@@ -1163,7 +1221,7 @@ func healMountChecked(ctx context.Context, mount string, opts MountOptions, lc *
 			}
 			corruptErr := fmt.Errorf("m.db has invalid or truncated SQLite header (%w)", errDatabaseCorrupt)
 			if attempt == 0 && !restored {
-				if qrel, meta, ok, rerr := restoreMainSnapshot(ctx, mount, path, corruptErr.Error()); rerr != nil {
+				if qrel, meta, ok, rerr := restoreSnapshot(corruptErr.Error()); rerr != nil {
 					attachRestoreMeta(&r)
 					return r, rerr
 				} else if ok {
@@ -1187,7 +1245,7 @@ func healMountChecked(ctx context.Context, mount string, opts MountOptions, lc *
 			roDB, roErr := openReadOnlyLocking(checkCtx, path, busyMS)
 			if roErr != nil {
 				if attempt == 0 && !restored && isCorruptProbeErr(roErr, nil) {
-					if qrel, meta, ok, rerr := restoreMainSnapshot(ctx, mount, path, roErr.Error()); rerr != nil {
+					if qrel, meta, ok, rerr := restoreSnapshot(roErr.Error()); rerr != nil {
 						attachRestoreMeta(&r)
 						return r, rerr
 					} else if ok {
@@ -1214,7 +1272,7 @@ func healMountChecked(ctx context.Context, mount string, opts MountOptions, lc *
 			corruptBeforeClose := schemaErr != nil && attempt == 0 && !restored && isCorruptProbeErr(schemaErr, roDB)
 			roCloseErr := roDB.Close()
 			if corruptBeforeClose {
-				if qrel, meta, ok, rerr := restoreMainSnapshot(ctx, mount, path, schemaErr.Error()); rerr != nil {
+				if qrel, meta, ok, rerr := restoreSnapshot(schemaErr.Error()); rerr != nil {
 					attachRestoreMeta(&r)
 					return r, rerr
 				} else if ok {
@@ -1253,7 +1311,7 @@ func healMountChecked(ctx context.Context, mount string, opts MountOptions, lc *
 			// Before Engine opens the volume: a nonzero page reserve breaks every ATTACH.
 			if r.ReserveFixed, _, err = normalizeMountDatabase2(ctx, ctx, filepath.Dir(path), nil); err != nil {
 				if attempt == 0 && !restored && isStructuralCorruption(err) && strings.Contains(err.Error(), path) {
-					if qrel, meta, ok, rerr := restoreMainSnapshot(ctx, mount, path, err.Error()); rerr != nil {
+					if qrel, meta, ok, rerr := restoreSnapshot(err.Error()); rerr != nil {
 						attachRestoreMeta(&r)
 						return r, rerr
 					} else if ok {
@@ -1291,7 +1349,7 @@ func healMountChecked(ctx context.Context, mount string, opts MountOptions, lc *
 			}
 			if err != nil {
 				if attempt == 0 && !restored && isCorruptProbeErr(err, nil) {
-					if qrel, meta, ok, rerr := restoreMainSnapshot(ctx, mount, path, err.Error()); rerr != nil {
+					if qrel, meta, ok, rerr := restoreSnapshot(err.Error()); rerr != nil {
 						attachRestoreMeta(&r)
 						return r, rerr
 					} else if ok {
@@ -1319,7 +1377,7 @@ func healMountChecked(ctx context.Context, mount string, opts MountOptions, lc *
 				corruptBeforeClose := attempt == 0 && !restored && isCorruptProbeErr(schemaErr, db)
 				_ = db.Close()
 				if corruptBeforeClose {
-					if qrel, meta, ok, rerr := restoreMainSnapshot(ctx, mount, path, schemaErr.Error()); rerr != nil {
+					if qrel, meta, ok, rerr := restoreSnapshot(schemaErr.Error()); rerr != nil {
 						attachRestoreMeta(&r)
 						return r, rerr
 					} else if ok {
@@ -1447,6 +1505,50 @@ func healMountChecked(ctx context.Context, mount string, opts MountOptions, lc *
 		preChecked := false
 		// As the library arrived: the track pass below rolls a hot journal back.
 		pendingJournal := hasPendingJournal(path)
+		// integrityCheck reads the whole library, once a mount, and restores a damaged one. When only
+		// cctx, a part of the mount's time, ends first it says so by leaving preChecked false.
+		integrityCheck := func(cctx context.Context) (mountCheck, error) {
+			var chk string
+			rbstate.ReadAhead(cctx, path)
+			chkErr := db.QueryRowContext(cctx, "PRAGMA quick_check").Scan(&chk)
+			if chkErr != nil && ctx.Err() == nil && cctx.Err() != nil && isContextStop(cctx, chkErr) {
+				return mountCheckDone, nil
+			}
+			if chkErr == nil && chk != "ok" {
+				chkErr = fmt.Errorf("database integrity: %s (%w)", chk, errDatabaseCorrupt)
+			}
+			if chkErr != nil {
+				_ = db.Close()
+				if dataOnly && (isContextStop(ctx, chkErr) || budgetExpired(ctx, chkErr)) {
+					if !shortBudget {
+						st.skip(HealDeferred, stepBudgetEnded, HealStepPaths)
+					}
+					st.skip(HealDeferred, stepBudgetEnded, HealStepLibrary, HealStepArtwork, HealStepOverviews, HealStepHistory)
+					r.Healthy = true
+					r.BaseHealDeferred = true
+					attachRestoreMeta(&r)
+					return mountCheckStop, nil
+				}
+				if isStructuralCorruption(chkErr) {
+					if qrel, meta, ok, rerr := restoreSnapshot(chkErr.Error()); rerr != nil {
+						attachRestoreMeta(&r)
+						return mountCheckStop, rerr
+					} else if ok {
+						restored = true
+						restoreWarnings = append(restoreWarnings, fmt.Sprintf(
+							"recovered corrupt m.db from verified snapshot (%d tracks, %d playlists); damaged copy quarantined in %s",
+							meta.Tracks, meta.Playlists, qrel,
+						))
+						return mountCheckRetry, nil
+					}
+				}
+				r.Healthy = false
+				attachRestoreMeta(&r)
+				return mountCheckStop, chkErr
+			}
+			preChecked = true
+			return mountCheckDone, nil
+		}
 		changedLibraryCheck := func() (mountCheck, error) {
 			manifest, hasManifest, manifestErr := loadSnapshotManifest(mount)
 			lastManifestLoaded = manifestErr == nil
@@ -1516,41 +1618,9 @@ func healMountChecked(ctx context.Context, mount string, opts MountOptions, lc *
 				// cannot be read: it is judged below as the changed library it is.
 			}
 			lc.leaveOpen("the mount budget ended during the comparison")
-			var chk string
-			chkErr := db.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&chk)
-			if chkErr == nil && chk != "ok" {
-				chkErr = fmt.Errorf("database integrity: %s (%w)", chk, errDatabaseCorrupt)
+			if out, cerr := integrityCheck(ctx); out != mountCheckDone {
+				return out, cerr
 			}
-			if chkErr != nil {
-				_ = db.Close()
-				if dataOnly && (isContextStop(ctx, chkErr) || budgetExpired(ctx, chkErr)) {
-					if !shortBudget {
-						st.skip(HealDeferred, stepBudgetEnded, HealStepPaths)
-					}
-					st.skip(HealDeferred, stepBudgetEnded, HealStepLibrary, HealStepArtwork, HealStepOverviews, HealStepHistory)
-					r.Healthy = true
-					r.BaseHealDeferred = true
-					attachRestoreMeta(&r)
-					return mountCheckStop, nil
-				}
-				if isStructuralCorruption(chkErr) {
-					if qrel, meta, ok, rerr := restoreMainSnapshot(ctx, mount, path, chkErr.Error()); rerr != nil {
-						attachRestoreMeta(&r)
-						return mountCheckStop, rerr
-					} else if ok {
-						restored = true
-						restoreWarnings = append(restoreWarnings, fmt.Sprintf(
-							"recovered corrupt m.db from verified snapshot (%d tracks, %d playlists); damaged copy quarantined in %s",
-							meta.Tracks, meta.Playlists, qrel,
-						))
-						return mountCheckRetry, nil
-					}
-				}
-				r.Healthy = false
-				attachRestoreMeta(&r)
-				return mountCheckStop, chkErr
-			}
-			preChecked = true
 			if curStats, serr := readMainDBStats(ctx, db); serr != nil {
 				if isContextStop(ctx, serr) || isOperationalIOError(serr) {
 					_ = db.Close()
@@ -1582,7 +1652,7 @@ func healMountChecked(ctx context.Context, mount string, opts MountOptions, lc *
 						_ = db.Close()
 						reason := fmt.Sprintf("logical collapse (%d->%d tracks, %d->0 playlists with audio files intact on disk)",
 							prev.Tracks, curStats.Tracks, prev.Playlists)
-						qrel, _, ok, rerr := restoreMainSnapshot(ctx, mount, path, reason)
+						qrel, _, ok, rerr := restoreSnapshot(reason)
 						if rerr != nil {
 							attachRestoreMeta(&r)
 							return mountCheckStop, rerr
@@ -1631,8 +1701,55 @@ func healMountChecked(ctx context.Context, mount string, opts MountOptions, lc *
 			lc.conclude() // compared: not a collapse that the verified snapshot can restore
 			return mountCheckDone, nil
 		}
+		// The edits the DJ asked for, on a library that was compared and checked: written into one that
+		// the next mount may restore from its snapshot, they would be gone with it.
+		applyQueuedEdits := func() (mountCheck, error) {
+			q := opts.QueuedEdits
+			if q == nil || !q.Waiting() {
+				return mountCheckDone, nil
+			}
+			if !lc.concluded {
+				q.NotApplied(QueuedEditsNotChecked)
+				return mountCheckDone, nil
+			}
+			if !preChecked {
+				// The base heal needs this check anyway and does not repeat it. On a library too large
+				// for it, half of the time stays for the path pass, which gets on without it.
+				cctx, cancel := ctx, context.CancelFunc(func() {})
+				if dl, hasDL := ctx.Deadline(); hasDL {
+					cctx, cancel = context.WithTimeout(ctx, time.Until(dl)/2)
+				}
+				out, cerr := integrityCheck(cctx)
+				cancel()
+				switch {
+				case out == mountCheckRetry:
+					return out, nil
+				case out == mountCheckStop && cerr != nil && isStructuralCorruption(cerr):
+					q.NotApplied(QueuedEditsDamaged)
+					return out, cerr
+				case out == mountCheckStop && cerr != nil:
+					q.NotApplied(QueuedEditsNotChecked)
+					return out, cerr
+				case out == mountCheckStop || !preChecked:
+					q.NotApplied(QueuedEditsNoTime)
+					return out, cerr
+				}
+			}
+			editsApplied = true
+			if qerr := q.Apply(ctx); qerr != nil {
+				_ = db.Close()
+				r.Healthy = false
+				attachRestoreMeta(&r)
+				return mountCheckStop, qerr
+			}
+			return mountCheckDone, nil
+		}
 		if !shortBudget {
-			if out, cerr := changedLibraryCheck(); out == mountCheckRetry {
+			out, cerr := changedLibraryCheck()
+			if out == mountCheckDone {
+				out, cerr = applyQueuedEdits()
+			}
+			if out == mountCheckRetry {
 				continue
 			} else if out == mountCheckStop {
 				return r, cerr
@@ -1671,7 +1788,7 @@ func healMountChecked(ctx context.Context, mount string, opts MountOptions, lc *
 			if err != nil {
 				_ = db.Close()
 				if attempt == 0 && !restored && isStructuralCorruption(err) {
-					if qrel, meta, ok, rerr := restoreMainSnapshot(ctx, mount, path, err.Error()); rerr != nil {
+					if qrel, meta, ok, rerr := restoreSnapshot(err.Error()); rerr != nil {
 						attachRestoreMeta(&r)
 						return r, rerr
 					} else if ok {
@@ -1694,7 +1811,7 @@ func healMountChecked(ctx context.Context, mount string, opts MountOptions, lc *
 					return recoverMarkerFailed(r, mount, rmErr)
 				}
 			}
-			st.end(HealDone, libraryChanges(r), "", libraryDetail, r.Playlists, r.PlaylistEntities, r.Waveforms, r.Loops, r.Artwork, r.ReanalysisPending)
+			st.end(HealDone, libraryChanges(r), "", libraryDetail, r.Playlists, r.PlaylistEntities, r.Waveforms, r.Loops, r.OwnAnalyses, r.Artwork, r.ReanalysisPending)
 			st.record(HealStepPaths, HealDone, r.PathsNormalized+r.DropboxLocalized, "ran inside the library step's transaction", pathsDetail,
 				r.PathsNormalized, passRes.nfdRemaining, r.DropboxLocalized, passRes.dropboxRemaining)
 			if hadCursor {
@@ -1711,7 +1828,7 @@ func healMountChecked(ctx context.Context, mount string, opts MountOptions, lc *
 			}
 			st.begin(HealStepArtwork)
 			resized, reconciled := r.Artwork, r.ArtworkReconciled
-			if artErr := reconcileArtwork(ctx, db, mount, resizedIDs, extractEmbedded, artCache, &r); artErr != nil {
+			if artErr := reconcileLibraryArtwork(ctx, db, mount, resizedIDs, extractEmbedded, artCache, &r); artErr != nil {
 				_ = db.Close()
 				r.Healthy = false
 				attachRestoreMeta(&r)
@@ -1810,6 +1927,14 @@ func healMountChecked(ctx context.Context, mount string, opts MountOptions, lc *
 			dbUUID:     dbUUID,
 			pageSize:   mountDiscoveryPageSize,
 		})
+		// The path pass has two ways to stop before the last row: the mount's time ends, or it ends itself at
+		// the cap that keeps insertions of a healthy library short. Only the first leaves no time for
+		// what follows. Taken for the same, a card whose paths take eight insertions got no other
+		// upkeep, and no queued edits, before the eighth (#505). After the cap the rest runs, at the cost
+		// it has at every insertion of a library whose paths are done. Only a large library, whose
+		// heal takes seconds, puts it off, and only once: not when the last mount stopped too.
+		capped, largeLibrary := false, passRes.scannedRows >= 4096
+		resumedPaths := dataOnly && readCleanProbeCursor(mount, dbUUID).lastID > 0
 		pathRemUnknown := false
 		if err == nil && !passRes.stoppedEarly && ctx.Err() == nil {
 			s18Rem, s18Stopped, s18Err := normalizeTrackPathsMount(ctx, db, mount, dbUUID, &r)
@@ -1823,6 +1948,7 @@ func healMountChecked(ctx context.Context, mount string, opts MountOptions, lc *
 				}
 				if s18Stopped || s18Rem != 0 {
 					passRes.stoppedEarly = true
+					capped = s18Rem != 0 && !shortOfTime(ctx)
 				}
 			}
 		}
@@ -1830,6 +1956,10 @@ func healMountChecked(ctx context.Context, mount string, opts MountOptions, lc *
 		switch {
 		case err != nil && !isContextStop(ctx, err) && !(dataOnly && budgetExpired(ctx, err)):
 			pathsStatus, pathsNote = HealFailed, "failed: "+err.Error()
+		case err == nil && capped:
+			pathsStatus, pathsNote = HealDeferred, "stopped at its own limit, goes on at the next mount"
+		case err == nil && passRes.stoppedEarly && !shortOfTime(ctx):
+			pathsStatus, pathsNote = HealDeferred, "its repairs took long at this mount, what is left goes on at the next"
 		case err != nil || passRes.stoppedEarly:
 			pathsStatus, pathsNote = HealDeferred, "stopped at the mount budget, goes on at the next mount"
 		}
@@ -1866,14 +1996,14 @@ func healMountChecked(ctx context.Context, mount string, opts MountOptions, lc *
 			hr.DropboxLocalized = dropboxFixed
 			_ = db.Close()
 			if healErr == nil {
-				st.end(HealDone, libraryChanges(hr), "ran because the path pass failed", libraryDetail, hr.Playlists, hr.PlaylistEntities, hr.Waveforms, hr.Loops, hr.Artwork, hr.ReanalysisPending)
+				st.end(HealDone, libraryChanges(hr), "ran because the path pass failed", libraryDetail, hr.Playlists, hr.PlaylistEntities, hr.Waveforms, hr.Loops, hr.OwnAnalyses, hr.Artwork, hr.ReanalysisPending)
 			}
 			if attempt == 0 && !restored && ((healErr != nil && isStructuralCorruption(healErr)) || isStructuralCorruption(err)) {
 				reason := err.Error()
 				if healErr != nil {
 					reason = healErr.Error()
 				}
-				if qrel, meta, ok, rerr := restoreMainSnapshot(ctx, mount, path, reason); rerr != nil {
+				if qrel, meta, ok, rerr := restoreSnapshot(reason); rerr != nil {
 					attachRestoreMeta(&hr)
 					return hr, rerr
 				} else if ok {
@@ -1904,7 +2034,11 @@ func healMountChecked(ctx context.Context, mount string, opts MountOptions, lc *
 				shortBudgetCheckStart()
 			}
 			if ctx.Err() == nil {
-				switch out, cerr := changedLibraryCheck(); out {
+				out, cerr := changedLibraryCheck()
+				if out == mountCheckDone {
+					out, cerr = applyQueuedEdits()
+				}
+				switch out {
 				case mountCheckRetry:
 					continue
 				case mountCheckStop:
@@ -1914,14 +2048,26 @@ func healMountChecked(ctx context.Context, mount string, opts MountOptions, lc *
 		}
 		deferBaseHeal := false
 		if dataOnly {
-			if passRes.stoppedEarly || ctx.Err() != nil {
+			switch {
+			case ctx.Err() != nil:
 				deferBaseHeal = true
-			} else if deadline, hasDeadline := ctx.Deadline(); hasDeadline && (passRes.resumed || passRes.scannedRows >= 4096) && time.Until(deadline) < mountShortBudget {
+			case capped:
+				deferBaseHeal = largeLibrary && !resumedPaths
+			case passRes.stoppedEarly:
+				deferBaseHeal = true
+			case (passRes.resumed || largeLibrary) && shortOfTime(ctx):
 				deferBaseHeal = true
 			}
 		}
 		if deferBaseHeal {
-			st.skip(HealDeferred, "put off to the next mount: the path pass used the mount budget", HealStepLibrary, HealStepArtwork, HealStepOverviews, HealStepHistory)
+			why := "put off to the next mount: the path pass used the mount budget"
+			switch {
+			case capped:
+				why = "put off to the next mount: a large library, and its path pass is not done"
+			case !shortOfTime(ctx):
+				why = "put off to the next mount: the path repairs took long at this one"
+			}
+			st.skip(HealDeferred, why, HealStepLibrary, HealStepArtwork, HealStepOverviews, HealStepHistory)
 			r.Healthy = true
 			r.BaseHealDeferred = true
 			closeErr := db.Close()
@@ -1936,6 +2082,9 @@ func healMountChecked(ctx context.Context, mount string, opts MountOptions, lc *
 		var resizedIDs map[int64]bool
 		dropboxFixed := r.DropboxLocalized
 		st.begin(HealStepLibrary)
+		if !preChecked {
+			rbstate.ReadAhead(ctx, path) // the heal begins with the check of the whole library
+		}
 		r, resizedIDs, err = healWithHooksAndResizedContextPreChecked(ctx, db, dataOnly, false, recoverStripped, preChecked, nil, nil)
 		r.ReserveFixed = fixed
 		r.PathsNormalized = pathsFixed
@@ -1951,7 +2100,7 @@ func healMountChecked(ctx context.Context, mount string, opts MountOptions, lc *
 				return r, nil
 			}
 			if attempt == 0 && !restored && isStructuralCorruption(err) {
-				if qrel, meta, ok, rerr := restoreMainSnapshot(ctx, mount, path, err.Error()); rerr != nil {
+				if qrel, meta, ok, rerr := restoreSnapshot(err.Error()); rerr != nil {
 					attachRestoreMeta(&r)
 					return r, rerr
 				} else if ok {
@@ -1973,13 +2122,13 @@ func healMountChecked(ctx context.Context, mount string, opts MountOptions, lc *
 				return recoverMarkerFailed(r, mount, rmErr)
 			}
 		}
-		st.end(HealDone, libraryChanges(r), "", libraryDetail, r.Playlists, r.PlaylistEntities, r.Waveforms, r.Loops, r.Artwork, r.ReanalysisPending)
+		st.end(HealDone, libraryChanges(r), "", libraryDetail, r.Playlists, r.PlaylistEntities, r.Waveforms, r.Loops, r.OwnAnalyses, r.Artwork, r.ReanalysisPending)
 		artCache = newArtworkDirCache()
 		extractEmbedded = resolveEmbeddedArtworkExtractor(opts)
 		if ctx.Err() == nil {
 			st.begin(HealStepArtwork)
 			resized, reconciled := r.Artwork, r.ArtworkReconciled
-			if artErr := reconcileArtwork(ctx, db, mount, resizedIDs, extractEmbedded, artCache, &r); artErr != nil {
+			if artErr := reconcileLibraryArtwork(ctx, db, mount, resizedIDs, extractEmbedded, artCache, &r); artErr != nil {
 				_ = db.Close()
 				if dataOnly && budgetExpired(ctx, artErr) {
 					st.stop(HealDeferred, stepBudgetEnded)
@@ -2044,7 +2193,7 @@ func healMountChecked(ctx context.Context, mount string, opts MountOptions, lc *
 const (
 	pathsDetail        = "normalized=%d remaining=%d dropbox=%d dropbox-remaining=%d"
 	pathsDetailUnknown = "normalized=%d remaining=unknown dropbox=%d dropbox-remaining=%d"
-	libraryDetail      = "playlists=%d entities=%d waveforms=%d loops=%d artwork-resized=%d reanalysis-pending=%d"
+	libraryDetail      = "playlists=%d entities=%d waveforms=%d loops=%d given-back=%d artwork-resized=%d reanalysis-pending=%d"
 	artworkDetail      = "reconciled=%d resized=%d orphans=%d"
 	stepBudgetEnded    = "the mount budget ended"
 	historyDetail      = "cleaned=%d compacted=%v pruned=%v playlists=%d entities=%d waveforms=%d loops=%d artwork-resized=%d artwork-reconciled=%d"
@@ -2052,7 +2201,7 @@ const (
 
 // libraryChanges is the number of rows the base heal of a library changed.
 func libraryChanges(r Report) int {
-	return r.Playlists + r.PlaylistEntities + r.Waveforms + r.Loops + r.Artwork
+	return r.Playlists + r.PlaylistEntities + r.Waveforms + r.Loops + r.OwnAnalyses + r.Stars + r.Artwork
 }
 
 func finishHistoryHeal(
@@ -2154,6 +2303,7 @@ func finishHistoryHeal(
 			r.Playlists += hr.Playlists
 			r.Waveforms += hr.Waveforms
 			r.Loops += hr.Loops
+			r.Stars += hr.Stars
 			r.Artwork += hr.Artwork
 			r.ArtworkReconciled += hr.ArtworkReconciled
 			r.OrphanArtwork += hr.OrphanArtwork
@@ -2215,6 +2365,7 @@ func finishHistoryHeal(
 		r.Playlists += hr.Playlists
 		r.Waveforms += hr.Waveforms
 		r.Loops += hr.Loops
+		r.Stars += hr.Stars
 		r.Artwork += hr.Artwork
 		r.ArtworkReconciled += hr.ArtworkReconciled
 		r.OrphanArtwork += hr.OrphanArtwork

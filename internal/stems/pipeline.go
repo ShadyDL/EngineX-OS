@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"time"
 )
 
 var errAACNotVerified = errors.New("stems pipeline: renderer omitted PCM without hook verification")
@@ -37,10 +38,13 @@ type pipeline struct {
 	nplanes     int      // numReturnChannels
 	planes      [][]byte // queued float32 frames per return channel; the first head bytes of each are already with Engine
 	head        int      // bytes of every plane Engine already has (compact drops them)
+	runs        []run    // what is queued, in order: frames with sound (they lie in planes) and placeholders (they lie nowhere)
+	empty       int      // placeholders among them
 	rbuf        []byte   // the reply being assembled, reused
 	input       [][]byte // Engine's float32 frames per channel the renderer has not answered yet (melody is rebuilt
 	// from them; if the renderer stops, the deck separates them itself); the first inHead bytes of each are answered
 	inHead      int
+	kept        int    // answered frames whose input is kept all the same: from the first queued placeholder on (dropPlaceholders)
 	returned    int64  // frames the renderer returned
 	cur, in     []byte // the renderer reply, Engine block being received
 	want        int    // its payload size
@@ -63,11 +67,22 @@ type pipeline struct {
 	aac2        bool     // renderer may omit post-window PCM (pcm=0) once the hook verified "V"
 	aacVerified bool
 	hold        bool
-	resumed     bool       // true after switching from aac2 to a plain LAN retry: suppress duplicate greeting to Engine
-	resumeGen   uint64     // incremented on every LAN resume so uploader drops pre-resume buffered chunks
-	local       *separator // #197 round 4: the renderer stopped mid-way; the deck separates the rest of the session
-	room        *sync.Cond // the uploader's reader waits on it while maxInFlight seconds are with the renderer
-	closed      bool       // the session is over: nobody waits for room any more
+	resumed     bool          // true after switching from aac2 to a plain LAN retry: suppress duplicate greeting to Engine
+	resumeGen   uint64        // incremented on every LAN resume so uploader drops pre-resume buffered chunks
+	local       *separator    // #197 round 4: the renderer stopped mid-way; the deck separates the rest of the session
+	room        *sync.Cond    // the uploader's reader waits on it while maxInFlight seconds are with the renderer
+	closed      bool          // the session is over: nobody waits for room any more
+	apart       bool          // what is left for Engine after its last block is written by a goroutine of its own (drain)
+	more        *sync.Cond    // it waits on this, and so does who waits for its end
+	broken      func()        // told when Engine takes nothing any more
+	wrote       chan struct{} // closed when that goroutine has ended
+	noPackets   bool          // the hook gave up after it had taken packets: placeholders are of no use to Engine any more (hookLeft)
+}
+
+// run is a stretch of queued frames: with sound, or placeholders for frames whose packets the hook has (aac2).
+type run struct {
+	n     int
+	empty bool
 }
 
 // maxInFlight bounds, in seconds, the audio Engine has sent that the renderer has not answered (#197 round 4). The
@@ -82,7 +97,7 @@ const maxInFlightBytes = 24 << 20
 
 func newPipeline(out io.Writer) *pipeline {
 	p := &pipeline{out: out, eng: &Session{}, packed: true, endedCh: make(chan struct{}), resumeGen: 1}
-	p.room = sync.NewCond(&p.mu)
+	p.room, p.more = sync.NewCond(&p.mu), sync.NewCond(&p.mu)
 	p.down.keep, p.up.keep = true, true
 	p.down.data = func(b []byte) {
 		if len(p.cur) == 0 && len(b) == p.want { // the whole reply in one piece: no copy
@@ -178,6 +193,24 @@ func extend(b []byte, n int) ([]byte, []byte) {
 	return b, b[l:]
 }
 
+// follow notes n more queued frames.
+func (p *pipeline) follow(n int, empty bool) {
+	if n <= 0 {
+		return
+	}
+	if empty {
+		p.empty += n
+	}
+	if p.empty > 0 { // a placeholder waits: its input is kept, and what lies behind it too
+		p.kept += n
+	}
+	if k := len(p.runs); k > 0 && p.runs[k-1].empty == empty {
+		p.runs[k-1].n += n
+		return
+	}
+	p.runs = append(p.runs, run{n, empty})
+}
+
 // queue appends a complete renderer reply to the planes.
 func (p *pipeline) queue(data []byte) {
 	p.compact()
@@ -187,6 +220,7 @@ func (p *pipeline) queue(data []byte) {
 		for i := range p.planes {
 			p.planes[i] = append(p.planes[i], data[i*n:(i+1)*n]...)
 		}
+		p.follow(n/4, false)
 		p.answered(n / 4)
 		return
 	}
@@ -197,6 +231,7 @@ func (p *pipeline) queue(data []byte) {
 			p.planes[i], dst = extend(p.planes[i], n*4)
 			unpackPlane(dst, data[i*n*2:(i+1)*n*2])
 		}
+		p.follow(n, false)
 		p.answered(n)
 		return
 	}
@@ -213,24 +248,65 @@ func (p *pipeline) queue(data []byte) {
 		at := len(p.planes[c]) - n*4
 		rebuildMelody(m, p.input[c][p.inHead:p.inHead+n*4], p.planes[c][at:], p.planes[ch+c][at:], p.planes[2*ch+c][at:])
 	}
+	p.follow(n, false)
 	p.answered(n)
 }
 
-// queueZero appends n zeroed float32 placeholder frames per plane for aac2 post-window ticks
-// once stems_encode.h has verified "V" and freed its check window.
+// queueZero queues n placeholders for aac2 post-window ticks, once stems_encode.h has verified "V" and freed its check window.
+// They are zeros when Engine gets them; until then they take no memory.
 func (p *pipeline) queueZero(n int) {
 	if n <= 0 {
 		return
 	}
 	p.compact()
 	p.compactInput()
-	bytesLen := n * 4
-	for i := range p.planes {
-		var dst []byte
-		p.planes[i], dst = extend(p.planes[i], bytesLen)
-		clear(dst)
-	}
+	p.follow(n, true)
 	p.answered(n)
+}
+
+// seamFrames is how many placeholders at the end of the queue are made again with sound when the packets stop there: Engine's encoder
+// begins with the last SE_WARM frames it was given (tools/ui-mod/stems_encode.h), and silence there would be heard at the seam.
+const seamFrames = 4 * 1024
+
+// dropPlaceholders takes queued placeholders back, as if the renderer had not answered them yet: the last keep of them, or all when
+// the hook no longer has packets for any. Whoever goes on, a renderer or the deck's separator, makes them with their sound.
+func (p *pipeline) dropPlaceholders() {
+	if p.empty == 0 || p.resumed && !p.noPackets { // the seam is made once, not at every try
+		return
+	}
+	at, first := 0, -1 // frames of the queue before the cut
+	for _, r := range p.runs {
+		if r.empty && first < 0 {
+			first = at
+		}
+		at += r.n
+	}
+	cut := first
+	if last := p.runs[len(p.runs)-1]; !p.noPackets {
+		if !last.empty { // sound follows them: Engine's encoder already goes on from there
+			return
+		}
+		cut = max(first, at-seamFrames, at-last.n)
+	}
+	gone, sound := at-cut, 0
+	for left := gone; left > 0; {
+		r := &p.runs[len(p.runs)-1]
+		k := min(r.n, left)
+		if r.empty {
+			p.empty -= k
+		} else {
+			sound += k
+		}
+		if left, r.n = left-k, r.n-k; r.n == 0 {
+			p.runs = p.runs[:len(p.runs)-1]
+		}
+	}
+	for i := range p.planes {
+		p.planes[i] = p.planes[i][:len(p.planes[i])-sound*4]
+	}
+	p.kept -= gone
+	p.inHead -= gone * 4
+	p.returned -= int64(gone)
 }
 
 // answered drops the n frames the renderer just returned from the input it still owes, and lets Engine send more.
@@ -252,20 +328,21 @@ func (p *pipeline) inFlight() int {
 
 // compactInput drops the answered frames from the front of the kept input, as compact does for the planes.
 func (p *pipeline) compactInput() {
-	if p.inHead == 0 || len(p.input) == 0 {
+	drop := p.inHead - p.kept*4
+	if drop <= 0 || len(p.input) == 0 {
 		return
 	}
 	switch n := len(p.input[0]); {
-	case p.inHead == n:
+	case drop == n:
 		for c := range p.input {
 			p.input[c] = p.input[c][:0]
 		}
 		p.inHead = 0
-	case p.inHead >= n/2:
+	case drop >= n/2:
 		for c := range p.input {
-			p.input[c] = p.input[c][:copy(p.input[c], p.input[c][p.inHead:])]
+			p.input[c] = p.input[c][:copy(p.input[c], p.input[c][drop:])]
 		}
-		p.inHead = 0
+		p.inHead -= drop
 	}
 }
 
@@ -300,7 +377,133 @@ func (p *pipeline) close() {
 	p.mu.Lock()
 	p.closed = true
 	p.room.Broadcast()
+	p.more.Broadcast()
 	p.mu.Unlock()
+}
+
+// drainApart has a goroutine of its own hand Engine what is left once it has sent everything (drain). broken is told when Engine takes
+// nothing any more. Without it whoever has the frames writes them.
+func (p *pipeline) drainApart(broken func()) {
+	p.mu.Lock()
+	p.apart, p.broken = true, broken
+	p.mu.Unlock()
+	p.wrote = make(chan struct{})
+	go func() {
+		defer close(p.wrote)
+		p.drain()
+	}()
+}
+
+// settleWait is how long a session that has ended waits for the block that is on its way to Engine.
+const settleWait = 2 * time.Second
+
+// settle waits, after close, until nobody writes to Engine any more: whatever the caller hands Engine next must not meet the rest of a
+// block. An Engine that takes nothing is not waited for.
+func (p *pipeline) settle() {
+	t := time.NewTimer(settleWait)
+	defer t.Stop()
+	select {
+	case <-p.wrote:
+	case <-t.C:
+	}
+}
+
+// drain hands Engine the frames that are left behind its last block, at Engine's pace, and then its final reply.
+//
+// It never holds the lock while it writes, and nobody who reads the renderer's stream does this work: Engine takes nothing while it
+// waits for one of the renderer's packets, and that packet may be the next thing in the stream. They used to wait for each other
+// whenever Engine had sent the whole song before the first stems were back, which is every song of up to a minute: after three
+// seconds the hook gave up, and the placeholders that followed became a silent rest of the song (#576).
+func (p *pipeline) drain() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for {
+		switch {
+		case p.closed || p.ended || p.err != nil:
+			return
+		case p.done && p.owed == 0 && !p.hold && p.ready() > 0:
+			p.writeFree(p.takeReply(p.maxBlock))
+		case p.canEnd(p.final):
+			if p.writeFree([]byte(endReply)); p.err == nil {
+				p.ended = true
+				close(p.endedCh)
+			}
+		default:
+			p.more.Wait()
+			continue
+		}
+		p.more.Broadcast() // for waitEnd
+	}
+}
+
+// writeFree is write without the lock: only drain, which alone writes to Engine by then, may do that.
+func (p *pipeline) writeFree(b []byte) {
+	p.eng.FeedOut(b)
+	p.mu.Unlock()
+	_, e := p.out.Write(b)
+	p.mu.Lock()
+	if e != nil && p.err == nil {
+		p.err = e
+		if p.broken != nil {
+			p.broken()
+		}
+	}
+}
+
+// waitEnd waits until Engine has everything, as far as it will come: over is Engine's own end of stream.
+func (p *pipeline) waitEnd(ctx context.Context, over <-chan struct{}) {
+	stop := context.AfterFunc(ctx, func() {
+		p.mu.Lock()
+		p.more.Broadcast()
+		p.mu.Unlock()
+	})
+	defer stop()
+	if over != nil {
+		quit := make(chan struct{})
+		defer close(quit)
+		go func() {
+			select {
+			case <-over:
+				p.mu.Lock()
+				p.more.Broadcast()
+				p.mu.Unlock()
+			case <-quit:
+			}
+		}()
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for p.apart && !p.ended && !p.closed && p.err == nil && ctx.Err() == nil {
+		if p.done { // what is still with the renderer never comes: nobody asks it any more
+			if p.owed == 0 && !p.hold && p.ready() == 0 && !p.canEnd(p.final) {
+				return
+			}
+		} else if over == nil || isClosed(over) {
+			return
+		}
+		p.more.Wait()
+	}
+}
+
+func isClosed(c <-chan struct{}) bool {
+	select {
+	case <-c:
+		return true
+	default:
+		return false
+	}
+}
+
+// hookLeft is told that the hook gave up although it had taken the renderer's packets: from here on Engine encodes what it is
+// given, so it must get sound and no placeholder. It reports whether the renderer has to send that sound again.
+func (p *pipeline) hookLeft() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ended || p.closed || p.local != nil || !p.aac2 || p.err != nil {
+		return false
+	}
+	p.noPackets = true
+	return p.empty > 0 || p.inFlight() > 0
 }
 
 // workerHeard reports that the renderer's worker has sent at least one byte of the Stems stream (its greeting or
@@ -316,6 +519,13 @@ func (p *pipeline) progress() (int64, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.returned, p.local == nil && !p.ended && !p.closed && p.inFlight() > 0
+}
+
+// failed reports whether the session itself is broken, not only the renderer: nobody can go on with it.
+func (p *pipeline) failed() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.err != nil || p.closed
 }
 
 // goLocal hands the rest of the session to the deck's own separator (#197 round 4): the renderer failed or stalled
@@ -340,6 +550,7 @@ func (p *pipeline) goLocal() (int64, bool) {
 			p.reply(p.maxBlock)
 		}
 	}
+	p.dropPlaceholders()
 	s := newSeparator(ch, rate)
 	p.local, p.hold, p.cur, p.want = s, false, p.cur[:0], 0
 	if len(p.input) == ch {
@@ -350,7 +561,7 @@ func (p *pipeline) goLocal() (int64, bool) {
 			}
 			p.input[c] = p.input[c][:0]
 		}
-		p.inHead, s.owed = 0, s.owed+n
+		p.inHead, p.kept, s.owed = 0, 0, s.owed+n
 		s.run()
 	}
 	p.takeLocal()
@@ -361,6 +572,7 @@ func (p *pipeline) goLocal() (int64, bool) {
 		p.end(false)
 	}
 	p.room.Broadcast()
+	p.more.Broadcast()
 	return p.returned, true
 }
 
@@ -380,6 +592,10 @@ func (p *pipeline) separateLocally(block []byte, n int) {
 // takeLocal moves the deck separator's output into the planes, in the order the renderer's replies use.
 func (p *pipeline) takeLocal() {
 	p.compact()
+	if len(p.local.out) > 0 {
+		p.follow(len(p.local.out[0]), false)
+		p.kept = 0
+	}
 	for i, plane := range p.local.out {
 		var dst []byte
 		p.planes[i], dst = extend(p.planes[i], len(plane)*4)
@@ -422,27 +638,77 @@ func (p *pipeline) write(b []byte) {
 	}
 }
 
+// queued is how many frames wait for Engine, placeholders among them.
 func (p *pipeline) queued() int {
 	if len(p.planes) == 0 {
 		return 0
 	}
-	return (len(p.planes[0]) - p.head) / 4
+	return (len(p.planes[0])-p.head)/4 + p.empty
 }
 
-// reply hands Engine up to n queued frames: the header and every plane in one write.
-func (p *pipeline) reply(n int) {
-	n = min(n, p.queued())
+// ready is how many of them Engine may have: placeholders only while the hook has packets for them.
+func (p *pipeline) ready() int {
+	if !p.noPackets || p.empty == 0 {
+		return p.queued()
+	}
+	n := 0
+	for _, r := range p.runs {
+		if r.empty {
+			break
+		}
+		n += r.n
+	}
+	return n
+}
+
+// takeReply takes up to n frames off the queue and returns the reply that hands them to Engine: the header and every plane.
+func (p *pipeline) takeReply(n int) []byte {
+	n = min(n, p.ready())
 	b := strconv.AppendInt(append(p.rbuf[:0], "returnFrames="...), int64(n), 10)
 	b = append(b, '\n', '\n')
 	if n > 0 {
 		for i := range p.planes {
-			b = append(b, p.planes[i][p.head:p.head+n*4]...)
+			at, left := p.head, n
+			for _, r := range p.runs {
+				k := min(r.n, left)
+				if r.empty {
+					var dst []byte
+					b, dst = extend(b, k*4)
+					clear(dst)
+				} else {
+					b = append(b, p.planes[i][at:at+k*4]...)
+					at += k * 4
+				}
+				if left -= k; left == 0 {
+					break
+				}
+			}
 		}
-		p.head += n * 4
+		for left := n; left > 0; {
+			r := &p.runs[0]
+			k := min(r.n, left)
+			if p.kept > 0 && (r.empty || p.kept >= p.queued()) { // from the first placeholder on
+				p.kept -= k
+			}
+			if r.empty {
+				p.empty -= k
+			} else {
+				p.head += k * 4
+			}
+			if left, r.n = left-k, r.n-k; r.n == 0 {
+				p.runs = append(p.runs[:0], p.runs[1:]...)
+			}
+		}
+		if p.empty == 0 {
+			p.kept = 0
+		}
 	}
 	p.rbuf = b
-	p.write(b)
+	return b
 }
+
+// reply hands Engine up to n queued frames in one write.
+func (p *pipeline) reply(n int) { p.write(p.takeReply(n)) }
 
 // finishBlock emits or records the single reply owed for a completed Engine block.
 func (p *pipeline) finishBlock() {
@@ -455,9 +721,13 @@ func (p *pipeline) finishBlock() {
 	}
 }
 
-// flush sends every queued frame, in maxBlock pieces.
+// flush sends every queued frame, in maxBlock pieces, or has it done (drain).
 func (p *pipeline) flush() {
-	for !p.hold && p.queued() > 0 {
+	if p.apart {
+		p.more.Broadcast()
+		return
+	}
+	for !p.hold && p.ready() > 0 {
 		p.reply(p.maxBlock)
 	}
 }
@@ -488,6 +758,19 @@ func (p *pipeline) checkHold(final bool) {
 	}
 }
 
+// resumable reports whether another request can go on with this session (prepareLANResume).
+func (p *pipeline) resumable() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.canResume()
+}
+
+func (p *pipeline) canResume() bool {
+	ch := p.eng.Channels
+	return p.local == nil && !p.ended && p.err == nil && p.packed && p.nplanes != 0 && p.maxBlock > 0 && ch > 0 &&
+		len(p.initRaw) > 0 && len(p.input) == ch
+}
+
 // prepareLANResume snapshots every unanswered Engine frame into a fresh packed-upload
 // stream (init + blocks from p.inHead onward + optional done) and resets the downstream
 // parser so proxyWithEncode can continue on the same LAN renderer without aac2 instead
@@ -495,11 +778,11 @@ func (p *pipeline) checkHold(final bool) {
 func (p *pipeline) prepareLANResume() (replay []byte, gen uint64, ok bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	ch := p.eng.Channels
-	if p.local != nil || p.ended || p.err != nil || !p.packed || p.nplanes == 0 ||
-		p.maxBlock <= 0 || ch <= 0 || len(p.initRaw) == 0 || len(p.input) != ch {
+	if !p.canResume() {
 		return nil, 0, false
 	}
+	ch := p.eng.Channels
+	p.dropPlaceholders()
 	p.compactInput()
 	rem := p.inFlight()
 	replay = append(replay, p.initRaw...)
@@ -532,7 +815,7 @@ func (p *pipeline) prepareLANResume() (replay []byte, gen uint64, ok bool) {
 	p.replies = 0
 	p.blocks = replayBlocks
 	p.final = false
-	p.aac, p.aac2, p.aacVerified, p.hold = nil, false, false, false
+	p.aac, p.aac2, p.aacVerified, p.hold, p.noPackets = nil, false, false, false, false
 	p.resumed = true
 	p.resumeGen++
 	p.room.Broadcast()
@@ -544,12 +827,21 @@ func (p *pipeline) prepareLANResume() (replay []byte, gen uint64, ok bool) {
 // Mac short of memory did for 32 s on a deck, no longer holds Engine at 97 %. What the renderer sends afterwards
 // is still read and checked, only never forwarded.
 func (p *pipeline) end(final bool) {
-	if p.ended || !p.done || !final && (p.hold || p.owed > 0 || p.nplanes == 0 || p.queued() > 0 || p.eng.FramesOut != p.eng.FramesIn) {
-		return
+	if p.apart {
+		p.more.Broadcast()
+	} else if p.canEnd(final) {
+		p.write([]byte(endReply))
+		p.ended = true
+		close(p.endedCh)
 	}
-	p.write([]byte("returnFrames=0\n\n"))
-	p.ended = true
-	close(p.endedCh)
+}
+
+// endReply is the last thing Engine gets.
+const endReply = "returnFrames=0\n\n"
+
+func (p *pipeline) canEnd(final bool) bool {
+	return !p.ended && p.done && (final && (!p.apart || p.queued() == 0) ||
+		!(p.hold || p.owed > 0 || p.nplanes == 0 || p.queued() > 0 || p.eng.FramesOut != p.eng.FramesIn))
 }
 
 // aacArrived re-checks the hold after the link forwarded a renderer packet.
@@ -965,6 +1257,16 @@ func (u *uploader) readCtx(ctx context.Context, gen uint64, b []byte) (int, erro
 		return 0, u.err
 	}
 	return 0, io.ErrClosedPipe
+}
+
+// cut reports whether Engine closed its stream before it had sent the whole song: it has given the song up.
+func (u *uploader) cut(p *pipeline) bool {
+	if !isClosed(u.over) {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.done
 }
 
 // failure is how Engine's side of the upload ended when that was not Engine's end of stream.

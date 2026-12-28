@@ -6,10 +6,12 @@ shift || true
 mode=hpss
 engine_bin=
 engine_pkg=
+high_quality=0
 while [ "$#" -gt 0 ]; do
  case "$1" in
   --stems) mode=${2:?missing --stems value}; shift 2 ;;
   --engine-stems-bin|--official-bin) engine_bin=${2:?missing $1 value}; shift 2 ;;
+  --high-quality) high_quality=1; shift ;;
   --engine-stems-sqsh|--engine-stems-package|--from-engine-img|--engine-url) engine_pkg=${2:?missing $1 value}; shift 2 ;;
   hpss|demucs|auto|engine|official) mode=$1; shift ;;
   *) echo "Unknown install-backend argument: $1" >&2; exit 2 ;;
@@ -175,6 +177,11 @@ MemoryMax=8G
 TasksMax=128
 CPUQuota=800%
 UNIT
+  if [ "$high_quality" = 1 ]; then
+   # #507: High Stems quality (htdemucs_ft, Demucs' four-model bag; same source and terms as htdemucs), cached like
+   # htdemucs. Not fatal: without it the service still starts and offers Standard only.
+   printf '%s\n' "ExecStartPre=-/opt/enginex-stems/venv/bin/python3 -c 'from demucs.pretrained import get_model; get_model(\"htdemucs_ft\")'"
+  fi
   if [ "$index" = cpu ]; then
    printf 'Environment=STEMS_TORCH_THREADS=%s\n' "$cpu_threads"
   fi

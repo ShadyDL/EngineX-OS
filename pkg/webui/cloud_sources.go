@@ -498,14 +498,15 @@ func cloudLinkedPage(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, `<!doctype html><html lang="%s"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EngineX OS</title><main><h1>Google Drive: %s</h1><p>%s</p></main></html>`, phoneLangs[lang].id, html.EscapeString(tr(lang, "done")), html.EscapeString(tr(lang, "doneHint")))
 }
 
-// Existing provider cache keys are unchanged. A re-login to a different cloud
-// account cannot return playlist titles, searches, or IDs from the previous one.
+// cloudCacheSession is whose lists a cached list is: the account's, so that the copy on
+// disk is found again after a restart (a session's ID is random at every start), and a
+// login of another account never gets it. A service that cannot name its account
+// (Spotify's token names none) has the session's ID instead.
 func cloudCacheSession(session string, p any) string {
-	switch v := p.(type) {
-	case *providers.Cloud:
-		return session + "@" + v.CacheNamespace()
-	case *providers.Deezer:
-		return session + "@" + v.CacheNamespace()
+	if v, ok := p.(interface{ CacheNamespace() string }); ok {
+		if account := v.CacheNamespace(); account != "" {
+			return "account@" + account
+		}
 	}
 	return session
 }

@@ -169,6 +169,14 @@ func TestCLIHealAndStatusJSON(t *testing.T) {
 	}
 	path := filepath.Join(mount, "Engine Library", "Database2", "m.db")
 	before, _ := os.ReadFile(path)
+	beforeEntries, _ := os.ReadDir(filepath.Dir(path))
+	var beforeNames []string
+	for _, e := range beforeEntries {
+		beforeNames = append(beforeNames, e.Name())
+	}
+	if strings.Join(beforeNames, ",") != ".enginex-mp3-grid-stamp,m.db" {
+		t.Fatalf("unexpected Database2 entries before status: %v", beforeNames)
+	}
 	out.Reset()
 	if code := Guardian([]string{"--status", "--heal-mount", mount}, &out, &errOut); code != 0 {
 		t.Fatalf("%d %s", code, &out)
@@ -178,8 +186,12 @@ func TestCLIHealAndStatusJSON(t *testing.T) {
 		t.Fatal("status changed DB")
 	}
 	entries, _ := os.ReadDir(filepath.Dir(path))
-	if len(entries) != 1 {
-		t.Fatal("status created sidecars")
+	var afterNames []string
+	for _, e := range entries {
+		afterNames = append(afterNames, e.Name())
+	}
+	if strings.Join(afterNames, ",") != strings.Join(beforeNames, ",") {
+		t.Fatalf("status created sidecars: before=%v after=%v", beforeNames, afterNames)
 	}
 	out.Reset()
 	if code := Guardian([]string{"--status", "--mount-root", filepath.Dir(mount)}, &out, &errOut); code != 0 {

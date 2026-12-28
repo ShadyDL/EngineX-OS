@@ -1075,3 +1075,64 @@ func TestOfflineOverviewAndUINotBlockedDuringBeatportRefresh(t *testing.T) {
 		t.Fatal("GET /v1/enginex/offline or /v1/enginex/ui blocked during Beatport token refresh (#451)")
 	}
 }
+
+// Numeric track IDs are local to each service. A gateway URI from another
+// catalogue must not supply metadata or an RBXA1 grid for this file.
+func TestOfflineLibraryGatewayIDsAreProviderScoped(t *testing.T) {
+	oldRoot := shadowDataRoot
+	shadowDataRoot = t.TempDir()
+	t.Cleanup(func() { shadowDataRoot = oldRoot })
+	dbDir := offlineEngineDBDir()
+	if err := os.MkdirAll(dbDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(dbDir, "stm.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, q := range []string{
+		"CREATE TABLE Track (id INTEGER PRIMARY KEY, uri TEXT, title TEXT, artist TEXT)",
+		"CREATE TABLE PerformanceData (trackId INTEGER PRIMARY KEY, trackData BLOB, overviewWaveFormData BLOB, beatData BLOB, quickCues BLOB, loops BLOB)",
+		"INSERT INTO Track VALUES (1, 'streaming://TIDAL/Track/686', 'Other song', 'Other artist')",
+		"INSERT INTO PerformanceData VALUES (1, 'Other track', 'Other waveform', 'Other beats', 'Other cues', 'Other loops')",
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	state, stream := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(state, "gateway-tracks.json"), []byte(`{
+		"next": 700, "tracks": [
+			{"id":685,"track":{"id":"123","provider":"netease","title":"My song"}},
+			{"id":686,"track":{"id":"123","provider":"deezer","title":"Other song","artist":"Other artist","bpm":144}}
+		]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{"netease-123.flac", "123.flac"} {
+		if err := os.WriteFile(filepath.Join(stream, file), buildUntaggedFLAC(44100, 180), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := New(Config{StateDir: state, UIDir: t.TempDir(), StreamDir: stream}, nil)
+	defer s.Close()
+	if got := s.scanOfflineLibrary().ByService["netease"]; len(got) != 1 || got[0].Title != "My song" || got[0].Artist != "" || got[0].BPM != 0 {
+		t.Errorf("foreign metadata in NetEase %d: %+v", 123, got)
+	}
+	for _, svc := range []string{"netease", "deezer"} {
+		w := offlineReq(t, s, "POST", "/v1/enginex/offline/prepare", `{"service":"`+svc+`","id":"123"}`, "127.0.0.1:8080", nil)
+		var got offlinePrepareResp
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil || !got.OK {
+			t.Fatalf("prepare %s: %d %s", svc, w.Code, w.Body.String())
+		}
+		sidecar, err := os.ReadFile(got.Path + ".analysis")
+		if svc == "netease" {
+			if got.Artist != "" || got.HasAnalysis || !os.IsNotExist(err) {
+				t.Errorf("NetEase received Deezer metadata/analysis: artist %q, analysis %t, bytes %q", got.Artist, got.HasAnalysis, sidecar)
+			}
+		} else if err != nil || !got.HasAnalysis || string(decodeTestRBXA1(t, sidecar)[3]) != "Other cues" {
+			t.Errorf("exact Deezer match lost its cues: %v", err)
+		}
+	}
+}

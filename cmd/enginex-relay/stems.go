@@ -174,6 +174,7 @@ func (p *stemsProxy) health(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set(stems.StreamHeader, "1") // the relay's own: the renderer behind it may be older
 	w.WriteHeader(200)
 	_, _ = w.Write(body)
 }
@@ -299,6 +300,9 @@ func (p *stemsProxy) engine(w http.ResponseWriter, r *http.Request) {
 	if v := r.Header.Get(stems.ProtocolVersionHeader); v != "" {
 		out.Header.Set(stems.ProtocolVersionHeader, v)
 	}
+	if v := r.Header.Get(stems.QualityHeader); v != "" { // #507: the deck's Stems quality, to a server renderer that listed it
+		out.Header.Set(stems.QualityHeader, v)
+	}
 	if token != "" {
 		out.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -342,6 +346,9 @@ func (p *stemsProxy) engine(w http.ResponseWriter, r *http.Request) {
 	}
 	if v := resp.Header.Get(stems.PackedStemsHeader); v != "" {
 		h.Set(stems.PackedStemsHeader, v)
+	}
+	if v := resp.Header.Get(stems.ModelHeader); v != "" { // #507: the model, which sets the deck's paced limits
+		h.Set(stems.ModelHeader, v)
 	}
 	w.WriteHeader(200)
 	_ = rc.Flush()

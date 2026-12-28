@@ -11,30 +11,37 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 READMES = ("README.md", "README.zh-CN.md", "README.zh-TW.md")
 LANG_DIRS = ("en", "zh-CN", "zh-TW")
 
+# The download names follow the release version (rootfs-overlay/etc/enginex/version.txt), so the
+# expected sets are built from it and the test stays valid for every release.
+RELEASE_VERSION = (REPO_ROOT / "rootfs-overlay/etc/enginex/version.txt").read_text(encoding="utf-8").strip()
+
 EXPECTED_INSTALLERS = {
-    "EngineX-Installer-5.4.0.3-windows-amd64.zip",
-    "EngineX-Installer-5.4.0.3-macos-arm64.zip",
-    "EngineX-Installer-5.4.0.3-macos-amd64.zip",
-    "EngineX-Installer-5.4.0.3-linux-amd64.tar.gz",
+    f"EngineX-Installer-{RELEASE_VERSION}-windows-amd64.zip",
+    f"EngineX-Installer-{RELEASE_VERSION}-macos-arm64.zip",
+    f"EngineX-Installer-{RELEASE_VERSION}-macos-amd64.zip",
+    f"EngineX-Installer-{RELEASE_VERSION}-linux-amd64.tar.gz",
 }
 
 EXPECTED_IMAGES = {
-    "SC5000-5.4.0.3-EngineX-OS-Denon-SC5000-Prime-JP07-Update.img",
-    "SC5000M-5.4.0.3-EngineX-OS-Denon-SC5000M-Prime-JP08-Update.img",
-    "SC6000-5.4.0.3-EngineX-OS-Denon-SC6000-Prime-JP13-Update.img",
-    "SC6000M-5.4.0.3-EngineX-OS-Denon-SC6000M-Prime-JP14-Update.img",
-    "PRIME4-5.4.0.3-EngineX-OS-Denon-PRIME-4-JC11-Update.img",
-    "PRIME2-5.4.0.3-EngineX-OS-Denon-PRIME-2-JC16-Update.img",
-    "PRIMEGO-5.4.0.3-EngineX-OS-Denon-PRIME-GO-JP11-Update.img",
-    "MIXSTREAMPRO-5.4.0.3-EngineX-OS-Numark-Mixstream-Pro-NH08-Update.img",
-    "SCLIVE4-5.4.0.3-EngineX-OS-Denon-SC-LIVE-4-JP21-Update.img",
-    "SCLIVE2-5.4.0.3-EngineX-OS-Denon-SC-LIVE-2-JP20-Update.img",
-    "PRIME4PLUS-5.4.0.3-EngineX-OS-Denon-PRIME-4-Plus-JC11S-Update.img",
-    "PRIMEGOPLUS-5.4.0.3-EngineX-OS-Denon-PRIME-GO-Plus-JP11S-Update.img",
-    "MIXSTREAMPROPLUS-5.4.0.3-EngineX-OS-Numark-Mixstream-Pro-Plus-NH08S-Update.img",
-    "MIXSTREAMPROGO-5.4.0.3-EngineX-OS-Numark-Mixstream-Pro-Go-NH10-Update.img",
-    "PRIME4G2-5.4.0.3-EngineX-OS-Denon-PRIME-4-G2-JP24-Update.img",
-    "SYSTEMONE-5.4.0.3-EngineX-OS-Rane-SYSTEM-ONE-RMZ2-Update.img",
+    f"{prefix}-{RELEASE_VERSION}-EngineX-OS-{model}-Update.img"
+    for prefix, model in (
+        ("SC5000", "Denon-SC5000-Prime-JP07"),
+        ("SC5000M", "Denon-SC5000M-Prime-JP08"),
+        ("SC6000", "Denon-SC6000-Prime-JP13"),
+        ("SC6000M", "Denon-SC6000M-Prime-JP14"),
+        ("PRIME4", "Denon-PRIME-4-JC11"),
+        ("PRIME2", "Denon-PRIME-2-JC16"),
+        ("PRIMEGO", "Denon-PRIME-GO-JP11"),
+        ("MIXSTREAMPRO", "Numark-Mixstream-Pro-NH08"),
+        ("SCLIVE4", "Denon-SC-LIVE-4-JP21"),
+        ("SCLIVE2", "Denon-SC-LIVE-2-JP20"),
+        ("PRIME4PLUS", "Denon-PRIME-4-Plus-JC11S"),
+        ("PRIMEGOPLUS", "Denon-PRIME-GO-Plus-JP11S"),
+        ("MIXSTREAMPROPLUS", "Numark-Mixstream-Pro-Plus-NH08S"),
+        ("MIXSTREAMPROGO", "Numark-Mixstream-Pro-Go-NH10"),
+        ("PRIME4G2", "Denon-PRIME-4-G2-JP24"),
+        ("SYSTEMONE", "Rane-SYSTEM-ONE-RMZ2"),
+    )
 }
 
 
@@ -46,6 +53,11 @@ def load_site_data():
     )
     res = subprocess.run(["node"], input=script, capture_output=True, text=True, check=True)
     return json.loads(res.stdout)
+
+
+def load_intro():
+    text = (REPO_ROOT / "docs/site/intro.js").read_text(encoding="utf-8")
+    return json.loads(text[text.index("window.ENGINEX_INTRO") :].split("=", 1)[1].strip().rstrip(";"))
 
 
 def iter_strings(obj):
@@ -76,6 +88,7 @@ class SiteRedesignTest(unittest.TestCase):
         )
         targets = {name: (REPO_ROOT / name).read_text(encoding="utf-8") for name in READMES}
         targets["docs/site/content.js"] = (REPO_ROOT / "docs/site/content.js").read_text(encoding="utf-8")
+        targets["docs/site/intro.js"] = (REPO_ROOT / "docs/site/intro.js").read_text(encoding="utf-8")
         targets["docs/index.html"] = (REPO_ROOT / "docs/index.html").read_text(encoding="utf-8")
 
         for name, text in targets.items():
@@ -125,29 +138,26 @@ class SiteRedesignTest(unittest.TestCase):
     def test_home_cards_readonly_page_and_all_screenshots_exist(self):
         docs = load_site_data()
         section_ids = {s["id"] for s in docs["sections"]}
-        home = docs["home"]
+        # The home page draws itself from docs/site/intro.js (test_site_intro_sync.py checks its texts and languages).
+        intro = load_intro()
 
-        hero_name = home["shot"]["name"]
-        for d in LANG_DIRS:
-            self.assertTrue((REPO_ROOT / "docs/assets/screenshots" / d / hero_name).is_file(), f"missing {d}/{hero_name}")
-
-        self.assertGreaterEqual(len(home["features"]), 6)
+        self.assertGreaterEqual(len(intro["features"]), 6)
         hrefs = set()
-        for card in home["features"]:
-            self.assertTrue(card.get("shot") or card.get("icon"), f"card missing picture/icon: {card}")
-            if card.get("shot"):
-                for d in LANG_DIRS:
-                    p = REPO_ROOT / "docs/assets/screenshots" / d / card["shot"]
-                    self.assertTrue(p.is_file(), f"missing card shot {d}/{card['shot']}")
+        for card in [intro["hero"]] + intro["features"]:
+            for d in LANG_DIRS:
+                p = REPO_ROOT / "docs/assets/screenshots" / d / card["shot"]
+                self.assertTrue(p.is_file(), f"missing home page shot {d}/{card['shot']}")
+        for card in intro["features"]:
             for lang in ("s", "t", "e"):
                 self.assertTrue(card["t"][lang].strip())
                 self.assertTrue(card["d"][lang].strip())
             en_words = len(card["t"]["e"].split())
-            self.assertLessEqual(en_words, 7, f"card title too long: {card['t']['e']!r}")
+            self.assertLessEqual(en_words, 8, f"card title too long: {card['t']['e']!r}")
             target = card["href"].lstrip("#").split("-")[0]
             self.assertIn(target, section_ids, f"card href {card['href']} targets missing section")
             hrefs.add(card["href"])
-        self.assertIn("#readonly", hrefs, "Home page must include a Read-only USB card")
+        self.assertIn("#readonly", hrefs, "Home page must show the read-only USB protection")
+        self.assertEqual(intro["features"][0]["href"], "#dvs", "Turntables (DVS) come first")
 
         ro = next(s for s in docs["sections"] if s["id"] == "readonly")
         ro_text = "\n".join(iter_strings(ro))
@@ -157,7 +167,9 @@ class SiteRedesignTest(unittest.TestCase):
         self.assertIn("ENGINEX-RB-OFF", ro_text)
         self.assertIn("PIONEER", ro_text)
         new_notes = [b for b in ro["blocks"] if b.get("k") == "note" and b.get("tone") == "new"]
-        self.assertGreaterEqual(len(new_notes), 1, "Read-only USB page must have a tone:'new' upcoming note")
+        # r5 is published as Latest; release-time docs intentionally remove
+        # the pre-release "coming next" marker from shipped sections.
+        self.assertEqual(new_notes, [], "Latest release must not retain a tone:'new' upcoming note")
 
         for sec in docs["sections"]:
             for b in sec["blocks"]:

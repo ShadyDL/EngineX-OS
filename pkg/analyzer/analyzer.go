@@ -72,6 +72,11 @@ type Result struct {
 
 	// Loudness 是 0–1 的平均响度（RMS 相对满幅）。
 	Loudness float64 `json:"loudness"`
+	// LUFS is the BS.1770-4 integrated loudness and SamplePeak the 4x oversampled true peak (linear) of
+	// the mono mix, see loudness.go. LoudnessOK is false when nothing passed the gates (silence, or under 400 ms).
+	LUFS       float64 `json:"lufs,omitempty"`
+	SamplePeak float64 `json:"samplePeak,omitempty"`
+	LoudnessOK bool    `json:"loudnessOk,omitempty"`
 	// BandPeaks 记录低/中/高三频段归一化前的真实峰值（0–1），供 Engine 5.3.0 trackData 写入。
 	BandPeaks [3]float64 `json:"bandPeaks"`
 
@@ -130,6 +135,7 @@ func Analyze(a *Audio, opts Options) (*Result, error) {
 		return nil, err
 	}
 	res.Key, res.KeyConfidence = key, conf
+	res.setLoudness(MeasureLoudness(a.Samples, a.SampleRate))
 	return res, nil
 }
 
@@ -279,4 +285,11 @@ func computeWaveforms(a *Audio, res *Result, tick func(int) error) error {
 		}
 	}
 	return nil
+}
+
+func (r *Result) setLoudness(l Loudness, ok bool) {
+	r.SamplePeak, r.LoudnessOK = l.Peak, ok
+	if ok {
+		r.LUFS = l.LUFS
+	}
 }

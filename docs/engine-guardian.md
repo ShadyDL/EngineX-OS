@@ -18,6 +18,9 @@ engine-guardian --status --heal-mount /media/USB
 engine-guardian --status --mount-root /media
 ```
 
+`--normalize-reserve`, the way Engine's start takes for the internal library, also
+writes that library's queued edits, after a check of it.
+
 Commands emit a JSON array and return nonzero for a failed library.
 `--status` always opens databases read-only and does not repair anything.
 Without `--heal-mount`, `--status` discovers libraries at most two levels under
@@ -35,7 +38,12 @@ reserve, track paths, the `m.db` repairs with the playlists, artwork, RGB
 overviews, the `hm.db` cleanup and repairs, the MP3 grid fix), with what the
 step changed and how long it took. A step that did not run says why
 (`not run (...)`), `deferred:` lists what a later mount still has to do and
-why, and a failed heal says `failed (<error>)` in place of `ok`. The JSON
+why, and a failed heal says `failed (<error>)` in place of `ok`. Queued edits
+are written once the library is compared and checked (or restored), before the
+track paths, in portions that each shorten the queue: `queued-edits: applied=1675
+left=3325 (11.8s) the mount's time ended, goes on at the next mount` (#505). The
+track paths may stop `at its own limit`; the steps behind them run all the same,
+and only a library of 4,096 songs or more puts them off, once. The JSON
 report is unchanged. On a deck the mount hook runs the heal as a child of
 `edisksd`, before the volume becomes visible, so the line is in that unit's
 journal: `journalctl -u edisksd -g "engine-guardian: heal"` (the journal is
@@ -104,6 +112,21 @@ runs `--watch`, so the flag stays accepted.
   `NULL`, preserving `albumArtSourceHash`. In `--data-only` mount mode, DB blob
   resizing streams rows one at a time and stops cleanly when the mount deadline
   expires, deferring remaining covers to the next mount.
+- Songs whose cover the official software lost at their first load (#584) get it
+  back from their own file, in two steps. stream-sync looks for them in the
+  background (`pkg/webui/lost_covers.go`): only while no deck plays or loads and
+  nobody browses, not on a drive that is read-only, full or being ejected. Each
+  song that points to the empty cover is opened once; its picture, 256x256, waits
+  in `Engine Library/.enginex-covers/`, the list in
+  `Database2/.enginex-lost-covers`. The library itself is only read, because
+  Engine has it open. The next mount writes them: it moves the pictures into
+  `Artwork/` and gives each song the number of its cover, for one second at most,
+  without opening a song. For the internal library this happens when Engine
+  starts (`--normalize-reserve`). A song that has a cover by then keeps it; nothing else
+  in a row changes. Before a picture is moved its SHA-1 is compared with its name,
+  and the size and time of the song's file with what they were when the picture was
+  made: when either differs, the song is looked at again. A picture that cannot be
+  moved stays in the list for three mounts.
 - History supports listId/historylistId references and recognized session date
   columns, with descending ID as a fallback/tiebreaker. An explicit full heal
   retains the newest 50 visible sessions by default (sessions deleted on the

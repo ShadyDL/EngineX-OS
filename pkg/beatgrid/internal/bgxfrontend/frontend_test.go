@@ -233,8 +233,8 @@ func TestRealFFT32AndSIMDKernelParity(t *testing.T) {
 	re2 := make([]float32, nBins)
 	im2 := make([]float32, nBins)
 	for k := 0; k < nBins; k++ {
-		re2[k] = re32[2+k] * 1.35 + 0.05
-		im2[k] = im32[2+k] * 0.8 - 0.03
+		re2[k] = re32[2+k]*1.35 + 0.05
+		im2[k] = im32[2+k]*0.8 - 0.03
 	}
 	fluxFast := onsetFluxFast(re2, im2, prevFast, nBins, false)
 	var flux64 float64
@@ -458,9 +458,9 @@ func TestSplitDecim2AndPolyBatchResampler(t *testing.T) {
 	for _, tc := range []struct {
 		taps, up, qStep, rStep, p0, nOut int
 	}{
-		{75, 147, 2, 26, 11, 200},  // 48000->22050
-		{33, 160, 0, 147, 7, 200},  // 44100->48000 upsample
-		{65, 1, 4, 0, 0, 120},      // 88200->22050
+		{75, 147, 2, 26, 11, 200}, // 48000->22050
+		{33, 160, 0, 147, 7, 200}, // 44100->48000 upsample
+		{65, 1, 4, 0, 0, 120},     // 88200->22050
 	} {
 		filtFlat := make([]float32, tc.up*tc.taps)
 		for i := range filtFlat {
@@ -527,4 +527,3 @@ func TestSplitDecim2AndPolyBatchResampler(t *testing.T) {
 		}
 	}
 }
-

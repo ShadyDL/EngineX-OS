@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -316,5 +317,24 @@ func TestWiFiDropConsoleUIContract(t *testing.T) {
 		if !strings.Contains(page, want) {
 			t.Errorf("index.html missing %q", want)
 		}
+	}
+}
+
+// #311: the upload folder is a drive of its own on a deck with no internal source, and Engine may
+// keep a streamed track's row in the library it makes there.
+func TestStreamedRowLibrariesIncludeTheUploadFolderDrive(t *testing.T) {
+	data := t.TempDir()
+	mdb := filepath.Join(data, "Wi-Fi Drop", "Engine Library", "Database2", "m.db")
+	if slices.Contains(streamedRowLibraries(data, t.TempDir()), mdb) {
+		t.Fatal("listed a library that is not there")
+	}
+	if err := os.MkdirAll(filepath.Dir(mdb), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mdb, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if libs := streamedRowLibraries(data, t.TempDir()); !slices.Contains(libs, mdb) {
+		t.Fatalf("missing the upload folder's library: %v", libs)
 	}
 }

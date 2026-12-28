@@ -24,12 +24,10 @@ const (
 	engineTempEmergencyFree = 128 << 20        // only evict protected copies if free space hits an emergency floor
 )
 
-// cleanEngineTemp removes copies no process has open: all of those from earlier
-// Engine runs, and the oldest evictable copies of the current run while the
-// directory exceeds budget or its volume has less than minFree left. Newly
-// finished copies of the current run (within engineTempGrace) and copies whose
-// source basename matches an open non-DB media fd in Engine stay protected so a
-// paused/cued deck's first airCachedFile::read() never finds its copy unlinked.
+// cleanEngineTemp removes unprotected leftovers and, under storage pressure,
+// the oldest evictable copies of the current run. While Engine runs, keep
+// recently finished copies and copies matching open media fds for a paused or
+// cued deck's first read, unless the emergency free-space floor is breached.
 func cleanEngineTemp(dir, proc string, budget, minFree int64) (removed int, freed int64) {
 	return cleanEngineTempAt(dir, proc, budget, minFree, time.Now())
 }
@@ -39,7 +37,11 @@ func cleanEngineTempAt(dir, proc string, budget, minFree int64, now time.Time) (
 	if err != nil {
 		return 0, 0
 	}
-	running, start, open, openSourceBase := engineState(dir, proc)
+	pids, err := os.ReadDir(proc)
+	if err != nil {
+		return 0, 0 // a failed process listing is not evidence that Engine stopped
+	}
+	running, start, open, openSourceBase := engineState(dir, proc, pids)
 	type file struct {
 		path string
 		size int64
@@ -57,9 +59,14 @@ func cleanEngineTempAt(dir, proc string, budget, minFree int64, now time.Time) (
 		if open[path] {
 			continue
 		}
-		// When no Engine runs (!running), every closed copy is a leftover; when Engine runs with a
-		// known start time, copies older than start belong to an earlier run. If Engine runs with
-		// an unknown start time (start.IsZero()), skip this branch so grace and open-fd guards hold.
+		// A forward clock step can move /proc's boot epoch (and thus the
+		// computed Engine start) past a current copy's mtime. Apply both
+		// protections before using the timestamp to infer an earlier run.
+		_, base, hasPrefix := strings.Cut(e.Name(), "_")
+		if running && ((hasPrefix && openSourceBase[base]) || now.Sub(info.ModTime()) < engineTempGrace) {
+			protected = append(protected, file{path, info.Size(), info.ModTime()})
+			continue
+		}
 		if !running || (!start.IsZero() && info.ModTime().Before(start)) {
 			if os.Remove(path) == nil {
 				removed++
@@ -68,13 +75,7 @@ func cleanEngineTempAt(dir, proc string, budget, minFree int64, now time.Time) (
 			}
 			continue
 		}
-		_, base, hasPrefix := strings.Cut(e.Name(), "_")
-		isProtected := (hasPrefix && openSourceBase[base]) || now.Sub(info.ModTime()) < engineTempGrace
-		if isProtected {
-			protected = append(protected, file{path, info.Size(), info.ModTime()})
-		} else {
-			evictable = append(evictable, file{path, info.Size(), info.ModTime()})
-		}
+		evictable = append(evictable, file{path, info.Size(), info.ModTime()})
 	}
 	short := func(floor int64) bool {
 		var st syscall.Statfs_t
@@ -124,13 +125,12 @@ func isEngineSourceFD(dir, link string) bool {
 // engineState returns whether Engine is running, when the running Engine started (zero if none
 // runs or its start time could not be read), which files in dir any process holds open, and
 // basenames of source files Engine currently keeps open outside dir.
-func engineState(dir, proc string) (bool, time.Time, map[string]bool, map[string]bool) {
+func engineState(dir, proc string, pids []os.DirEntry) (bool, time.Time, map[string]bool, map[string]bool) {
 	open := map[string]bool{}
 	openSourceBase := map[string]bool{}
 	running := false
 	unknownStart := false
 	var start time.Time
-	pids, _ := os.ReadDir(proc)
 	for _, p := range pids {
 		if _, err := strconv.Atoi(p.Name()); err != nil {
 			continue

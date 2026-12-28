@@ -162,6 +162,32 @@ func TestConsoleShowsServerErrorsInItsLanguage(t *testing.T) {
 	}
 	answers = append(answers, "cloud: could not save configuration")
 
+	// The other cards: each answer is checked against the line that writes it, so a reworded answer fails here.
+	for _, c := range []struct{ file, source, answer string }{
+		{"../providers/deezer.go", `errors.New("deezer: set a public user ID or open a playlist ID")`, "deezer: set a public user ID or open a playlist ID"},
+		{"ui_login.go", `errors.New("a Spotify Client ID is 32 hex characters / `, "a Spotify Client ID is 32 hex characters / Spotify Client ID 应为 32 位十六进制"},
+		{"relay_config.go", `errors.New("relay address must be https, or http on a private network")`, errInvalidRelayURL.Error()},
+		{"server.go", `errors.New("playlist ID required")`, "playlist ID required"},
+		{"tunnel.go", `errors.New("invalid cloudflare tunnel token")`, "invalid cloudflare tunnel token"},
+		{"system_admin.go", `errors.New("invalid port: must be between 1 and 65535")`, "invalid port: must be between 1 and 65535"},
+		{"system_admin.go", `errors.New("invalid port: reserved by EngineX services")`, "invalid port: reserved by EngineX services"},
+		{"prepare.go", `errors.New("invalid prepare item")`, "invalid prepare item"},
+		{"applemusic_helper.go", `errors.New("applemusic: use an http or https URL without credentials, query or fragment")`, "applemusic: use an http or https URL without credentials, query or fragment"},
+		{"ui_settings.go", `errors.New("source is not logged in")`, "source is not logged in"},
+		{"../providers/beatport.go", `fmt.Errorf("beatport: not logged in: %w", StatusError(401))`, "beatport: not logged in: provider: HTTP 401"},
+		{"../providers/provider.go", `fmt.Errorf("provider: HTTP transport failed: %w", err)`, "provider: HTTP transport failed: dial tcp: lookup api.deezer.com: no such host"},
+		{"tailscale.go", "", `Get "https://github.com/x/SHA256SUMS": dial tcp: lookup github.com on 192.0.2.1:53: connect: network is unreachable`},
+	} {
+		src, err := os.ReadFile(c.file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(src), c.source) {
+			t.Fatalf("%s no longer answers %q", c.file, c.answer)
+		}
+		answers = append(answers, c.answer)
+	}
+
 	placeholders := regexp.MustCompile(`\{\d\}`)
 	for _, a := range answers {
 		var hit *rule

@@ -26,6 +26,9 @@ func bridgeDisabled(mount string) bool {
 	return !errors.Is(err, os.ErrNotExist)
 }
 
+// Off reports that the DJ switched the rekordbox import off for the drive: its analysis is not taken either.
+func Off(mount string) bool { return bridgeDisabled(mount) }
+
 // Check before opening m.db for editing (even library initialization can
 // change Information), adopting old state, or publishing a pending swap.
 // The caller holds the volume lock. A worker may stage; only a mount can
@@ -111,11 +114,11 @@ func legacyOwned(ctx context.Context, file, dir string) bool {
 	return err == nil && owned
 }
 
-// Engine can rebuild an entire exported tree as empty root shells with new
-// IDs. Reuse only that complete shape; one missing ID or a same-named list
-// containing even one membership is never permission to take the list.
+// Engine can rebuild an entire exported tree as empty root folders with new
+// IDs. Match the complete set of source keys before recovering that scaffold.
+// An empty root playlist could be the DJ's: never fill it based on its title.
 func (w *window) recoverEmptyRoots(live map[int64]bool) error {
-	if w.view == nil || len(live) == 0 || len(w.snap.Lists) == 0 {
+	if w.partial || w.view == nil || len(live) == 0 {
 		return nil
 	}
 	for _, l := range w.snap.Lists {
@@ -124,15 +127,41 @@ func (w *window) recoverEmptyRoots(live map[int64]bool) error {
 		}
 	}
 	roots := map[string]*rbstate.List{}
+	seen := make(map[string]bool, len(w.view.Lists))
 	for _, l := range w.view.Lists {
+		old := w.snap.Lists[l.Key]
+		if seen[l.Key] {
+			return nil
+		}
+		seen[l.Key] = true
+		if old == nil {
+			// A list the previous source tree did not have (a new root
+			// folder, a new root playlist or a new descendant) is not part
+			// of the rebuilt scaffold: only old root folders are matched
+			// below, every Engine list must be one of them, and the merge
+			// creates the new list afterwards. The DJ's own lists stay safe
+			// through the Engine-side checks (no memberships at all, and no
+			// Engine list beyond the old root folders).
+			continue
+		}
 		if l.Parent != "" {
 			continue
 		}
-		old := w.snap.Lists[l.Key]
-		if old == nil || roots[l.Name] != nil {
+		if !l.Folder || roots[l.Name] != nil {
 			return nil
 		}
 		roots[l.Name] = old
+	}
+	// Every list from the previous source tree must still be present. New
+	// descendants are allowed, but a missing or renamed old child means the
+	// source tree is not the rebuilt scaffold we can safely recover.
+	if len(seen) < len(w.snap.Lists) {
+		return nil
+	}
+	for key := range w.snap.Lists {
+		if !seen[key] {
+			return nil
+		}
 	}
 	if len(roots) != len(live) {
 		return nil

@@ -2,7 +2,7 @@
 
 ## English
 
-**Stop automatic conversion on a Gen-2 player:** In the Web Console, open **Extras → EngineX features → Drives and sticks**, turn off `mount-hook`, select **Save features**, then reboot the player. This affects all drives and also turns off automatic library repair when connecting them. No folder is needed. The separate `rb-bridge` switch controls Pro DJ Link on the network.
+**Stop automatic conversion on a Gen-2 player:** In the Web Console, tap **?**, open **EngineX features → Drives and sticks**, turn off `mount-hook`, select **Save features**, then reboot the player. This affects all drives and also turns off automatic library repair when connecting them. No folder is needed. The separate `rb-bridge` switch controls Pro DJ Link on the network.
 
 **Stop imports and cue write-back on just one drive:** Use the empty `ENGINEX-RB-OFF` folder described below. It travels with the drive and works on both generations, including SC5000.
 
@@ -17,7 +17,7 @@ The automatic copy contains only the database, not the music. Keep it with your 
 
 ## 简体中文
 
-**二代机关闭自动转换：** 在网页控制台打开「扩展 → EngineX 功能开关 → 存储与 U 盘」，关闭 `mount-hook`，点「保存功能设置」后重启碟机。所有盘都会生效，插盘时的自动曲库修复也会关闭。无需创建文件夹。`rb-bridge` 开关控制的是网络上的 Pro DJ Link。
+**二代机关闭自动转换：** 在网页控制台点 **?**，打开「EngineX 功能开关 → 存储与 U 盘」，关闭 `mount-hook`，点「保存功能设置」后重启碟机。所有盘都会生效，插盘时的自动曲库修复也会关闭。无需创建文件夹。`rb-bridge` 开关控制的是网络上的 Pro DJ Link。
 
 **只关闭某一块盘的导入和 Cue 写回：** 按下文创建空文件夹 `ENGINEX-RB-OFF`。此设置跟着盘走，一代和二代机都适用，包括 SC5000。
 
@@ -32,7 +32,7 @@ The automatic copy contains only the database, not the music. Keep it with your 
 
 ## 繁體中文
 
-**二代機關閉自動轉換：** 在網頁主控台開啟「擴充 → EngineX 功能開關 → 儲存裝置與隨身碟」，關閉 `mount-hook`，按「儲存功能設定」後重新啟動播放機。所有磁碟都會套用，插入時的自動曲庫修復也會關閉。無需建立資料夾。`rb-bridge` 開關控制的是網路上的 Pro DJ Link。
+**二代機關閉自動轉換：** 在網頁主控台點 **?**，開啟「EngineX 功能開關 → 儲存裝置與隨身碟」，關閉 `mount-hook`，按「儲存功能設定」後重新啟動播放機。所有磁碟都會套用，插入時的自動曲庫修復也會關閉。無需建立資料夾。`rb-bridge` 開關控制的是網路上的 Pro DJ Link。
 
 **只關閉某一個磁碟的匯入和 Cue 寫回：** 依下文建立空資料夾 `ENGINEX-RB-OFF`。此設定跟著磁碟走，一代和二代機都適用，包括 SC5000。
 
