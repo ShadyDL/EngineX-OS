@@ -1,6 +1,6 @@
 # Zelf bouwen uit deze fork, voor de SC Live 4
 
-Stand: 16-12-2026, branch `memory-cues`, basis `0a60b5eb` (EngineX OS 5.4.0.3).
+Stand: 28-12-2026, branch `main`, basis upstream `1dd78f60b` (EngineX OS 5.4.0.5-r10).
 Doel: een installeerbaar geheel voor de Denon SC Live 4 (JP21, tweede generatie,
 32-bit armhf) uit eigen broncode, zonder de release-bestanden van de maker.
 
@@ -684,6 +684,40 @@ kreeg upstream via een merge op `memory-cues-upstream`. 41 conflictblokken in
 - **`three_band` heet bij upstream `band_style`** en kent ook de stijl Blue.
   EQ on Waveform rekent nu met `band_style`, dus met dezelfde basiskleuren
   als upstream.
+
+## Bundel 5.4.0.5.104, `fork c5477ab6` (28-12-2026)
+
+Het eerste bundel na de upstream-merge, gebouwd vanaf `main`. De werkbranch
+`memory-cues` is opgeheven: `main` van de fork is nu wat er op de speler
+draait. Upstream staat in de remote `upstream`. Een PR naar upstream begint
+vanaf `upstream/main`.
+
+De bouw, in `out/fork-c5477ab6/`:
+
+- de suite met de vlaggen van stap 1 plus `-X '…/pkg/webui.BuildTag=fork c5477ab6'`;
+- `build_packs.py --qrc <qrc van 5.4.0> --out packs`. De pack is 16,6 MB, tegen
+  3 MB voorheen; upstream heeft er meer in gestopt;
+- `enginex-avdec` met `tools/avdec/build.sh` in de container. De ffmpeg-headers zijn
+  op de Mac uitgepakt en via `FFMPEG_HEADERS=` meegegeven, omdat de container geen
+  `xz` heeft;
+- de framecap met `OUT=<map>` (`build.sh` wil een map, geen bestandsnaam);
+- de hooks uit `rootfs-overlay/etc/enginex/`. Die zijn nieuwer dan de laatste
+  wijziging aan `engine_ui_hook.c`, en de fork verandert niets aan de hook.
+
+```sh
+python3 tools/az01-packer/build-data-bundle.py 5.4.0.5.104 --prefix SCLIVE4 \
+  --suite $W/enginex-suite --hook rootfs-overlay/etc/enginex/libengine-ui-hook.so \
+  --edisksd-hook rootfs-overlay/etc/enginex/libedisksd-hook.so --avdec $W/enginex-avdec \
+  --framecap $W/framecap/libenginex-framecap.so --ui-packs $W/packs.tar.gz --out $W/bundle
+```
+
+Uitkomst: 29 bestanden. `Data-Bundle.tar.gz` is 26.109.032 bytes, met sha256
+`3fcd37c44aaadaf5c11289696c189aa9709be2d7b40a0382de4fae4d98c27a2c`.
+`boot-activate.sh` zet de framecap zelf achter de hook.
+
+Klaargezet op de speler zonder te installeren, in `/data/enginex/.staged-104/`.
+Daar gecontroleerd: `sha256sum -c SHA256SUMS` geeft alles OK, en
+`base-upgrade --check` geeft 10, dus er is geen flash van de basis nodig.
 
 ## Framecap: de beeldsnelheid van het scherm begrenzen (28-12-2026)
 

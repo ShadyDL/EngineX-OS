@@ -1,6 +1,6 @@
 # Stems via de laptop, en realtime stems (#197)
 
-Stand: 16-12-2026, branch `memory-cues`. De SC Live 4 draait het eigen bundel
+Stand: 16-12-2026, branch `memory-cues` (sinds 28-12 `main`). De SC Live 4 draait het eigen bundel
 uit `docs/FORK-BUILD.md`. Bij elke bewering staat of ze **gemeten** is (op de
 laptop gedraaid), **gelezen** (uit de code) of **niet gecontroleerd**.
 
