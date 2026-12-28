@@ -662,6 +662,76 @@ GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 go vet ./pkg/webui/ ./pkg/enginedb/ 
 python3 tools/ui-mod/test_memory_cues.py
 ```
 
+## Framecap: de beeldsnelheid van het scherm begrenzen (28-12-2026)
+
+**Waarom.** Op de SC Live 4 gebruikt de tekenthread van Engine (`SceneGraph`)
+84 tot 89% van een kern zolang er gedraaid wordt, al vanaf het opstarten. Hij
+wacht bijna nooit op vsync en haalt de 59,34 Hz van het paneel ongelijkmatig.
+Dat zie je als een laggy scherm. Steekproeven van zijn programmateller:
+
+| onderdeel | aandeel |
+| --- | --- |
+| Mesa | 39% |
+| Qt Quick | 24% |
+| libc (vooral `ioctl` naar de GPU) | 23% |
+| Qt Gui (RHI) | 11% |
+| Engine zelf | 1,5% |
+| `libengine-ui-hook.so` | 0% |
+
+De metingen staan in het logboek van dj-stick, 27 en 28-12-2026.
+
+**Wat.** `tools/framecap/framecap.c` wordt een eigen `libenginex-framecap.so`,
+naast de hook geladen: `ENGINEX_UI_HOOK="<hook>:<framecap>"`. Dat werkt omdat
+`engine-ui-guard` er `LD_PRELOAD` van maakt en de hook zichzelf met `strstr`
+in `LD_PRELOAD` herkent. De bibliotheek vangt alleen `eglSwapBuffers` af. Met
+een rem slaapt de tekenthread vlak voor het tonen tot het volgende beeld aan de
+beurt is. De hook van de maker is niet gewijzigd.
+
+- **Schakelaar:** `/data/enginex/framecap.conf`. `30` remt op 30 beelden per
+  seconde. `0`, `off`, leeg of geen bestand betekent geen rem. Het bestand
+  wordt elke seconde nagekeken, dus wisselen gaat live, zonder herstart.
+- **Statistiek:** `/run/enginex/frame-stats`, elke 5 s opnieuw geschreven, ook
+  zonder rem: `time= cap= frames= fps= v1= v2= v3= v4= max_ms= slept_ms=`.
+  `vN` telt de beelden die ongeveer N verversingen van het paneel duurden.
+- **Laden:** de regel `Environment="ENGINEX_UI_HOOK=..."` in `BOOT_ACTIVATE`
+  (`build-data-bundle.py`) voegt de framecap toe als
+  `bundle/lib/libenginex-framecap.so` bestaat. `build-data-bundle.py` neemt
+  hem mee als hij naast `--hook` ligt, of met `--framecap`. Safe-mode laadt
+  niets, dus ook geen framecap.
+
+Bouwen en testen, in de container uit stap 2 (`enginex-armhf`, met de
+Dockerfile hierboven, zonder `e2fsprogs`, `util-linux` en `zstd`):
+
+```sh
+docker run --rm -v "$PWD":/src -w /src enginex-armhf \
+  sh -c 'sh tools/framecap/build.sh && sh tools/framecap/test/run.sh'
+```
+
+De test draait een nep-renderlus onder `qemu-arm`. Gemeten: zonder bestand en
+met `off` of `0` rond de 150 tot 160 beelden per seconde, met `30` precies
+30,4, met een lus van 50 ms per beeld 19,2 (geen extra rem), en live wisselen
+werkt binnen een seconde. Het nieuwste glibc-symbool is `GLIBC_2.38`; de
+speler heeft 2.39. `test_data_bundle.py` slaagt in de container (78 tests,
+8 overgeslagen). Op macOS falen er 10, ook zonder deze wijziging.
+
+**Op de speler gezet, 28-12-2026, zonder herstart:**
+
+- `libenginex-framecap.so` in `/data/enginex/bundle/lib/`
+- `framecap.conf` op `30`
+- regel 802 van `/data/enginex/bundle/boot-activate.sh` vervangen door de nieuwe
+  regel uit `BOOT_ACTIVATE`. Het origineel staat ernaast als
+  `boot-activate.sh.voor-framecap`.
+
+Een proef met dezelfde shell op de speler gaf:
+`ENGINEX_UI_HOOK=/data/enginex/bundle/lib/libengine-ui-hook.so:/data/enginex/bundle/lib/libenginex-framecap.so`.
+De bibliotheek laadt met de libc van de speler (`LD_PRELOAD=... /bin/true`).
+Hij werkt pas na de volgende start van de speler, als `boot-activate.sh` de
+drop-in in `/run` opnieuw schrijft. In Engine zelf is hij dus nog niet gezien.
+
+Terug zonder herstart: `echo 0 > /data/enginex/framecap.conf`. Helemaal
+eruit: `boot-activate.sh.voor-framecap` terugzetten en de `.so` weghalen.
+Een nieuw bundel zonder framecap ruimt beide op, want het vervangt `bundle/`.
+
 ## Nog onbekend, in volgorde van belang
 
 1. Of de speler het bundel bij het opstarten activeert en Engine met de pack

@@ -567,7 +567,7 @@ After=enginex-stream-sync.service
 
 [Service]
 UnsetEnvironment=LD_PRELOAD
-Environment="ENGINEX_UI_HOOK=$lib_hook"
+Environment="ENGINEX_UI_HOOK=$lib_hook$([ -f "$bundle_dir/lib/libenginex-framecap.so" ] && printf ':%s' "$bundle_dir/lib/libenginex-framecap.so")"
 Environment="ENGINEX_ENGINE_GUARDIAN=$bin_dir/engine-guardian"
 Environment="ENGINEX_RB_BRIDGE=$bin_dir/rb-bridge"
 Environment="ENGINEX_STREAM_SYNC=$bin_dir/stream-sync"
@@ -1367,7 +1367,7 @@ def is_static_elf(data):
                for i in range(phnum))
 
 
-def build(version, suite, hook, ui_packs, out, prefix='SCLIVE4', edisksd_hook=None, release_tag=None, fsck_hfsplus=None, lklfuse=None, require_lklfuse=False, no_edisksd_hook=False, aacenc=None, avdec=None, apfs_fuse=None):
+def build(version, suite, hook, ui_packs, out, prefix='SCLIVE4', edisksd_hook=None, release_tag=None, fsck_hfsplus=None, lklfuse=None, require_lklfuse=False, no_edisksd_hook=False, aacenc=None, avdec=None, apfs_fuse=None, framecap=None):
     """no_edisksd_hook leaves the mount hook out: sticks are never converted or healed at mount.
     apfs_fuse: static apfs-fuse for read-only APFS sticks (armhf; AZ04 kernels have no FUSE); the edisksd hook
     runs it from bin/apfs-fuse (default: next to --hook, if present)."""
@@ -1405,6 +1405,9 @@ def build(version, suite, hook, ui_packs, out, prefix='SCLIVE4', edisksd_hook=No
         aacenc = Path(hook).parent / 'enginex-aacenc'
     if avdec is None and (Path(hook).parent / 'enginex-avdec').is_file():
         avdec = Path(hook).parent / 'enginex-avdec'
+    # Fork: the optional frame-rate cap for Engine's render thread (tools/framecap).
+    if framecap is None and (Path(hook).parent / 'libenginex-framecap.so').is_file():
+        framecap = Path(hook).parent / 'libenginex-framecap.so'
     parts = [(suite, 'bin/enginex-suite'), (hook, 'lib/libengine-ui-hook.so')]
     if edisksd_hook:
         parts.append((edisksd_hook, 'lib/libedisksd-hook.so'))
@@ -1426,6 +1429,10 @@ def build(version, suite, hook, ui_packs, out, prefix='SCLIVE4', edisksd_hook=No
         if not Path(avdec).is_file():
             fail(f'missing enginex-avdec binary: {avdec}')
         parts.append((avdec, 'bin/enginex-avdec'))
+    if framecap:
+        if not Path(framecap).is_file():
+            fail(f'missing libenginex-framecap.so: {framecap}')
+        parts.append((framecap, 'lib/libenginex-framecap.so'))
     for path, name in parts:
         data = Path(path).read_bytes()
         if data[:4] != b'\x7fELF':
@@ -1511,6 +1518,7 @@ def main(argv=None):
     p.add_argument('--apfs-fuse', type=Path, help='static apfs-fuse for read-only APFS sticks (default: next to --hook, if present)')
     p.add_argument('--aacenc', type=Path, help='enginex-aacenc, the SHOUTcast AAC front end (default: next to --hook, if present)')
     p.add_argument('--avdec', type=Path, help='enginex-avdec, the streaming all-format audio decoder front end (default: next to --hook, if present)')
+    p.add_argument('--framecap', type=Path, help='libenginex-framecap.so, the optional frame-rate cap (tools/framecap; default: next to --hook, if present)')
     p.add_argument('--no-edisksd-hook', action='store_true',
                    help='leave the mount hook out (no rekordbox conversion or library heal when a stick is inserted)')
     p.add_argument('--ui-packs', required=True, type=Path, help='build_packs.py packs.tar(.gz)')
@@ -1518,7 +1526,7 @@ def main(argv=None):
     p.add_argument('--prefix', default='SCLIVE4', choices=PREFIXES, help='model prefix in the file name')
     p.add_argument('--release-tag', help='tag of the release, default v<version>; v<version>-rN for a same-version re-release')
     a = p.parse_args(argv)
-    json.dump(build(a.version, a.suite, a.hook, a.ui_packs, a.out, a.prefix, a.edisksd_hook, a.release_tag, a.fsck_hfsplus, a.lklfuse, a.require_lklfuse, a.no_edisksd_hook, a.aacenc, a.avdec, a.apfs_fuse), sys.stdout, indent=2)
+    json.dump(build(a.version, a.suite, a.hook, a.ui_packs, a.out, a.prefix, a.edisksd_hook, a.release_tag, a.fsck_hfsplus, a.lklfuse, a.require_lklfuse, a.no_edisksd_hook, a.aacenc, a.avdec, a.apfs_fuse, a.framecap), sys.stdout, indent=2)
     print()
 
 
